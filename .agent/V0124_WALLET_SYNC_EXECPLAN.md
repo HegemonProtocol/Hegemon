@@ -69,3 +69,31 @@ Integration revision, 2026-12-22. Recorded action density and the compatibility 
 Validation revision, 2026-12-22. Added test results and documented the distinction between a failed staging write and a failure after the snapshot has been renamed. The two baseline formatting differences are in unchanged asset_recovery_store.rs and poseidon2_v8_reservations.rs.
 
 Results revision, 2026-12-22. Closed the measured milestones after checking pinned hashes, identical full-run RPC counts and the live V22 readback. Remaining work for any future release includes independent review and normal release qualification.
+
+## Follow-up milestone for fully synced wallets
+
+The original laptop measurement showed 32.63 seconds for a fresh process to read status at H5200 without fetching any bodies. Three H900 runs then attributed 97% of elapsed time to two back-to-back reconstructions of every note tree prefix. A synthetic check confirmed that deriving public empty branches once gives identical history. The objective is a faster reopen while retaining every authenticated validation and consensus boundary.
+
+### Progress and decisions
+
+- [x] 2026-12-22 05:15 UTC. Started a fresh disposable scan at the local tip H5354 with the pre-change v0.12.4 binary from c2f496a65e. Its executable matches the earlier 77ac76e03a benchmark.
+- [x] 2026-12-22 05:21 UTC. Retained one complete validation on open, reused only immutable public defaults and suppressed unnecessary encrypted publications.
+- [x] 2026-12-22 05:25 UTC. Added a retry guard for completed legacy mutations that failed to reach disk and a regression for source backfill on an unchanged tip.
+- [x] 2026-12-22 05:27 UTC. The before binary synced the disposable recovery wallet from genesis through the canonical H5354. First test pass completed with 452 passed and 15 ignored. The final run includes the new retry case.
+- [x] 2026-12-22 05:29 UTC. A fresh copy caught up directly on the laptop from H5354 to H5365 and saved the new state. A second direct reopen at H5365 returned identical status with the file untouched. Both saw one reconstruction. Concurrent building excludes these two checks from the timing sample.
+- [x] 2026-12-22 05:32 UTC. Tested dirty journal reconciliation, invalid state, repeated initialization and disk errors. The optimized wallet and daemon suites passed 453 tests across 13 suites with 15 ignored. The separately selected two-proof payment and spend test passed in 72.02 seconds.
+- [x] 2026-12-22 05:34 UTC. Three alternating pairs at H5354 returned identical status. Median elapsed time fell from 32.98 s to 7.83 s. The candidate rebuilt all 13,112 commitments once per open and preserved the encrypted file in every run.
+
+On 2026-12-22 Codex chose to keep a process-local indication of completed validation under the wallet lock. No persisted flag or trusted height can authorize a shortcut. The source route still checks identity and reconciles all ownership and receipt journals on every initialization. A separate in-memory guard for unchanged metadata must never suppress required recovery, reservation, address or other writes. Keep rollback on failures before publication. The unchanged file format and public default-node computation remain the authority.
+
+The pending cleanup used to remove mined and expired indices in separate passes over the same vector. Removing both in descending original order prevents index shifts. The new metadata and pending helpers restore their changes after a failed save. Legacy mutations that already keep completed changes in memory now mark the handle as needing publication until a successful save. This prevents a same-height retry from silently leaving a repaired source behind on disk.
+
+### Implementation and acceptance
+
+Use wallet/src/poseidon2_v8_sync.rs for the immutable defaults and genesis checks. The native source initialization in wallet/src/store.rs must avoid a second mirror replay only after full validation and only without an intervening mirror mutation. Observe journal changes and save them even with no new block. Suppress no-change metadata writes for async sync, including pending cleanup. Store a changed sync hash and height together. Retain source authentication and block-level rollback.
+
+Run the release builds, suites and two-proof test from METHODS.md. Use scripts/bench_private_spend_reopen.py with a disposable synced fixture, the original and new release binaries and three rounds. Each process gets a fresh copy of the same encrypted template. Require an identical status, a matching live canonical target, no block fetches and no rewrite after the change. Compare elapsed time, CPU, reconstruction count and memory. A changing chain must invalidate the pinned run if the target is replaced. All scratch stays in a private benchmark directory outside the repository. No user wallet or node settings are involved.
+
+Reopening revision, 2026-12-22. Added the separately authorized optimization milestone and its before-and-after verification plan.
+
+Reopening results, 2026-12-22. Recorded the [three paired measurements](../wallet/benchmarks/v0.12.4-reopen.md) and the direct moving-tip check. A mandatory full history check still takes about 7.61 s on this fixture. The measurements cover an empty native wallet on the existing laptop node. They do not qualify a release or establish browser or mobile performance.

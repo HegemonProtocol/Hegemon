@@ -709,6 +709,23 @@ expected checkpoint and applies the suffix. A disposable empty balance
 measures negative trials. Use the synthetic proofs to check positive
 recovery and spending. See the [v0.12.4 laptop measurements](wallet/benchmarks/v0.12.4-sync.md) for the tested platform and history.
 
+To benchmark reopening alone, set `BEFORE` to a saved release build of
+`private-spend` from `c2f496a65e`. Use the same CLI build flags above
+for both binaries. Prepare one disposable encrypted recovery wallet,
+sync it once and run three alternating pairs against the same local node.
+
+    python3 -B scripts/bench_private_spend_sync.py --release "$R" --fixture "$D/reopen" --init --prepare-only
+    python3 -B scripts/bench_private_spend_reopen.py --release "$R" --fixture "$D/reopen" --before "$BEFORE" --prepare
+    python3 -B scripts/bench_private_spend_reopen.py --release "$R" --fixture "$D/reopen" --before "$BEFORE" --after "$B" --runs 3
+
+Each timed process uses a fresh copy of the fully synced wallet. Check
+the pinned block against the node before and after every run. Require
+identical status data and zero action range or chunk calls. Compare
+completed tree passes, wall time, CPU time and peak memory. An unchanged
+wallet should keep its encrypted bytes, modification time and inode.
+The [reopening results](wallet/benchmarks/v0.12.4-reopen.md) cover the
+native CLI on one laptop.
+
 #### Wallet and fork synchronization in v0.12.3
 
 The combined node and wallet change uses the full v0.12 release controls.

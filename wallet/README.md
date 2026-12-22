@@ -95,6 +95,11 @@ The maximum page is 32 blocks and 1 MiB, with larger single blocks
 fetched separately. A newly created connected wallet still publishes
 its initial scan only when it reaches the exact observed creation block.
 
+On reopen, `private-spend status` authenticates the wallet and validates
+its full note history once. It checks the connected node and reconciles
+local records even at the same height. If nothing changed, the encrypted
+wallet file stays untouched. No configuration or conversion is needed.
+
 For a **trusted encrypted backup** created with connected `private-spend new`
 on this same network, the following opt-in restore can skip downloading and
 replaying the history already verified through the creation block. Use

@@ -1736,6 +1736,18 @@ and publishes one encrypted file. The exclusive creation scan retains its
 original all-or-genesis publication rule. Issuance, reservations, signing
 and submission keep their existing durability boundaries.
 
+Each native wallet open authenticates the file and validates the mirror,
+including every historical note root. The process computes the fixed
+public empty-tree hashes once using the protocol implementation. It
+still computes populated branches from the stored commitments. Under
+the wallet lock, source initialization can reuse the validation of the
+same unchanged, pinned mirror. Mutation, reset or a failed update clears
+that permission. It never survives closing the handle. Source authority,
+launch identity, genesis roots and journal reconciliation are checked
+on every initialization. New pins, journal repairs and changed sync
+state still require encrypted publication. A fully synced status check
+with no changes leaves the existing encrypted snapshot in place.
+
 A full wallet can opt in to one ordinary transfer recipient from its solo
 payout schedule. Matching requires the entire address at index zero of the
 child derived from the pinned chain and the chosen absolute schedule height.
