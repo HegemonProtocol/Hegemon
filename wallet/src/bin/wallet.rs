@@ -40,7 +40,7 @@ use wallet::{
 #[derive(Parser)]
 #[command(
     name = "wallet",
-    version = protocol_versioning::RELEASE_VERSION,
+    version = wallet::RELEASE_VERSION,
     about = "Synthetic currency wallet tooling"
 )]
 struct Cli {

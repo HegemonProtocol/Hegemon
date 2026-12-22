@@ -670,6 +670,45 @@ The combined v0.12.1 node and wallet release stays on the full release workflow.
 
 In the controller run `python3 -I -B scripts/check_wallet_maintenance.py source --source ../candidate --source-sha FULL_SHA --version 0.12.2` with a clean full checkout. Use the same source_sha and version for workflow dispatch on the reviewed controller branch. Each host tests and packages wallet, private-spend and walletd. Verify each downloaded archive with the same controller and the digest reported by the job. For example, run `python3 -I -B scripts/check_wallet_maintenance.py verify --source ../candidate --source-sha FULL_SHA --version 0.12.2 --platform linux-x86_64 --archive PATH --sha256 DIGEST_FROM_RUN_SUMMARY --extract NEW_DIRECTORY`. Repeat with windows-x86_64, macos-arm64 and macos-x86_64. The workflow has no write or publication permission. It cannot qualify a node, new dependency set, proof change or network edit.
 
+#### Native wallet sync in v0.12.4
+
+Use the [native wallet guide](wallet/README.md#faster-native-sync-and-same-network-restore-in-v0124)
+for CPU and recovery controls. The local wallet version advances separately
+from the v0.12.3 full node. The same RPC bounds, action encoding, proof
+verifier, encryption and chain rules apply. Source pages commit once after
+all ordered wallet checks. Normal interruption can repeat at most one
+unpublished page. The exclusive connected creation scan is the exception.
+
+Run the wallet suites and the two-proof synthetic payment test locally.
+
+    cargo test --locked --release -p wallet -p walletd
+    cargo test --locked --release -p wallet --lib solo_recovery_source_proof_spends_child -- --ignored
+    cargo build --locked --release -p wallet --bin wallet --bin private-spend --no-default-features --features rpc-client
+    cargo build --locked --release -p walletd --bin walletd
+
+For a disposable benchmark, set `R` to the v0.12.3 directory containing
+`private-spend`, `smzl.json` and `smzl.pins.json`. Use an existing trusted
+loopback node on port 9944. Choose a private parent directory `D` with
+unused child names. Generated wallets and their unlock phrases stay inside
+it. Never supply a personal wallet. Run measurements sequentially.
+
+    B=target/release/private-spend
+    python3 -B scripts/bench_private_spend_sync.py --release "$R" --fixture "$D/recovery" --init
+    python3 -B scripts/bench_private_spend_sync.py --release "$R" --fixture "$D/recovery" --binary "$B" --workers 4
+    python3 -B scripts/bench_private_spend_sync.py --release "$R" --fixture "$D/birthday" --birthday-from "$D/recovery" --birth-height 900 --height 1000
+    python3 -B scripts/bench_private_spend_sync.py --release "$R" --fixture "$D/birthday" --height 1000 --binary "$B" --workers 1
+    python3 -B scripts/bench_private_spend_sync.py --release "$R" --fixture "$D/birthday" --height 1000 --binary "$B" --workers 4
+    python3 -B scripts/bench_private_spend_sync.py --release "$R" --fixture "$D/birthday" --height 1000 --binary "$B" --workers 4 --use-birthday
+
+The benchmark pins only the latest height and hash through a loopback
+forwarder. The live node supplies all canonical bodies, authority data
+and block hashes. Compare identical prefix hashes and restored search
+coverage. Separate bootstrap time, sync wall and process CPU time, peak
+memory and reopened status. Verify that the birthday run starts at the
+expected checkpoint and applies the suffix. A disposable empty balance
+measures negative trials. Use the synthetic proofs to check positive
+recovery and spending. Results apply to the measured platform and history.
+
 #### Wallet and fork synchronization in v0.12.3
 
 The combined node and wallet change uses the full v0.12 release controls.

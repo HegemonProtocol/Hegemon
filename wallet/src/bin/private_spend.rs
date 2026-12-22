@@ -61,15 +61,18 @@ impl SpendAuthority {
             Self::Development(t) => Ok(store.initialize_private_spend_development_context(t)?),
         }
     }
-    fn apply(
+    fn apply_page(
         &self,
         store: &WalletStore,
-        block: &wallet::poseidon2_v8_sync::Poseidon2V8CanonicalBlock,
-    ) -> Result<wallet::poseidon2_v8_sync::Poseidon2V8SyncDelta> {
+        blocks: &[wallet::poseidon2_v8_sync::Poseidon2V8CanonicalBlock],
+    ) -> Result<Vec<wallet::poseidon2_v8_sync::Poseidon2V8SyncDelta>> {
         match self {
-            Self::Source(t) => Ok(store.apply_private_spend_source_block(block, t)?),
+            Self::Source(t) => Ok(store.apply_private_spend_source_page(blocks, t)?),
             #[cfg(feature = "private-spend-dev-artifacts")]
-            Self::Development(t) => Ok(store.apply_private_spend_development_block(block, t)?),
+            Self::Development(t) => blocks
+                .iter()
+                .map(|block| Ok(store.apply_private_spend_development_block(block, t)?))
+                .collect(),
         }
     }
     fn prove(&self, prepared: &build::PreparedPrivateSpend) -> Result<Vec<u8>> {
@@ -168,7 +171,7 @@ impl SpendAuthority {
 #[derive(Parser)]
 #[command(
     name = "private-spend",
-    version = protocol_versioning::RELEASE_VERSION,
+    version = wallet::RELEASE_VERSION,
     about = "Current common private-spend wallet with exact source-owned release authority"
 )]
 struct Args {
@@ -218,13 +221,17 @@ struct SoloRecover {
 enum Command {
     /// Create an encrypted single-key wallet offline; print only its public V8 address.
     BootstrapNew,
-    /// Recover the same keys into a fresh wallet for a new-network rescan; source is untouched.
+    /// Recover keys into a fresh wallet, keeping the source backup unchanged.
     BootstrapRecover {
         #[arg(long)]
         source: PathBuf,
         /// Add up to N trial indices from the saved cursor (0 to 1024). Previous searches are retained.
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(0..=1024))]
         lookahead: u32,
+        /// Reuse the creation checkpoint from a trusted same-network backup.
+        /// Requires --manifest, --genesis and a trusted RPC. Missing checkpoints fall back to genesis.
+        #[arg(long)]
+        use_birthday: bool,
     },
     /// Derive and persist a public V8 address offline, without a launch identity or RPC.
     BootstrapAddress {
@@ -692,13 +699,16 @@ async fn sync(
     while height < end {
         let batch = node.canonical_block_range(height + 1, end).await?;
         ensure!(!batch.is_empty(), "canonical block missing");
-        for block in batch {
+        for (offset, block) in batch.iter().enumerate() {
             ensure!(
-                block.height <= end && height.checked_add(1) == Some(block.height),
+                block.height <= end
+                    && height.checked_add(offset as u64 + 1) == Some(block.height)
+                    && (block.height != end || block.hash == end_hash),
                 "unexpected canonical block range"
             );
-            let delta = token.apply(s, &block)?;
-            height = block.height;
+        }
+        for delta in token.apply_page(s, &batch)? {
+            height += 1;
             recovered = recovered.saturating_add(delta.recovered);
             if height == end
                 || height % 25 == 0
@@ -1402,15 +1412,19 @@ async fn run(args: Args, failure: &mut app::Failure) -> Result<Value> {
     }
     let mut passphrases = app::Passphrases::new(&args, failure)?;
     failure.code = "bootstrap_failed";
-    // Offline bootstrap intentionally precedes manifest/genesis validation,
-    // RPC connection, authority lookup and chain synchronization.
+    // Bootstrap is offline except for explicit same-network birthday recovery.
+    // Even there, only the selected network and public creation height are queried.
     match &args.command {
         Command::BootstrapNew => {
             let phrase = passphrases.next("Encrypted wallet passphrase: ")?;
             let confirmation = passphrases.next("Confirm encrypted wallet passphrase: ")?;
             return bootstrap_new(&args.wallet, &phrase, &confirmation);
         }
-        Command::BootstrapRecover { source, lookahead } => {
+        Command::BootstrapRecover {
+            source,
+            lookahead,
+            use_birthday,
+        } => {
             let source_phrase = passphrases.next("Source encrypted wallet passphrase: ")?;
             let phrase = passphrases.next("New encrypted wallet passphrase: ")?;
             let confirmation = passphrases.next("Confirm new encrypted wallet passphrase: ")?;
@@ -1427,13 +1441,39 @@ async fn run(args: Args, failure: &mut app::Failure) -> Result<Value> {
                 original.mode()? == wallet::store::WalletMode::Full,
                 "bootstrap recovery requires a full wallet"
             );
-            drop(original);
-            let store = WalletStore::recover_private_spend_with_lookahead(
-                source,
-                &source_phrase,
+            drop(source_phrase);
+            let birthday = if *use_birthday {
+                validate_network_args(&args)?;
+                ensure!(
+                    !args.development_local_candidate,
+                    "birthday recovery requires source authority"
+                );
+                failure.code = "connection_failed";
+                let node = wallet::node_rpc::NodeRpcClient::connect(&args.rpc).await?;
+                failure.code = "authority_failed";
+                let token = match authority(&args, &node).await? {
+                    SpendAuthority::Source(token) => token,
+                    #[cfg(feature = "private-spend-dev-artifacts")]
+                    SpendAuthority::Development(_) => {
+                        bail!("birthday recovery requires source authority")
+                    }
+                };
+                let canonical = match original.private_spend_birthday_height()? {
+                    Some(height) => node.block_hash(height).await?,
+                    None => None,
+                };
+                Some((token, canonical))
+            } else {
+                None
+            };
+            failure.code = "bootstrap_failed";
+            let (store, checkpoint) = original.recover_private_spend_snapshot(
                 &args.wallet,
                 &phrase,
                 *lookahead,
+                birthday
+                    .as_ref()
+                    .map(|(authority, hash)| (authority, *hash)),
             )?;
             let mut public = bootstrap_public(&store, 0)?;
             public["recovered_same_keys"] = Value::Bool(true);
@@ -1442,7 +1482,14 @@ async fn run(args: Args, failure: &mut app::Failure) -> Result<Value> {
                 .map(|(start, end)| serde_json::json!({"start": start,"end":end}))
                 .unwrap_or(Value::Null);
             public["requires_network_rescan"] = Value::Bool(true);
-            eprintln!("Original wallet preserved. Fresh destination retains keys/accounts only; select and verify the intended network, then rescan before spending.");
+            if *use_birthday {
+                public["restore_checkpoint_height"] = serde_json::json!(checkpoint);
+            }
+            if let Some(height) = checkpoint {
+                eprintln!("Original wallet preserved. Restored through creation block {height}. Sync to the current tip before spending.");
+            } else {
+                eprintln!("Original wallet preserved. Restored keys and accounts only. Scan from genesis on the intended network before spending.");
+            }
             return Ok(public);
         }
         Command::BootstrapAddress { index } => {
@@ -1506,10 +1553,8 @@ async fn run(args: Args, failure: &mut app::Failure) -> Result<Value> {
                 while height < tip.height {
                     let page = node.canonical_block_range(height + 1, tip.height).await?;
                     ensure!(!page.is_empty(), "birthday block missing");
-                    for block in page {
-                        stage.apply(&block, source)?;
-                        height = block.height;
-                    }
+                    stage.apply_page(&page, source)?;
+                    height = page.last().context("birthday block missing")?.height;
                     print_wallet_progress(
                         "sync",
                         height,
@@ -1559,7 +1604,7 @@ async fn run(args: Args, failure: &mut app::Failure) -> Result<Value> {
         Command::BootstrapNew
         | Command::BootstrapRecover { .. }
         | Command::RecoveryRange { .. }
-        | Command::BootstrapAddress { .. } => unreachable!("offline bootstrap returned before RPC"),
+        | Command::BootstrapAddress { .. } => unreachable!("bootstrap already returned"),
         Command::SoloRecover(_) => unreachable!("solo recovery returned before writable open"),
         Command::New | Command::Sync => println!("synced {}", r.parent_height),
         Command::Address { index } => {

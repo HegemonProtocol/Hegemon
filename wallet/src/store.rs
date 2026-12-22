@@ -63,6 +63,7 @@ mod private_spend_history;
 pub use private_spend_balance::{BalanceAmount, PrivateSpendBalance};
 mod private_spend_birthday;
 pub use private_spend_birthday::FreshBirthScan;
+mod private_spend_page;
 mod private_spend_recovery;
 mod solo_recovery;
 pub use solo_recovery::SoloRecovery;
@@ -614,6 +615,26 @@ impl WalletStore {
         destination_passphrase: &str,
         lookahead: u32,
     ) -> Result<Self, WalletError> {
+        let original = Self::open_read_only(source, source_passphrase)?;
+        original
+            .recover_private_spend_snapshot(destination, destination_passphrase, lookahead, None)
+            .map(|(store, _)| store)
+    }
+
+    /// Recover from this immutable decrypted backup. A caller opting in to
+    /// same-network recovery must supply the source authority and the trusted
+    /// node's current hash at the backup's own creation height. A missing or
+    /// detached checkpoint falls back to the ordinary complete rescan.
+    pub fn recover_private_spend_snapshot<Q: AsRef<Path>>(
+        &self,
+        destination: Q,
+        destination_passphrase: &str,
+        lookahead: u32,
+        birthday: Option<(
+            &crate::private_spend_rpc::SourcePrivateSpendAuthority,
+            Option<[u8; 32]>,
+        )>,
+    ) -> Result<(Self, Option<u64>), WalletError> {
         if lookahead > Self::MAX_PRIVATE_SPEND_RECOVERY_INDICES {
             return Err(WalletError::InvalidArgument(
                 "restore lookahead exceeds 1024",
@@ -629,13 +650,27 @@ impl WalletStore {
         if fs::symlink_metadata(destination.as_ref()).is_ok() {
             return Err(WalletError::StoreAlreadyExists);
         }
-        let original = Self::open_read_only(source, source_passphrase)?;
-        let mut recovered = original.with_state(|state| Ok(state.clone()))?;
+        if !self.read_only {
+            return Err(WalletError::InvalidState(
+                "recovery requires a read-only backup",
+            ));
+        }
+        let mut recovered = self.with_state(|state| Ok(state.clone()))?;
         validate_legacy_wallet_key_material(&recovered)?;
         reset_legacy_sync_fields(&mut recovered, true);
         recovered.outgoing_disclosures.clear();
         recovered.local_note_openings.clear();
-        recovered.poseidon2_v8 = Poseidon2V8WalletState::default();
+        let checkpoint_height = match birthday {
+            Some((authority, canonical)) => {
+                recovered.restore_birth_checkpoint(authority, canonical)?
+            }
+            None => None,
+        };
+        if checkpoint_height.is_none() {
+            recovered.poseidon2_v8 = Poseidon2V8WalletState::default();
+            recovered.native_launch_context = None;
+            recovered.private_spend_relation_digest = None;
+        }
         recovered.poseidon2_v8_reservations.clear();
         recovered.htlc_swaps.clear();
         // Descriptors retain their original chain identities. Historical notes,
@@ -645,11 +680,12 @@ impl WalletStore {
             treasury.plans.clear();
             treasury.attempts.clear();
         }
-        recovered.native_launch_context = None;
         recovered.native_rp06_transfers.clear();
         recovered.private_spend_notes.clear();
         recovered.private_spend_templates.clear();
         recovered.private_spend_attempts.clear();
+        // Preserve the V22 invariant that a search interval and birth metadata
+        // are mutually exclusive. The restored cursor lives in the mirror.
         recovered.private_spend_birth = None;
         let first = recovered.next_address_index.max(1);
         // A partial scan can discover index 3 before a later payment to
@@ -668,11 +704,11 @@ impl WalletStore {
             .then(|| first.saturating_add(lookahead - 1).min(u32::MAX - 1));
         let retained = previous.map(|(_, end)| end).filter(|end| *end >= first);
         registry.restore_search = requested.max(retained).map(|end| (first, end));
-        recovered.private_spend_relation_digest = None;
         recovered.asset_spend = Default::default();
         recovered.recovery = Default::default();
         validate_wallet_state(&recovered)?;
-        Self::create_with_state(destination, destination_passphrase, recovered, true)
+        let store = Self::create_with_state(destination, destination_passphrase, recovered, true)?;
+        Ok((store, checkpoint_height))
     }
 
     pub fn mode(&self) -> Result<WalletMode, WalletError> {
@@ -2345,17 +2381,33 @@ impl WalletStore {
             bool,
         ) -> Result<T, WalletError>,
     {
+        self.with_v8_transaction(launch_context, |state, was_unpinned| {
+            let scan_owned = match (launch_context, block) {
+                (Some((context, _)), Some(block)) => {
+                    self.scan_block_ownership(state, context.genesis_hash(), block)?
+                }
+                _ => true,
+            };
+            let keys = state.derived.as_ref().filter(|_| scan_owned);
+            let result = func(&mut state.poseidon2_v8, keys, was_unpinned)?;
+            let private = Self::reconcile_v8_block(state, block, launch_context, scan_owned, None)?;
+            Ok((result, private))
+        })
+    }
+
+    // Take exactly one undo snapshot for a mutation or an entire RPC page.
+    // The lock covers preparation, projection and publication. Only mutable
+    // journals are copied, never the root secret or the derived key material.
+    fn with_v8_transaction<T>(
+        &self,
+        launch_context: Option<(crate::poseidon2_v8_sync::LaunchWalletContext, bool)>,
+        update: impl FnOnce(&mut WalletState, bool) -> Result<T, WalletError>,
+    ) -> Result<T, WalletError> {
         self.ensure_writable()?;
         let mut state = self
             .state
             .lock()
             .map_err(|_| WalletError::InvalidState("wallet poisoned"))?;
-        let scan_owned = match (launch_context, block) {
-            (Some((context, _)), Some(block)) => {
-                self.scan_block_ownership(&state, context.genesis_hash(), block)?
-            }
-            _ => true,
-        };
         let previous_context = state.native_launch_context.clone();
         let previous_private_pin = state.private_spend_relation_digest.clone();
         if let Some((context, require_authority)) = launch_context {
@@ -2387,8 +2439,6 @@ impl WalletStore {
                     ),
                 );
             }
-        }
-        if launch_context.is_some() {
             if let Err(error) = state.pin_private_spend_source() {
                 state.native_launch_context = previous_context;
                 return Err(error);
@@ -2401,128 +2451,17 @@ impl WalletStore {
         let previous_private_attempts = state.private_spend_attempts.clone();
         let previous_treasuries = state.poseidon2_v8_treasuries.clone();
         let previous_htlc = state.htlc_swaps.clone();
-        let result = {
-            let WalletState {
-                poseidon2_v8,
-                derived,
-                ..
-            } = &mut *state;
-            // Supply no recipient keys for the pre-creation prefix. The
-            // decoder, proof verification and state transitions still run.
-            let scan_keys = derived.as_ref().filter(|_| scan_owned);
-            match func(poseidon2_v8, scan_keys, previous_context.is_none()) {
-                Ok(result) => result,
-                Err(error) => {
-                    state.poseidon2_v8 = previous;
-                    state.asset_spend = previous_asset;
-                    state.recovery = previous_recovery;
-                    state.native_launch_context = previous_context;
-                    state.private_spend_relation_digest = previous_private_pin;
-                    return Err(error);
-                }
+        let previous_registry = state.private_spend_issued.clone();
+        let previous_next_index = state.next_address_index;
+        let result = update(&mut state, previous_context.is_none()).and_then(|value| {
+            if !self.staging_birth {
+                self.write_state(&state)?;
             }
-        };
-        let mut discovered_before = None;
-        let mut private = PrivateSpendNoteDelta::default();
-        let reconcile_and_write = (|| {
-            let mut observed_actions = Vec::new();
-            if let Some(block) = block {
-                let (actions, htlc, rewards) =
-                    crate::poseidon2_v8_sync::launch_sync::canonical_launch_observations(block)?;
-                if let (Some(keys), Some((context, _))) = (
-                    state.derived.as_ref().filter(|_| scan_owned),
-                    launch_context,
-                ) {
-                    let recovered = state.poseidon2_v8.recover_private_spend_block(
-                        block,
-                        keys,
-                        &state.private_spend_issued,
-                        context,
-                    )?;
-                    if state.private_spend_issued.restore_search.is_some() {
-                        for note in recovered.iter().filter(|note| note.solo_height.is_none()) {
-                            let index = note.opening()?.recipient_index;
-                            if !state.private_spend_issued.contains(index) {
-                                discovered_before.get_or_insert_with(|| {
-                                    (state.private_spend_issued.clone(), state.next_address_index)
-                                });
-                                state.private_spend_issued.record_issued(index);
-                                state.next_address_index =
-                                    state.next_address_index.max(index.checked_add(1).ok_or(
-                                        WalletError::InvalidState("recovered index overflow"),
-                                    )?);
-                            }
-                        }
-                    }
-                    private.recovered = recovered.len();
-                    state.private_spend_notes.extend(recovered);
-                    state.recover_asset_spend_block(context, block)?;
-                    state.recover_recovery_block(context, block)?;
-                }
-                observed_actions = actions;
-                state.observe_htlc_actions(block.height, block.hash, &htlc)?;
-                for opening in rewards {
-                    crate::poseidon2_v8_multisig::track_v8_treasury_public_reward(
-                        &mut state.poseidon2_v8_treasuries,
-                        opening,
-                    )?;
-                }
-            }
-            let WalletState {
-                poseidon2_v8,
-                poseidon2_v8_treasuries,
-                ..
-            } = &mut *state;
-            crate::poseidon2_v8_multisig::reconcile_v8_treasury_attempts(
-                poseidon2_v8_treasuries,
-                poseidon2_v8,
-                &observed_actions,
-            )?;
-            let WalletState {
-                poseidon2_v8,
-                private_spend_notes,
-                ..
-            } = &mut *state;
-            private_spend_notes.retain(|note| {
-                poseidon2_v8.canonical_hash(note.created_height) == Some(note.created_block_hash)
-            });
-            for note in private_spend_notes {
-                let spent = poseidon2_v8.has_canonical_nullifier(note.nullifier);
-                if spent && !note.spent {
-                    private.spent += 1;
-                }
-                note.spent = spent;
-            }
-            state.reconcile_private_spend_attempts(&observed_actions)?;
-            state.reconcile_asset_spend_state()?;
-            state.reconcile_recovery_state()?;
-            state.validate_asset_spend_state()?;
-            state.validate_recovery_state()?;
-            state.validate_htlc_swaps()?;
-            if let Some(context) = &state.native_launch_context {
-                let pinned = context.current_context()?;
-                if state
-                    .poseidon2_v8
-                    .canonical_hash(0)
-                    .is_some_and(|genesis| genesis != pinned.genesis_hash())
-                {
-                    return Err(WalletError::InvalidState(
-                        "wallet mirror genesis differs from pinned launch context",
-                    ));
-                }
-            }
-            if self.staging_birth {
-                // This store cannot be accessed outside the one-shot scan.
-                // The on-disk snapshot remains at genesis through cancellation.
-                return Ok(());
-            }
-            self.write_state(&state)
-        })();
-        if let Err(error) = reconcile_and_write {
-            if let Some((issued, next)) = discovered_before {
-                state.private_spend_issued = issued;
-                state.next_address_index = next;
-            }
+            Ok(value)
+        });
+        if result.is_err() {
+            state.private_spend_issued = previous_registry;
+            state.next_address_index = previous_next_index;
             state.poseidon2_v8 = previous;
             state.private_spend_notes = previous_private_notes;
             state.asset_spend = previous_asset;
@@ -2532,9 +2471,105 @@ impl WalletStore {
             state.htlc_swaps = previous_htlc;
             state.native_launch_context = previous_context;
             state.private_spend_relation_digest = previous_private_pin;
-            return Err(error);
         }
-        Ok((result, private))
+        result
+    }
+
+    fn reconcile_v8_block(
+        state: &mut WalletState,
+        block: Option<&Poseidon2V8CanonicalBlock>,
+        launch_context: Option<(crate::poseidon2_v8_sync::LaunchWalletContext, bool)>,
+        scan_owned: bool,
+        prepared: Option<Vec<crate::private_spend::StoredPrivateSpendNote>>,
+    ) -> Result<PrivateSpendNoteDelta, WalletError> {
+        let mut private = PrivateSpendNoteDelta::default();
+        let mut observed_actions = Vec::new();
+        if let Some(block) = block {
+            let (actions, htlc, rewards) =
+                crate::poseidon2_v8_sync::launch_sync::canonical_launch_observations(block)?;
+            if let (Some(keys), Some((context, _))) = (
+                state.derived.as_ref().filter(|_| scan_owned),
+                launch_context,
+            ) {
+                let recovered = match prepared {
+                    Some(notes) => notes,
+                    None => state.poseidon2_v8.recover_private_spend_block(
+                        block,
+                        keys,
+                        &state.private_spend_issued,
+                        context,
+                    )?,
+                };
+                if state.private_spend_issued.restore_search.is_some() {
+                    for note in recovered.iter().filter(|note| note.solo_height.is_none()) {
+                        let index = note.opening()?.recipient_index;
+                        if !state.private_spend_issued.contains(index) {
+                            state.private_spend_issued.record_issued(index);
+                            state.next_address_index =
+                                state.next_address_index.max(index.checked_add(1).ok_or(
+                                    WalletError::InvalidState("recovered index overflow"),
+                                )?);
+                        }
+                    }
+                }
+                private.recovered = recovered.len();
+                state.private_spend_notes.extend(recovered);
+                state.recover_asset_spend_block(context, block)?;
+                state.recover_recovery_block(context, block)?;
+            }
+            observed_actions = actions;
+            state.observe_htlc_actions(block.height, block.hash, &htlc)?;
+            for opening in rewards {
+                crate::poseidon2_v8_multisig::track_v8_treasury_public_reward(
+                    &mut state.poseidon2_v8_treasuries,
+                    opening,
+                )?;
+            }
+        }
+        let WalletState {
+            poseidon2_v8,
+            poseidon2_v8_treasuries,
+            ..
+        } = &mut *state;
+        crate::poseidon2_v8_multisig::reconcile_v8_treasury_attempts(
+            poseidon2_v8_treasuries,
+            poseidon2_v8,
+            &observed_actions,
+        )?;
+        let WalletState {
+            poseidon2_v8,
+            private_spend_notes,
+            ..
+        } = &mut *state;
+        private_spend_notes.retain(|note| {
+            poseidon2_v8.canonical_hash(note.created_height) == Some(note.created_block_hash)
+        });
+        for note in private_spend_notes {
+            let spent = poseidon2_v8.has_canonical_nullifier(note.nullifier);
+            if spent && !note.spent {
+                private.spent += 1;
+            }
+            note.spent = spent;
+        }
+        state.reconcile_private_spend_attempts(&observed_actions)?;
+        state.reconcile_asset_spend_state()?;
+        state.reconcile_recovery_state()?;
+        state.validate_asset_spend_state()?;
+        state.validate_recovery_state()?;
+        state.validate_htlc_swaps()?;
+        if let Some(context) = &state.native_launch_context {
+            let pinned = context.current_context()?;
+            if state
+                .poseidon2_v8
+                .canonical_hash(0)
+                .is_some_and(|genesis| genesis != pinned.genesis_hash())
+            {
+                return Err(WalletError::InvalidState(
+                    "wallet mirror genesis differs from pinned launch context",
+                ));
+            }
+        }
+        Ok(private)
     }
 
     fn write_locked(&self) -> Result<(), WalletError> {

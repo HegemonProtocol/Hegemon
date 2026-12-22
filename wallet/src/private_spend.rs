@@ -101,6 +101,34 @@ pub fn recover_private_spend_note(
     commitment: Digest,
     ciphertext: &[u8],
 ) -> Result<Option<RecoveredPrivateSpendNote>, WalletError> {
+    private_spend_trials(
+        keys,
+        issued,
+        relation_digest,
+        chain_id,
+        output_slot,
+        commitment,
+        ciphertext,
+    )?
+    .next()
+    .map(|(_, result)| result)
+    .transpose()
+}
+
+pub(crate) type PrivateSpendTrial = (u32, Result<RecoveredPrivateSpendNote, WalletError>);
+
+/// The first result is the exact issued-first serial decision. When a page
+/// includes a restore range the caller can also retain all candidates that
+/// may take precedence after earlier blocks discover additional addresses.
+pub(crate) fn private_spend_trials<'a>(
+    keys: &'a DerivedKeys,
+    issued: &'a IssuedPrivateSpendAddresses,
+    relation_digest: [u8; 48],
+    chain_id: [u8; 32],
+    output_slot: u8,
+    commitment: Digest,
+    ciphertext: &'a [u8],
+) -> Result<impl Iterator<Item = PrivateSpendTrial> + 'a, WalletError> {
     let mut commitment_bytes = [0u8; 56];
     for (out, word) in commitment_bytes.chunks_exact_mut(8).zip(commitment) {
         out.copy_from_slice(&word.to_le_bytes());
@@ -115,25 +143,25 @@ pub fn recover_private_spend_note(
         .restore_search
         .into_iter()
         .flat_map(|(start, end)| start..=end)
-        .filter(|&index| !issued.contains(index));
-    for index in issued.issued_indices().chain(extra) {
+        .filter(move |&index| !issued.contains(index));
+    let trial = move |index| -> Result<_, WalletError> {
         let material = keys.poseidon2_v8_address(index)?;
         let Ok(plaintext) = ciphertext.decrypt(material.secret_key(), &context) else {
-            continue;
+            return Ok(None);
         };
         let Ok(payload) = PrivateNotePayload::decode(&plaintext, chain_id) else {
-            continue;
+            return Ok(None);
         };
         if payload.recipient_index != index {
-            continue;
+            return Ok(None);
         }
         let recipient = poseidon2_v8_words_from_canonical_bytes(material.pk_recipient)
             .map_err(|_| WalletError::InvalidState("noncanonical local private-spend recipient"))?;
         if payload.note.recipient_key != recipient {
-            continue;
+            return Ok(None);
         }
         if validate_stored_payload_owner(&payload, keys).is_err() {
-            continue;
+            return Ok(None);
         }
         let note = Note {
             value: payload.note.value,
@@ -144,14 +172,25 @@ pub fn recover_private_spend_note(
             randomness: payload.note.randomness,
         };
         if note_commitment(note).ok() != Some(commitment) {
-            continue;
+            return Ok(None);
         }
-        return Ok(Some(RecoveredPrivateSpendNote {
+        Ok(Some(RecoveredPrivateSpendNote {
             address_index: index,
             payload,
-        }));
-    }
-    Ok(None)
+        }))
+    };
+    // A discovery can insert a smaller index before the first issued hit
+    // (including an error), but cannot change the order of issued addresses.
+    // A lookahead address may also pass every other unissued address.
+    let first = issued
+        .issued_indices()
+        .find_map(|i| trial(i).transpose().map(|r| (i, r)));
+    let limit = first.as_ref().map(|(i, _)| *i);
+    Ok(first.into_iter().chain(
+        extra
+            .take_while(move |i| limit.is_none_or(|end| *i < end))
+            .filter_map(move |i| trial(i).transpose().map(|r| (i, r))),
+    ))
 }
 
 /// Exact authenticated payload retained only inside the encrypted wallet file.

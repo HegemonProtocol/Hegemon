@@ -109,6 +109,44 @@ impl NativeScanRoute {
             Self::Development(token) => store.apply_private_spend_development_block(block, token),
         }
     }
+
+    /// Validate the whole range against this sync's pinned target before any
+    /// wallet mutation. Source pages use one durable commit. Other routes
+    /// retain their existing per-block authority checks and persistence.
+    fn apply_page(
+        &self,
+        store: &WalletStore,
+        genesis: [u8; 32],
+        blocks: &[Poseidon2V8CanonicalBlock],
+        mut height: u64,
+        target_height: u64,
+        target_hash: [u8; 32],
+    ) -> Result<(u64, Vec<Poseidon2V8SyncDelta>), WalletError> {
+        if blocks.is_empty() {
+            return Err(WalletError::InvalidState("empty V8 canonical range"));
+        }
+        for block in blocks {
+            if block.height != height || height > target_height {
+                return Err(WalletError::InvalidState("unexpected V8 range height"));
+            }
+            if height == target_height && block.hash != target_hash {
+                return Err(WalletError::InvalidState(
+                    "V8 wallet sync target changed before commit",
+                ));
+            }
+            height = height
+                .checked_add(1)
+                .ok_or(WalletError::InvalidState("V8 sync height overflow"))?;
+        }
+        let deltas = match self {
+            Self::Source(token) => store.apply_private_spend_source_page(blocks, token)?,
+            _ => blocks
+                .iter()
+                .map(|block| self.apply(store, genesis, block))
+                .collect::<Result<_, _>>()?,
+        };
+        Ok((height, deltas))
+    }
 }
 
 fn require_rpc_identity(
@@ -602,20 +640,20 @@ impl AsyncWalletSyncEngine {
             .checked_add(1)
             .ok_or(WalletError::InvalidState("V8 sync height overflow"))?;
         while height <= target_height {
-            // Each non-empty page has a checked parent chain. Apply it one
-            // block at a time so an interruption leaves a resumable prefix.
             let blocks = self
                 .client
                 .canonical_block_range(height, target_height)
                 .await?;
-            if blocks.is_empty() {
-                return Err(WalletError::InvalidState("empty V8 canonical range"));
-            }
-            for block in blocks {
-                if block.height != height || height > target_height {
-                    return Err(WalletError::InvalidState("unexpected V8 range height"));
-                }
-                let delta = route.apply(&self.store, genesis_hash, &block)?;
+            let (next_height, deltas) = route.apply_page(
+                &self.store,
+                genesis_hash,
+                &blocks,
+                height,
+                target_height,
+                target_hash,
+            )?;
+            height = next_height;
+            for delta in deltas {
                 outcome.poseidon2_v8_blocks = outcome.poseidon2_v8_blocks.saturating_add(1);
                 outcome.poseidon2_v8_commitments = outcome
                     .poseidon2_v8_commitments
@@ -627,9 +665,6 @@ impl AsyncWalletSyncEngine {
                     .poseidon2_v8_recovered
                     .saturating_add(delta.recovered);
                 outcome.poseidon2_v8_spent = outcome.poseidon2_v8_spent.saturating_add(delta.spent);
-                height = height
-                    .checked_add(1)
-                    .ok_or(WalletError::InvalidState("V8 sync height overflow"))?;
             }
         }
         let tip = self.store.poseidon2_v8_tip()?;
@@ -889,6 +924,9 @@ impl SharedSyncEngine {
 }
 
 #[cfg(test)]
+mod birthday_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::viewing::{FullViewingKey, IncomingViewingKey};
@@ -899,7 +937,8 @@ mod tests {
     use rand::{rngs::StdRng, SeedableRng};
     use serde::Deserialize;
 
-    fn release_rpc_fixture() -> (serde_json::Value, serde_json::Value, [u8; 32], [u8; 32]) {
+    pub(super) fn release_rpc_fixture() -> (serde_json::Value, serde_json::Value, [u8; 32], [u8; 32])
+    {
         use serde_json::json;
         let manifest: serde_json::Value =
             serde_json::from_str(include_str!("../../config/mainnet/0.12/smzl.json")).unwrap();
@@ -1045,7 +1084,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let keys = recovered.derived_keys().unwrap().unwrap();
-        transfer(
+        let spend = transfer(
             &recovered,
             SpendInput::stored(&child, &keys, witness.path).unwrap(),
             child.nullifier,
@@ -1061,6 +1100,48 @@ mod tests {
             .unwrap()
             .iter()
             .any(|n| n.nullifier == child.nullifier && n.spent));
+
+        // Keep the serial snapshot as the reference. Rewind the restored
+        // wallet to the funded reward and replay both original proofs in one
+        // page. The second block must spend the child found in the first.
+        let target = reopened.poseidon2_v8_tip().unwrap();
+        let paged = WalletStore::open(&recovered_path, "recovered").unwrap();
+        paged
+            .rollback_poseidon2_v8_to(INCLUSION - 1, payment.parent_hash)
+            .unwrap();
+        assert_eq!(available(&paged), u128::from(REWARD));
+        assert!(paged.private_spend_notes().unwrap().is_empty());
+        let (_, deltas) = route
+            .apply_page(
+                &paged,
+                genesis,
+                &[payment, spend],
+                INCLUSION,
+                target.height,
+                target.block_hash,
+            )
+            .unwrap();
+        assert_eq!(deltas.len(), 2);
+        for delta in deltas {
+            assert_eq!((delta.recovered, delta.spent), (1, 1));
+            assert_eq!((delta.commitments, delta.ciphertexts), (2, 2));
+        }
+        drop(paged);
+        let replayed = WalletStore::open_read_only(&recovered_path, "recovered").unwrap();
+        assert_eq!(replayed.poseidon2_v8_tip().unwrap(), target);
+        assert_eq!(
+            replayed.private_spend_balance().unwrap(),
+            reopened.private_spend_balance().unwrap()
+        );
+        assert_eq!(
+            replayed.private_spend_notes_json(true).unwrap(),
+            reopened.private_spend_notes_json(true).unwrap()
+        );
+        assert!(replayed
+            .private_spend_notes()
+            .unwrap()
+            .iter()
+            .any(|n| n.solo_height == Some(SCHEDULE) && n.nullifier == child.nullifier && n.spent));
     }
 
     #[test]
@@ -1095,6 +1176,147 @@ mod tests {
         assert_eq!(pin.genesis_hash(), genesis);
         assert!(require_rpc_identity(&config, [1; 32], chain, Some(pin)).is_err());
         assert_eq!(reopened.poseidon2_v8_tip().unwrap().height, 0);
+    }
+
+    #[test]
+    fn source_page_rejects_bad_tail_then_retries_like_serial_replay() {
+        use crate::poseidon2_v8_coinbase::build_poseidon2_v8_coinbase_args;
+        use crate::poseidon2_v8_sync::tests::one_note_reward_action;
+
+        let (config, parameters, genesis, chain) = release_rpc_fixture();
+        let route = NativeScanRoute::source(&config, &parameters, genesis, 2).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.wallet");
+        let root = RootSecret::from_bytes([0x54; 32]);
+        let store = WalletStore::create_from_root(&path, "test", root.clone()).unwrap();
+        route.initialize(&store, genesis).unwrap();
+        let address = root
+            .derive()
+            .solo_payout_keys(chain, 1)
+            .poseidon2_v8_address(0)
+            .unwrap();
+        let reward = build_poseidon2_v8_coinbase_args(
+            &address.shielded_address(),
+            37,
+            &mut StdRng::seed_from_u64(2),
+        )
+        .unwrap()
+        .miner_note;
+        let first = Poseidon2V8CanonicalBlock {
+            height: 1,
+            hash: [0x68; 32],
+            parent_hash: genesis,
+            action_bytes: vec![one_note_reward_action(reward)],
+        };
+        let second = Poseidon2V8CanonicalBlock {
+            height: 2,
+            hash: [0x69; 32],
+            parent_hash: first.hash,
+            action_bytes: vec![],
+        };
+        let before = std::fs::read(&path).unwrap();
+        let tip = store.poseidon2_v8_tip().unwrap();
+        let balance = store.private_spend_balance().unwrap();
+        // Malformed bytes fail decoding. Two valid reward actions at the
+        // same height fail ordered replay after the first block's reward.
+        for actions in [vec![vec![0xff]], vec![first.action_bytes[0].clone(); 2]] {
+            let mut bad = second.clone();
+            bad.action_bytes = actions;
+            assert!(route
+                .apply_page(&store, genesis, &[first.clone(), bad], 1, 2, second.hash)
+                .is_err());
+            assert_eq!(store.poseidon2_v8_tip().unwrap(), tip);
+            assert_eq!(store.poseidon2_v8_canonical_hash(1).unwrap(), None);
+            assert_eq!(store.private_spend_balance().unwrap(), balance);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+
+        let page = [first, second];
+        let (next, deltas) = route
+            .apply_page(&store, genesis, &page, 1, 2, page[1].hash)
+            .unwrap();
+        assert_eq!(next, 3);
+        let serial =
+            WalletStore::create_from_root(dir.path().join("serial.wallet"), "test", root).unwrap();
+        route.initialize(&serial, genesis).unwrap();
+        let expected: Vec<_> = page
+            .iter()
+            .map(|block| route.apply(&serial, genesis, block).unwrap())
+            .collect();
+        assert_eq!(deltas, expected);
+        assert_eq!(deltas[0].ciphertexts, 1);
+        assert_eq!(deltas[1], Poseidon2V8SyncDelta::default());
+        let expected_balance = serial.private_spend_balance().unwrap();
+        assert_eq!(expected_balance.immature_coinbase.atoms, 37);
+        assert_eq!(store.private_spend_balance().unwrap(), expected_balance);
+        drop(store);
+        let reopened = WalletStore::open(&path, "test").unwrap();
+        assert_eq!(reopened.private_spend_balance().unwrap(), expected_balance);
+        for block in &page {
+            assert_eq!(
+                reopened
+                    .poseidon2_v8_canonical_tip_at_height(block.height)
+                    .unwrap(),
+                serial
+                    .poseidon2_v8_canonical_tip_at_height(block.height)
+                    .unwrap()
+            );
+        }
+        // A page boundary must not limit the granularity of reorg rollback.
+        reopened.rollback_poseidon2_v8_to(1, page[0].hash).unwrap();
+        let (_, retried) = route
+            .apply_page(&reopened, genesis, &page[1..], 2, 2, page[1].hash)
+            .unwrap();
+        assert_eq!(retried, expected[1..]);
+        assert_eq!(
+            reopened.poseidon2_v8_tip().unwrap(),
+            serial.poseidon2_v8_tip().unwrap()
+        );
+        assert_eq!(reopened.private_spend_balance().unwrap(), expected_balance);
+    }
+
+    #[test]
+    fn page_checks_heights_and_pinned_target_before_any_block_write() {
+        // The historical route writes each block immediately, so a changed
+        // file here would expose validation that ran too late.
+        let route = NativeScanRoute::Historical { chain_id: [7; 32] };
+        let genesis = [1; 32];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("historical.wallet");
+        let store =
+            WalletStore::create_from_root(&path, "test", RootSecret::from_bytes([8; 32])).unwrap();
+        route.initialize(&store, genesis).unwrap();
+        let block = |height: u8| Poseidon2V8CanonicalBlock {
+            height: u64::from(height),
+            hash: [height + 1; 32],
+            parent_hash: [height; 32],
+            action_bytes: vec![],
+        };
+        let before = std::fs::read(&path).unwrap();
+        for (page, target) in [
+            (vec![], block(2)),
+            (vec![block(1), block(3)], block(3)),
+            (vec![block(1), block(2)], block(1)),
+            (
+                vec![block(1), block(2)],
+                Poseidon2V8CanonicalBlock {
+                    hash: [9; 32],
+                    ..block(2)
+                },
+            ),
+        ] {
+            assert!(route
+                .apply_page(&store, genesis, &page, 1, target.height, target.hash)
+                .is_err());
+            assert_eq!(store.poseidon2_v8_tip().unwrap().height, 0);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        let (next, deltas) = route
+            .apply_page(&store, genesis, &[block(1), block(2)], 1, 3, block(3).hash)
+            .unwrap();
+        assert_eq!(next, 3);
+        assert_eq!(deltas, vec![Poseidon2V8SyncDelta::default(); 2]);
+        assert_eq!(store.poseidon2_v8_tip().unwrap().block_hash, block(2).hash);
     }
 
     #[test]

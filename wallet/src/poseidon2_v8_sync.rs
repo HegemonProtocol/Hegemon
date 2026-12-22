@@ -227,6 +227,13 @@ impl Poseidon2V8RetainedTestContext {
     }
 }
 
+// Shared by RPC decoding and native wallet page preparation. A normal
+// page fits in one chunk. A single large block may require several chunks.
+pub(crate) const MAX_NATIVE_PAGE_BLOCKS: u32 = 32;
+pub(crate) const MAX_NATIVE_ACTION_BODY_CHUNK_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_NATIVE_BLOCK_ACTIONS: usize = 10_000;
+pub(crate) const MAX_NATIVE_BLOCK_ACTION_BYTES: usize = 64 * 1024 * 1024;
+
 /// One canonical native block body fetched by hash from `chain_getBlock`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Poseidon2V8CanonicalBlock {

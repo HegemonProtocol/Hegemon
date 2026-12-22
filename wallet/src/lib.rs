@@ -1,4 +1,4 @@
-pub use protocol_versioning::RELEASE_VERSION;
+pub const RELEASE_VERSION: &str = "0.12.4";
 
 pub mod address;
 pub mod asset_recovery_build_v1;

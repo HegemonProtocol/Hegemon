@@ -63,7 +63,10 @@ use crate::error::WalletError;
 use crate::hx512_lifecycle::Hx512CandidateRpcRequest;
 use crate::notes::NoteCiphertext;
 use crate::poseidon2_v8::{poseidon2_v8_production_selection_at, WalletProofRoute};
-use crate::poseidon2_v8_sync::{canonical_action_id_exact, Poseidon2V8CanonicalBlock};
+use crate::poseidon2_v8_sync::{
+    canonical_action_id_exact, Poseidon2V8CanonicalBlock, MAX_NATIVE_ACTION_BODY_CHUNK_BYTES,
+    MAX_NATIVE_BLOCK_ACTIONS, MAX_NATIVE_BLOCK_ACTION_BYTES,
+};
 use crate::prover::FreshTransactionProofAuthority;
 use crate::rpc::TransactionBundle;
 use crate::store::NoteSource;
@@ -186,14 +189,11 @@ const NULLIFIER_PAGE_LIMIT: u64 = 1024;
 const DEFAULT_MAX_NULLIFIERS: u64 = 1_000_000;
 const MAX_RPC_STORAGE_VALUE_BYTES: usize = 64 * 1024;
 const NATIVE_ACTION_BODY_CHUNK_RPC_SCHEMA: &str = "hegemon.native.action-body-chunk-v1";
-const MAX_NATIVE_ACTION_BODY_CHUNK_BYTES: usize = 1024 * 1024;
-const MAX_NATIVE_BLOCK_ACTIONS: usize = 10_000;
 const MAX_NATIVE_BLOCK_ACTION_PAYLOAD_BYTES: usize = 2 * 1024 * 1024 + 16 * 1024;
 const MAX_NATIVE_RECOVERY_ACTION_BYTES: usize =
     transaction_circuit::asset_recovery_wire_v1::MAX_SPEND_ACTION_BYTES + 512;
 const MAX_NATIVE_RECOVERY_RPC_REQUEST_BYTES: usize =
     4 * transaction_circuit::asset_recovery_wire_v1::MAX_SPEND_ACTION_BYTES.div_ceil(3) + 16 * 1024;
-const MAX_NATIVE_BLOCK_ACTION_BYTES: usize = 64 * 1024 * 1024;
 const MAX_NATIVE_ACTION_BODY_BYTES: usize =
     MAX_NATIVE_BLOCK_ACTION_BYTES + 5 * (MAX_NATIVE_BLOCK_ACTIONS + 1);
 const MAX_NATIVE_ACTION_BODY_CHUNKS: usize =

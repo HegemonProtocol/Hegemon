@@ -5,6 +5,7 @@ use super::{
     CanonicalActionBodyChunkResponse, NodeRpcClient, Poseidon2V8CanonicalBlock, RpcError,
     RpcTransport, WalletError, MAX_NATIVE_ACTION_BODY_CHUNK_BYTES,
 };
+use crate::poseidon2_v8_sync::MAX_NATIVE_PAGE_BLOCKS as MAX_BLOCKS;
 use jsonrpsee_core::{params::ArrayParams, rpc_params};
 use jsonrpsee_http_client::transport::Error as HttpError;
 use rand::Rng;
@@ -16,7 +17,6 @@ use std::time::Duration;
 
 const RANGE: &str = "chain_getBlockActionsRange";
 const CHUNK: &str = "chain_getBlockActionsChunk";
-const MAX_BLOCKS: u32 = 32;
 
 #[derive(Default)]
 struct ReadRetries {

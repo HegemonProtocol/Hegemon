@@ -1235,6 +1235,11 @@ fn decode_private_spend_launch(
     }))
 }
 
+#[path = "poseidon2_v8_source_page.rs"]
+mod source_page;
+use source_page::{payout_height, PrivateTrials};
+pub(crate) use source_page::{prepare_source_page, PreparedSourceBlock};
+
 impl Poseidon2V8WalletState {
     /// Called inside WalletStore's mirror transaction after successful projection.
     /// Recovery does not verify proofs; it consumes the same trusted-node body.
@@ -1245,17 +1250,7 @@ impl Poseidon2V8WalletState {
         issued: &crate::private_spend::IssuedPrivateSpendAddresses,
         context: LaunchWalletContext,
     ) -> Result<Vec<crate::private_spend::StoredPrivateSpendNote>, WalletError> {
-        let solo_height = match (issued.solo_chain, issued.solo_height) {
-            (None, None) => None,
-            (Some(chain), Some(height)) if chain == context.chain_id() && height > 0 => {
-                Some(height)
-            }
-            _ => {
-                return Err(invalid(
-                    "private payout child differs from pinned chain or height",
-                ))
-            }
-        };
+        let solo_height = payout_height(issued, context)?;
         let index = self
             .blocks
             .len()
@@ -1265,7 +1260,7 @@ impl Poseidon2V8WalletState {
             block,
             index,
             keys,
-            Some(issued),
+            PrivateTrials::Live(Some(issued)),
             solo_height,
             context,
         )
@@ -1364,7 +1359,14 @@ impl Poseidon2V8WalletState {
         if nullifiers.next().is_some() {
             return Err(invalid("historical private-spend nullifiers missing"));
         }
-        self.recover_private_spend_occurrences(block, index, keys, None, Some(solo_height), context)
+        self.recover_private_spend_occurrences(
+            block,
+            index,
+            keys,
+            PrivateTrials::Live(None),
+            Some(solo_height),
+            context,
+        )
     }
 
     fn recover_private_spend_occurrences(
@@ -1372,24 +1374,18 @@ impl Poseidon2V8WalletState {
         block: &Poseidon2V8CanonicalBlock,
         index: usize,
         keys: &DerivedKeys,
-        issued: Option<&crate::private_spend::IssuedPrivateSpendAddresses>,
+        mut trials: PrivateTrials<'_>,
         solo_height: Option<u64>,
         context: LaunchWalletContext,
     ) -> Result<Vec<crate::private_spend::StoredPrivateSpendNote>, WalletError> {
-        use crate::private_spend::{
-            recover_private_spend_note, IssuedPrivateSpendAddresses, StoredPrivateSpendNote,
-        };
+        use crate::private_spend::StoredPrivateSpendNote;
         use protocol_shielded_pool::private_spend_transport as transport;
-        use synthetic_crypto::private_note_payload::NoteState;
         let stored = self
             .blocks
             .get(index)
             .filter(|b| b.block_hash == block.hash && b.height == block.height)
             .ok_or(invalid("private-spend recovery block was not projected"))?;
-        // A payout address is always child index zero. Never apply the root's
-        // issuance or restore ranges to the separate payout identity.
         let child = solo_height.map(|h| keys.solo_payout_keys(context.chain_id(), h));
-        let child_issued = IssuedPrivateSpendAddresses::default();
         let mut position = stored.leaf_count_before;
         let mut recovered = Vec::new();
         for encoded in &block.action_bytes {
@@ -1416,47 +1412,30 @@ impl Poseidon2V8WalletState {
                                 "private-spend recovery occurrence differs from mirror",
                             ));
                         }
-                        let recover =
-                            |owner: &DerivedKeys, addresses: &IssuedPrivateSpendAddresses| {
-                                recover_private_spend_note(
-                                    owner,
-                                    addresses,
-                                    decoded.public.relation_digest,
-                                    decoded.public.chain_id,
-                                    slot as u8,
-                                    commitment,
-                                    decoded.ciphertexts[slot],
-                                )
+                        if let Some((note, is_child)) =
+                            trials.next(&decoded, slot, keys, child.as_ref())?
+                        {
+                            let owner = if is_child {
+                                child
+                                    .as_ref()
+                                    .ok_or(invalid("missing private payout child"))?
+                            } else {
+                                keys
                             };
-                        let root_note = issued.map(|a| recover(keys, a)).transpose()?.flatten();
-                        if let Some(note) = root_note {
-                            recovered.push(StoredPrivateSpendNote::new(
+                            let mut stored = StoredPrivateSpendNote::new(
                                 note,
-                                keys,
+                                owner,
                                 context.chain_id(),
                                 commitment,
                                 position,
                                 block.height,
                                 block.hash,
-                            )?);
-                        } else if let Some(owner) = &child {
-                            if let Some(note) = recover(owner, &child_issued)?.filter(|note| {
-                                note.address_index == 0
-                                    && matches!(&note.payload.state, NoteState::Ordinary { .. })
-                            }) {
-                                let mut stored = StoredPrivateSpendNote::new(
-                                    note,
-                                    owner,
-                                    context.chain_id(),
-                                    commitment,
-                                    position,
-                                    block.height,
-                                    block.hash,
-                                )?;
+                            )?;
+                            if is_child {
                                 stored.solo_height = solo_height;
                                 stored.spent = self.has_canonical_nullifier(stored.nullifier);
-                                recovered.push(stored);
                             }
+                            recovered.push(stored);
                         }
                         position = position
                             .checked_add(1)
@@ -1548,6 +1527,7 @@ impl Poseidon2V8WalletState {
                 _ => (),
             }
         }
+        trials.finish()?;
         for reward in &stored.released_rewards {
             for note in &reward.notes {
                 if self
@@ -1708,50 +1688,72 @@ impl Poseidon2V8WalletState {
         block: &Poseidon2V8CanonicalBlock,
         context: LaunchWalletContext,
     ) -> Result<(), WalletError> {
-        use protocol_shielded_pool::private_spend_transport as t;
-        // A capability/lifetime probe, not a claim that an empty block has proof.
-        crate::private_spend_rpc::require_private_spend_source(context, block.height, 1)?;
+        Self::check_private_spend_source_height(block.height, context)?;
         for encoded in &block.action_bytes {
-            let wire = decode_canonical_action_exact(encoded)?;
-            if wire.family_id != FAMILY_SHIELDED_POOL {
-                return Err(invalid("private source block contains another family"));
+            Self::verify_private_spend_source_action(encoded, context, block.height, |_| Ok(()))?;
+        }
+        Ok(())
+    }
+
+    fn check_private_spend_source_height(
+        height: u64,
+        context: LaunchWalletContext,
+    ) -> Result<(), WalletError> {
+        // A capability/lifetime probe, not a claim that an empty block has proof.
+        crate::private_spend_rpc::require_private_spend_source(context, height, 1)
+    }
+
+    // Shared by single-block verification and the page workers. Keep trials
+    // on the exact decoded carrier only after its source and proof checks.
+    fn verify_private_spend_source_action(
+        encoded: &[u8],
+        context: LaunchWalletContext,
+        height: u64,
+        on_verified: impl FnOnce(
+            &protocol_shielded_pool::private_spend_transport::DecodedPrivateSpend<'_>,
+        ) -> Result<(), WalletError>,
+    ) -> Result<(), WalletError> {
+        use protocol_shielded_pool::private_spend_transport as t;
+        let wire = decode_canonical_action_exact(encoded)?;
+        if wire.family_id != FAMILY_SHIELDED_POOL {
+            return Err(invalid("private source block contains another family"));
+        }
+        match wire.action_id {
+            launch_candidate::ALLOCATED_REWARD_ACTION_ID => {
+                // The canonical node verifies allocated-reward issuance;
+                // the mirror still parses its exact normal reward route.
+                decode_v8_coinbase(wire)?;
             }
-            match wire.action_id {
-                launch_candidate::ALLOCATED_REWARD_ACTION_ID => {
-                    // The canonical node verifies allocated-reward issuance;
-                    // the mirror still parses its exact normal reward route.
-                    decode_v8_coinbase(wire)?;
-                }
-                t::ACTION_ID => {
-                    let (_, args) = private_spend_journal_projection(encoded)?;
-                    let decoded = t::decode_exact(private_spend_expected(context)?, &args)
-                        .map_err(surface)?;
-                    crate::private_spend_rpc::require_private_spend_source(
-                        context,
-                        block.height,
-                        decoded.proof.len(),
-                    )?;
-                    let p = &decoded.public;
-                    let public = transaction_circuit::private_spend::PrivateSpendPublic {
-                        chain_id: p.chain_id,
-                        reference_parent_hash: p.reference_parent_hash,
-                        reference_parent_height: p.reference_parent_height,
-                        merkle_root: p.merkle_root,
-                        fee: p.fee,
-                        nullifiers: p.nullifiers,
-                        commitments: p.commitments,
-                        ciphertext_commitments: p.ciphertext_commitments,
-                        secret_release: p.secret_release,
-                        released_secret: p.released_secret,
-                    };
-                    transaction_circuit::private_spend::verify_candidate(&public, decoded.proof)
-                        .map_err(surface)?;
-                }
-                _ => {
-                    return Err(invalid(
-                        "private source block permits only actions 12 and 15",
-                    ))
-                }
+            t::ACTION_ID => {
+                let (_, args) = private_spend_journal_projection(encoded)?;
+                let decoded =
+                    t::decode_exact(private_spend_expected(context)?, &args).map_err(surface)?;
+                crate::private_spend_rpc::require_private_spend_source(
+                    context,
+                    height,
+                    decoded.proof.len(),
+                )?;
+                let p = &decoded.public;
+                let public = transaction_circuit::private_spend::PrivateSpendPublic {
+                    chain_id: p.chain_id,
+                    reference_parent_hash: p.reference_parent_hash,
+                    reference_parent_height: p.reference_parent_height,
+                    merkle_root: p.merkle_root,
+                    fee: p.fee,
+                    nullifiers: p.nullifiers,
+                    commitments: p.commitments,
+                    ciphertext_commitments: p.ciphertext_commitments,
+                    secret_release: p.secret_release,
+                    released_secret: p.released_secret,
+                };
+                transaction_circuit::private_spend::verify_candidate(&public, decoded.proof)
+                    .map_err(surface)?;
+                on_verified(&decoded)?;
+            }
+            _ => {
+                return Err(invalid(
+                    "private source block permits only actions 12 and 15",
+                ))
             }
         }
         Ok(())

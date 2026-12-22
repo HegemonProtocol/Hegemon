@@ -1,9 +1,60 @@
-//! The stored birthday documents the initial scan. It never grants a
-//! restored or reopened handle permission to skip looking for payments.
+//! A birthday never grants a reopened handle permission to skip trials.
+//! Explicit restore may reuse a trusted encrypted checkpoint through the
+//! original birthday. All subsequent blocks follow normal ownership rules.
 use super::*;
 use std::sync::atomic::Ordering;
 
 impl WalletState {
+    /// Called on a throwaway copy of an authenticated backup, before clearing
+    /// its local journals. Never infer an earlier checkpoint from the last
+    /// synced height or from the first detected payment.
+    pub(super) fn restore_birth_checkpoint(
+        &mut self,
+        authority: &crate::private_spend_rpc::SourcePrivateSpendAuthority,
+        canonical: Option<[u8; 32]>,
+    ) -> Result<Option<u64>, WalletError> {
+        let Some((genesis, height, hash)) = self.private_spend_birth else {
+            return Ok(None);
+        };
+        let context = authority.context();
+        if genesis != context.genesis_hash() {
+            return Err(WalletError::InvalidState("birthday network mismatch"));
+        }
+        if height == 0
+            || canonical != Some(hash)
+            || self.poseidon2_v8.canonical_hash(height) != Some(hash)
+            || self.poseidon2_v8.canonical_hash(0) != Some(genesis)
+            || self.private_spend_relation_digest.is_none()
+            || self.private_spend_issued.solo_height.is_some()
+            || !self.poseidon2_v8_treasuries.is_empty()
+            || !self.multisig_accounts.is_empty()
+            || self
+                .private_spend_notes
+                .iter()
+                .any(|n| n.created_height <= height)
+        {
+            return Ok(None);
+        }
+        let Some(pin) = &self.native_launch_context else {
+            return Ok(None);
+        };
+        pin.require_match(context)?;
+        authority.authorize(context, height, 1)?;
+        self.validate_private_spend_source_pin()?;
+        // Undo all post-birth activity, including spends, released rewards
+        // and the membership tree. Leave the original backup untouched.
+        let mirror = &mut self.poseidon2_v8;
+        if mirror.tip()?.height != height {
+            mirror.rollback_to(height, hash)?;
+        }
+        if mirror.history_notes().next().is_some() || !mirror.immature_owned_rewards()?.is_empty() {
+            return Ok(None);
+        }
+        let (stablecoin_root, note_root) = context.source_genesis_roots()?;
+        mirror.ensure_launch_genesis(genesis, stablecoin_root, note_root)?;
+        Ok(Some(height))
+    }
+
     pub(super) fn validate_private_spend_birthday(&self) -> Result<(), WalletError> {
         let Some((genesis, height, hash)) = self.private_spend_birth else {
             return Ok(());
@@ -52,6 +103,18 @@ impl FreshBirthScan {
         Ok(())
     }
 
+    pub fn apply_page(
+        &self,
+        blocks: &[Poseidon2V8CanonicalBlock],
+        source: &crate::private_spend_rpc::SourcePrivateSpendAuthority,
+    ) -> Result<(), WalletError> {
+        if blocks.iter().any(|b| b.height > self.height) {
+            return Err(WalletError::InvalidArgument("block past wallet birthday"));
+        }
+        self.store.apply_private_spend_source_page(blocks, source)?;
+        Ok(())
+    }
+
     /// Only the exact, linked birth prefix can be committed without trials.
     /// On a replacement branch return to the original H0 snapshot so the
     /// caller can scan the whole branch with ownership checks enabled.
@@ -73,6 +136,11 @@ impl FreshBirthScan {
 }
 
 impl WalletStore {
+    /// Height to check against a trusted node for opt-in same-chain recovery.
+    pub fn private_spend_birthday_height(&self) -> Result<Option<u64>, WalletError> {
+        self.with_state(|s| Ok(s.private_spend_birth.map(|(_, height, _)| height)))
+    }
+
     /// Only for fresh random keys, generated *after* observing the trusted
     /// node's pinned tip. Imported keys never enter this constructor.
     pub fn create_full_at_tip<P: AsRef<Path>>(

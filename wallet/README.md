@@ -45,7 +45,7 @@ The wallet crate exposes a `wallet` binary with the following common flows:
 | `cargo run -p wallet --bin wallet -- payment-proof purge --store ~/.synthetic/wallet.db --tx 0x... --output 0` | Prompts for the passphrase, then purges a retained outgoing disclosure record. Proof create/verify commands are unavailable in the SmallWood-only release. |
 | `cargo run -p wallet --bin wallet -- export-viewing-key --store ~/.synthetic/wallet.db --out ivk.json` | Exports sensitive incoming viewing material. Keep it private. A viewing key cannot issue an address. |
 
-For native node RPC commands (`node-sync`, `node-daemon`, `node-send`), pass `--ws-url`. The flag name is historical: one-shot commands such as `status`, `node-sync`, and `node-send` accept `http://` and `ws://` endpoints, while subscription-backed daemon mode still requires WebSocket. The wallet stores all secrets, tracked notes, pending transactions, and local Merkle tree cursors inside an encrypted file (Argon2 key derivation + ChaCha20-Poly1305). Every mutation writes through to disk using a temp-file + rename flow so abrupt crashes never leave a partially written store.
+For native node RPC commands (`node-sync`, `node-daemon`, `node-send`), pass `--ws-url`. The flag name is historical: one-shot commands such as `status`, `node-sync`, and `node-send` accept `http://` and `ws://` endpoints, while subscription-backed daemon mode still requires WebSocket. The wallet stores all secrets, tracked notes, pending transactions, and local Merkle tree cursors inside an encrypted file (Argon2 key derivation + ChaCha20-Poly1305). Wallet updates use temporary files and atomic rename. Native source sync in v0.12.4 publishes a complete verified page at a time.
 
 ### Syncing and daemon workflow
 
@@ -79,6 +79,47 @@ To adjust the search size, pass `--lookahead N` to `bootstrap-recover` with 0 th
 Unlike lookahead, this explicitly registers and reserves every index from 50 through 80. Repeat for additional ranges of up to 1,024 indices each. Additional indices increase decryption work. To widen a finished scan, start again from the backup into another fresh destination. The saved chain journal does not retain every historical ciphertext.
 
 A new timestamped attempt, a nonempty restore search or a connected wallet birthday writes encrypted format V22. Upgrade all readers of the same file first. Older readers cannot open V22. Existing V20 and V21 files remain readable and old attempts have an unknown creation time.
+
+### Faster native sync and same-network restore in v0.12.4
+
+The native wallet uses up to four CPU workers by default, limited by the
+available parallelism. Set `HEGEMON_WALLET_SCAN_WORKERS` to an integer
+from 1 through 8 to tune CPU usage. One worker runs checks serially.
+The wallet verifies each new transaction proof and tries the recipient
+keys locally. It saves the completed page as one encrypted update.
+After interruption, run `status` again to resume at the last saved page.
+If storage reports an error, close and reopen the wallet before retrying.
+A directory sync error after atomic rename can leave the completed page
+visible on disk while the open wallet has rolled back its in-memory tip.
+The maximum page is 32 blocks and 1 MiB, with larger single blocks
+fetched separately. A newly created connected wallet still publishes
+its initial scan only when it reaches the exact observed creation block.
+
+For a **trusted encrypted backup** created with connected `private-spend new`
+on this same network, the following opt-in restore can skip downloading and
+replaying the history already verified through the creation block. Use
+your own trusted node. It can observe the height requested. Keep the
+original backup and use a new destination. Reconcile pending payments
+using the original wallet before spending from any recovered copy.
+
+    private-spend --wallet "$NEW" --manifest "$MANIFEST" --genesis "$GENESIS" --rpc "$RPC" bootstrap-recover --source "$BACKUP" --use-birthday
+    private-spend --wallet "$NEW" --manifest "$MANIFEST" --genesis "$GENESIS" --rpc "$RPC" status
+
+A numeric `restore_checkpoint_height` means the destination holds the
+verified mirror through that block. The next sync scans from the following
+block and rolls back as needed on a reorganization. The wallet discards
+later activity and local spending attempts during restore. The default
+20-index search still applies. The destination stores its starting point
+as a normal synced tip, leaving the V22 search and birthday fields mutually
+exclusive. Retain the connected original for another fast restore.
+
+A null checkpoint means a complete scan is needed. This covers missing,
+detached and incomplete birthdays, contradictory prior ownership, and
+unsupported solo or shared accounts. A conflicting network identity fails.
+Use ordinary offline `bootstrap-recover` for a network reset, an independent
+full replay, or to add sparse `recovery-range` registrations before sync.
+A height entered by hand cannot supply the required commitment tree and
+reward history.
 
 ### Ordinary transfers to a solo payout schedule
 

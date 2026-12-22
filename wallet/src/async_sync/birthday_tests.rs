@@ -1,0 +1,235 @@
+//! Checkpoints are trusted, authenticated local snapshots. The synthetic
+//! blocks below use the release authority, including real reward ownership.
+use super::{tests::release_rpc_fixture, NativeScanRoute, Poseidon2V8CanonicalBlock, WalletStore};
+use crate::poseidon2_v8_coinbase::build_poseidon2_v8_coinbase_args;
+use crate::poseidon2_v8_sync::tests::one_note_reward_action;
+use rand::{rngs::StdRng, SeedableRng};
+use std::fs;
+
+fn block(height: u64, parent_hash: [u8; 32], tag: u8) -> Poseidon2V8CanonicalBlock {
+    Poseidon2V8CanonicalBlock {
+        height,
+        hash: [tag; 32],
+        parent_hash,
+        action_bytes: vec![],
+    }
+}
+
+fn reward(store: &WalletStore, chain: [u8; 32], height: u64) -> Vec<u8> {
+    let address = store
+        .derived_keys()
+        .unwrap()
+        .unwrap()
+        .solo_payout_keys(chain, height)
+        .poseidon2_v8_address(0)
+        .unwrap()
+        .shielded_address();
+    one_note_reward_action(
+        build_poseidon2_v8_coinbase_args(&address, 37, &mut StdRng::seed_from_u64(height))
+            .unwrap()
+            .miner_note,
+    )
+}
+
+#[test]
+fn birthday_restore_trims_newer_history_then_rescans_payments_and_replacements() {
+    let (config, params, genesis, chain) = release_rpc_fixture();
+    let NativeScanRoute::Source(token) =
+        NativeScanRoute::source(&config, &params, genesis, 3).unwrap()
+    else {
+        unreachable!()
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("backup");
+    let dest = temp.path().join("restore");
+    let first = block(1, genesis, 1);
+    let second = block(2, first.hash, 2);
+    let original = WalletStore::create_full_at_tip(&path, "test", genesis, 2, second.hash).unwrap();
+    let stage = original.start_fresh_birth_scan(&token).unwrap();
+    let h0 = fs::read(&path).unwrap();
+    stage.apply_page(&[first, second.clone()], &token).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), h0);
+    let original = stage.finish().unwrap();
+    let at_birth = original.poseidon2_v8_tip().unwrap();
+    let mut third = block(3, second.hash, 3);
+    third.action_bytes.push(reward(&original, chain, 3));
+    original
+        .apply_private_spend_source_block(&third, &token)
+        .unwrap();
+    let expected = original.private_spend_balance().unwrap();
+    assert_eq!(expected.immature_coinbase.atoms, 37);
+    drop(original);
+
+    let before = fs::read(&path).unwrap();
+    let backup = WalletStore::open_read_only(&path, "test").unwrap();
+    assert_eq!(backup.private_spend_birthday_height().unwrap(), Some(2));
+    let anchor = Some((&token, Some(second.hash)));
+    assert!(backup
+        .recover_private_spend_snapshot(&path, "test", 20, anchor)
+        .is_err());
+    let (restored, checkpoint) = backup
+        .recover_private_spend_snapshot(&dest, "new", 20, anchor)
+        .unwrap();
+    assert_eq!(checkpoint, Some(2));
+    assert_eq!(restored.poseidon2_v8_tip().unwrap(), at_birth);
+    assert_eq!(
+        restored
+            .private_spend_balance()
+            .unwrap()
+            .immature_coinbase
+            .atoms,
+        0
+    );
+    drop(restored);
+    let restored = WalletStore::open(&dest, "new").unwrap();
+    assert_eq!(
+        restored.private_spend_restore_search().unwrap(),
+        Some((1, 20))
+    );
+    assert_eq!(restored.private_spend_birthday_height().unwrap(), None);
+    restored
+        .apply_private_spend_source_page(&[third], &token)
+        .unwrap();
+    assert_eq!(restored.private_spend_balance().unwrap(), expected);
+
+    // A fork can pay these keys even below their original creation height.
+    restored.rollback_poseidon2_v8_to(0, genesis).unwrap();
+    let mut replacement = block(1, genesis, 9);
+    replacement.action_bytes.push(reward(&restored, chain, 1));
+    restored
+        .apply_private_spend_source_page(&[replacement], &token)
+        .unwrap();
+    assert_eq!(
+        restored
+            .private_spend_balance()
+            .unwrap()
+            .immature_coinbase
+            .atoms,
+        37
+    );
+    for (label, hash) in [("absent", None), ("fork", Some([99; 32]))] {
+        let (reset, height) = backup
+            .recover_private_spend_snapshot(
+                temp.path().join(label),
+                "new",
+                20,
+                Some((&token, hash)),
+            )
+            .unwrap();
+        assert_eq!(height, None);
+        assert!(reset.pinned_launch_context().unwrap().is_none());
+        assert_eq!(reset.poseidon2_v8_canonical_hash(0).unwrap(), None);
+    }
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn birthday_restore_rejects_other_network_and_never_skips_an_owned_prefix() {
+    let (config, params, genesis, chain) = release_rpc_fixture();
+    let NativeScanRoute::Source(token) =
+        NativeScanRoute::source(&config, &params, genesis, 1).unwrap()
+    else {
+        unreachable!()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for kind in ["wrong", "unverified", "missing", "owned"] {
+        let path = dir.path().join(kind);
+        let original = if kind == "missing" {
+            WalletStore::create_full_if_missing(&path, "test").unwrap()
+        } else {
+            let network = if kind == "wrong" { [7; 32] } else { genesis };
+            WalletStore::create_full_at_tip(&path, "test", network, 1, [1; 32]).unwrap()
+        };
+        if kind == "owned" {
+            original
+                .initialize_private_spend_source_context(&token)
+                .unwrap();
+            let mut owned = block(1, genesis, 1);
+            owned.action_bytes.push(reward(&original, chain, 1));
+            original
+                .apply_private_spend_source_block(&owned, &token)
+                .unwrap();
+            assert_eq!(
+                original
+                    .private_spend_balance()
+                    .unwrap()
+                    .immature_coinbase
+                    .atoms,
+                37
+            );
+        }
+        drop(original);
+        let original = WalletStore::open_read_only(&path, "test").unwrap();
+        let dest = path.with_extension("new");
+        let result = original.recover_private_spend_snapshot(
+            &dest,
+            "new",
+            20,
+            Some((&token, Some([1; 32]))),
+        );
+        if kind == "wrong" {
+            assert!(result.is_err());
+            assert!(!dest.exists());
+        } else {
+            let (reset, height) = result.unwrap();
+            assert_eq!(height, None);
+            assert_eq!(reset.poseidon2_v8_canonical_hash(0).unwrap(), None);
+        }
+    }
+}
+
+#[test]
+fn source_page_write_failure_restores_the_complete_previous_snapshot() {
+    let (config, params, genesis, chain) = release_rpc_fixture();
+    let NativeScanRoute::Source(token) =
+        NativeScanRoute::source(&config, &params, genesis, 2).unwrap()
+    else {
+        unreachable!()
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("wallet");
+    let previous = temp.path().join("saved");
+    let store = WalletStore::create_full_if_missing(&path, "test").unwrap();
+    store
+        .initialize_private_spend_source_context(&token)
+        .unwrap();
+    let mut first = block(1, genesis, 1);
+    first.action_bytes.push(reward(&store, chain, 1));
+    let page = [first, block(2, [1; 32], 2)];
+    let before = fs::read(&path).unwrap();
+    assert!(store.apply_private_spend_source_page(&[], &token).is_err());
+    assert!(store
+        .apply_private_spend_source_page(&vec![page[0].clone(); 33], &token)
+        .is_err());
+    fs::rename(&path, &previous).unwrap();
+    fs::create_dir(&path).unwrap(); // A staged file cannot replace a directory.
+    assert!(store
+        .apply_private_spend_source_page(&page, &token)
+        .is_err());
+    assert_eq!(store.poseidon2_v8_tip().unwrap().height, 0);
+    assert_eq!(
+        store
+            .private_spend_balance()
+            .unwrap()
+            .immature_coinbase
+            .atoms,
+        0
+    );
+    fs::remove_dir(&path).unwrap();
+    fs::rename(&previous, &path).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), before);
+    store
+        .apply_private_spend_source_page(&page, &token)
+        .unwrap();
+    drop(store);
+    let reopened = WalletStore::open_read_only(&path, "test").unwrap();
+    assert_eq!(reopened.poseidon2_v8_tip().unwrap().height, 2);
+    assert_eq!(
+        reopened
+            .private_spend_balance()
+            .unwrap()
+            .immature_coinbase
+            .atoms,
+        37
+    );
+}

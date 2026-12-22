@@ -1696,7 +1696,7 @@ separate observations. The wallet never retries the payment automatically.
 The encrypted V22 envelope leaves the positional V20/V21 payload intact.
 It records optional attempt times by matching ID, the original creation
 block for new keys, and a bounded interval to try during recovery. The
-persisted birthday grants no scan shortcut on restore or reopen. A fresh
+persisted birthday alone grants no scan shortcut. A fresh
 creation handle can enter an exclusive first scan that omits historical
 key trials. The encrypted store remains at genesis until the linked
 history reaches the exact observed height and hash. Interruption leaves
@@ -1710,6 +1710,31 @@ registration reserves every requested address. On a second restore,
 trial indices below the saved cursor stay in the historical registry.
 The remaining trial suffix is combined with the new search window.
 Only indices in these bounded intervals are added.
+
+The v0.12.4 wallet can explicitly reuse a trusted encrypted single-key
+backup's local mirror through the creation block. The source authority,
+genesis, launch identity, relation, genesis roots and creation hash must
+agree with the backup and trusted node. The wallet rolls a private copy
+back to that height and checks for contradictory ownership. It resets
+the spending journals and keeps the commitment tree, canonical references,
+nullifiers, maturity queue and undo data. This reuses already verified
+local history under the same trust assumption as reopening the backup.
+It does not authenticate an external snapshot. The new store records the
+checkpoint as its ordinary synced tip. Recovery search bounds retain
+their V22 encoding. Default recovery rebuilds everything from genesis.
+
+The native source path prepares independent action proofs and private
+output trials in a bounded set of CPU workers. Preparation borrows the
+exact block bytes. Each worker uses the same source verifier as serial
+replay and checks the proof before attempting a private decryption.
+When the search interval is active, earlier discoveries can promote an
+address ahead of another candidate. Resolve those candidates in serial
+registry order between blocks. Apply parent and reference checks,
+commitments, nullifiers, reward maturity, ownership positions and journals
+in block order under one wallet lock. Each page takes one undo snapshot
+and publishes one encrypted file. The exclusive creation scan retains its
+original all-or-genesis publication rule. Issuance, reservations, signing
+and submission keep their existing durability boundaries.
 
 A full wallet can opt in to one ordinary transfer recipient from its solo
 payout schedule. Matching requires the entire address at index zero of the
