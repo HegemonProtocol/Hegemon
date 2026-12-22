@@ -14,8 +14,8 @@ A native wallet owner should get the same spendable history faster, including af
 - [x] 2026-12-22 03:07 UTC. Added per-action worker scheduling, failure, rollback and payment tests, shared bounds and usage docs. Changed Rust files pass pinned rustfmt.
 - [x] 2026-12-22 03:20 UTC. Both release baselines verified the pinned chain and reopened cleanly.
 - [x] 2026-12-22 03:28 UTC. Built wallet, private-spend and walletd with Rust 1.91.1. The optimized wallet suites passed 447 tests and skipped 15. The separate real two-proof recovery and spend test passed in 61.94 s.
-- [ ] Measure the candidate on the same local chain.
-- [ ] Record scope, reproducible results, and remaining limits.
+- [x] 2026-12-22 03:42 UTC. Completed all six timings and the separate V22 cross-version reopen check.
+- [x] 2026-12-22 03:43 UTC. Recorded the measured costs, scope and limitations in wallet/benchmarks/v0.12.4-sync.md.
 
 ## Surprises & Discoveries
 
@@ -29,6 +29,8 @@ The node already serves up to 32 complete blocks per request. WalletStore still 
 - 2026-12-22, Codex. Keep the existing encrypted file format. A restored wallet uses its ordinary synced tip and retains search bounds. Keep the original backup for another fast restore. Recovery ranges added manually still require full recovery.
 
 ## Outcomes & Retrospective
+
+The [local comparison](../wallet/benchmarks/v0.12.4-sync.md) shows a 5,200-block rescan falling from 1,356.26 to 649.77 seconds with four workers. Peak RSS rose from 174 to 399 MiB. The H900 backup reached H1000 in 17.14 seconds including checkpoint restore, versus 81.77 seconds for the release. No live payments were sent.
 
 The tests cover independent proof rejection, real payment/spend replay, ownership promotion order, queued rewards, failed publication before rename and forks inside a page and across a birthday. A wallet candidate and local tests do not qualify a network release. The inherited encrypted publisher can report an error after atomic rename but before directory sync. Reopen after I/O errors to reconcile with the complete snapshot that is actually visible.
 
@@ -65,3 +67,5 @@ Initial revision, 2026-12-22. Captures release boundaries and the comparison met
 Integration revision, 2026-12-22. Recorded action density and the compatibility choice. See METHODS.md for the exact benchmark command sequence. The shorter fixture uses a creation checkpoint at H900 and a target at H1000 to measure a nonempty suffix.
 
 Validation revision, 2026-12-22. Added test results and documented the distinction between a failed staging write and a failure after the snapshot has been renamed. The two baseline formatting differences are in unchanged asset_recovery_store.rs and poseidon2_v8_reservations.rs.
+
+Results revision, 2026-12-22. Closed the measured milestones after checking pinned hashes, identical full-run RPC counts and the live V22 readback. Remaining work for any future release includes independent review and normal release qualification.

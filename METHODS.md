@@ -707,7 +707,7 @@ coverage. Separate bootstrap time, sync wall and process CPU time, peak
 memory and reopened status. Verify that the birthday run starts at the
 expected checkpoint and applies the suffix. A disposable empty balance
 measures negative trials. Use the synthetic proofs to check positive
-recovery and spending. Results apply to the measured platform and history.
+recovery and spending. See the [v0.12.4 laptop measurements](wallet/benchmarks/v0.12.4-sync.md) for the tested platform and history.
 
 #### Wallet and fork synchronization in v0.12.3
 
