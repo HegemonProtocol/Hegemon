@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify wallet binaries from a separate, clean v0.12.0-based source checkout.
+"""Qualify wallet binaries from a separate, clean v0.12.4-based source checkout.
 
 Run this controller from the reviewed workflow revision. Start the candidate at
 BASE, apply exactly the reviewed wallet files, make wallet/src/lib.rs own the
@@ -8,9 +8,9 @@ changes require reviewing the *complete* replacement digest set here first.
 No node, tag, publication, signing or launch authority is involved.
 
     python3 -I -B scripts/check_wallet_maintenance.py source \
-        --source ../candidate --source-sha FULL_COMMIT --version 0.12.2
+        --source ../candidate --source-sha FULL_COMMIT --version 0.12.5
     python3 -I -B scripts/check_wallet_maintenance.py verify \
-        --source ../candidate --source-sha FULL_COMMIT --version 0.12.2 \
+        --source ../candidate --source-sha FULL_COMMIT --version 0.12.5 \
         --platform linux-x86_64 --archive PATH --sha256 RUN_SUMMARY_SHA256 \
         --extract NEW_DIRECTORY
 
@@ -39,9 +39,13 @@ build = runpy.run_path(str(ROOT / "scripts/build_smzl_candidate.py"))
 native = runpy.run_path(str(ROOT / "scripts/package_v0115_release.py"))["base"]
 require = build["require"]
 sha = build["sha"]
-BASE = "539c6c30def0f287e53eba093bc313dddbd3da48"
+BASE = "590a90a85dd9ce17e547fc1f3f726cc05007cd62"
+SOURCE = "bc270d4c3debee26e84856360c83d72320b43252"
+TREE = "0af9261d1032ddcc94d9a5616796094469b2703e"
+VERSION = "0.12.5"
+LOCK_SHA256 = "8f4f4dc1ec04de2f32bf3728f037d2f784880a3b43a7a5027d728d0fb64aaf2d"
 LIB = "wallet/src/lib.rs"
-VERSION_LINE = b"pub use protocol_versioning::RELEASE_VERSION;"
+VERSION_LINE = b'pub const RELEASE_VERSION: &str = "0.12.4";'
 CONTROLS = (
     ".github/workflows/qualify-wallet-maintenance.yml",
     "scripts/check_wallet_maintenance.py",
@@ -51,23 +55,25 @@ CONTROLS = (
     "scripts/package_v011_release.py",
     "scripts/v011_join.py",
 )
-# Exact postimages of the wallet maintenance changes from ee926dceaf, with
-# the two version annotations switched to wallet::RELEASE_VERSION. These
-# pins constrain eligibility for testing only. No arbitrary wallet/** edits.
+# Pin the complete scan delta from v0.12.4, including documentation.
+# The only allowed lib.rs change is the wallet-local version literal.
+# The Lean pilot, its CI and this controller stay outside the candidate.
 REVIEWED = {
-    "wallet/README.md": "ebc6753d21312f5d80245ccc49d1e0ca626985418c2ed822831c5396067608b2",
-    "wallet/src/async_sync.rs": "6949ecd7e03a484718ac6ffdad8806774c715caaa283b080b5bc187cd7574954",
-    "wallet/src/bin/private_spend.rs": "ccd8a0dce944b9d147c295ce58d075f23269562e81ac7a6b8884e5c7d5edfc68",
-    "wallet/src/bin/wallet.rs": "c4c7d5f1aebee700ef719930e68ec013e356d9b850654d15f8ec575ea27e1ba9",
-    "wallet/src/private_spend_expiry_tests.rs": "e85078959b17426a2e45362b9a39ebae978658efdd13d60a0358f90dccc8f8fa",
-    "wallet/src/private_spend_journal.rs": "e4011304dda1a5196b8b04f388496e3126d35798d4babb66b21a28464fb2da8e",
-    "wallet/src/private_spend_tests.rs": "d4609e38cf563f7089072b860ea70238d475a39347240f479f3575be62d30673",
-    "wallet/src/store.rs": "8e0d75371aacdacb2640012a37a61dbc38bd3cc8531b7aa6fbcc78f079479758",
+    ".agent/PRIVATE_SPEND_BLOCK_SCAN_EXECPLAN.md": "845834b1d342613e11189361da9dc771322711eddf04485b24a0ff1adba8d15c",
+    "DESIGN.md": "9df2ad13df2e1919d59811ad5db56737fb2b8b109d83c2b05b991a0c3f278bdf",
+    "METHODS.md": "4838311716d34f983422c8ce153d4182f253ea7a96554e4d35e8649752e87851",
+    "wallet/src/poseidon2_v8_launch_sync.rs": "cce140e119f68d4711482d9c6c7f2374cf2ee34671a6bb91dfa8b35e06cfb203",
+    "wallet/src/poseidon2_v8_source_page.rs": "52d3f058fab3ac559966f5f8bb83f642f2151b3435d92ce0cc0b5d19f209c67f",
+    "wallet/src/poseidon2_v8_source_page_tests.rs": "6994fcdc269eb89e5925fa768fe13b9579fa9ef8ff6c1a48680ad5319432d119",
+    "wallet/src/private_spend.rs": "5bdd4a64c7add2489d53a0249d031521e07b146989fa82eb86cf909cb05550a9",
+    "wallet/src/private_spend_tests.rs": "b9a239d95dab8bc337ed0291b4a8991ac7814991bca21a25158f0cf1387d2457"
 }
 PRODUCTS = ("wallet", "walletd", "private-spend")
 RUST = "1.91.1"
 COMMANDS = [
     ["cargo", "test", "--locked", "--release", "-p", "wallet", "-p", "walletd"],
+    ["cargo", "test", "--locked", "--release", "-p", "wallet", "--lib",
+     "solo_recovery_source_proof_spends_child", "--", "--ignored"],
     ["cargo", "build", "--locked", "--release", "-p", "wallet", "--bin", "wallet",
      "--bin", "private-spend", "--no-default-features", "--features", "rpc-client"],
     ["cargo", "build", "--locked", "--release", "-p", "walletd", "--bin", "walletd"],
@@ -82,9 +88,8 @@ def git(root, *args):
 
 def request(commit, version):
     require(re.fullmatch("[a-f0-9]{40}", commit), "use a full lowercase source SHA")
-    # 0.12.1 is already allocated to the combined P2P and wallet release.
-    require(re.fullmatch(r"0\.12\.([2-9]|[1-9][0-9]+)", version),
-            "expected wallet patch version 0.12.2 or later in the 0.12 series")
+    require(commit == SOURCE, "unapproved source SHA")
+    require(version == VERSION, "expected wallet version " + VERSION)
 
 
 def inventory(raw):
@@ -152,8 +157,10 @@ def source(root, commit, version):
                 blob.update(chunk)
         require(blob.hexdigest() == oid, f"checkout bytes differ at {name}")
     tree = git(root, "rev-parse", f"{commit}^{{tree}}").decode().strip()
+    lock = sha((root / "Cargo.lock").read_bytes())
+    require(tree == TREE and lock == LOCK_SHA256, "wrong source tree or dependency lock")
     return dict(baseline=BASE, source_sha=commit, source_tree=tree, controller_sha=controller_sha(),
-                version=version, cargo_lock_sha256=sha((root / "Cargo.lock").read_bytes()))
+                version=version, cargo_lock_sha256=lock)
 
 
 def filenames(platform):
@@ -229,10 +236,20 @@ def qualify(root, identity, platform, output):
     with tempfile.TemporaryDirectory(prefix="wallet-qualification-") as temp:
         target = Path(temp).resolve()
         env["CARGO_TARGET_DIR"] = str(target)
+        env["HEGEMON_WALLET_CACHE_DIR"] = str(target / "validation")
+        env["RUST_TEST_THREADS"] = "1"
         subprocess.run(["cargo", "fetch", "--locked", "--target", host], cwd=root, check=True,
                        env={**env, "CARGO_NET_OFFLINE": "false"})
         for command in COMMANDS:
-            subprocess.run(command, cwd=root, check=True, env=env)
+            if "--ignored" in command:
+                proof = subprocess.run(command, cwd=root, check=True, env=env,
+                                       stdout=subprocess.PIPE, text=True)
+                print(proof.stdout, end="", flush=True)
+                require("::solo_recovery_source_proof_spends_child ... ok" in proof.stdout
+                        and "test result: ok. 1 passed; 0 failed; 0 ignored;" in proof.stdout,
+                        "required two-proof recovery test did not pass")
+            else:
+                subprocess.run(command, cwd=root, check=True, env=env)
         binaries = {}
         for product, name in zip(PRODUCTS, filenames(platform)):
             path = target / "release" / name
