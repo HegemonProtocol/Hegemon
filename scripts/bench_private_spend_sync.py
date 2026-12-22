@@ -108,7 +108,9 @@ def pinned_rpc(port, target):
 
 def invoke(binary, wallet, phrase, command, *args, network=(), workers=None):
     cmd = [binary, "--wallet", wallet, "--json", "--passphrase-stdin", *network, command, *args]
-    env = {"PATH": os.defpath}
+    # Never write a disposable validation record to the user's account cache.
+    env = {"PATH": os.defpath,
+           "HEGEMON_WALLET_CACHE_DIR": str(wallet.parent.resolve() / "validation-cache")}
     if workers is not None:
         env["HEGEMON_WALLET_SCAN_WORKERS"] = str(workers)
     lines = {"bootstrap-new": 2, "bootstrap-recover": 3}.get(command, 1)

@@ -8,7 +8,7 @@ use crate::poseidon2_v8_sync::{
 };
 use crate::private_spend_rpc::SourcePrivateSpendAuthority;
 
-fn scan_workers() -> Result<usize, WalletError> {
+pub(crate) fn scan_workers() -> Result<usize, WalletError> {
     if cfg!(target_family = "wasm") {
         return Ok(1);
     }
@@ -67,7 +67,11 @@ impl WalletStore {
             }
         }
         let launch = Some((context, true));
-        self.with_v8_transaction(launch, |state, _| {
+        self.with_v8_commit(launch, |state, _| {
+            // Preserve checkpoint eligibility only by extending an already
+            // validated prefix through the ordered, verified source path.
+            // The marker is never promoted here. with_v8_commit clears it
+            // if any ordered application, journal check or publication fails.
             let tip = state.poseidon2_v8.tip()?;
             let (mut height, mut parent) = (tip.height, tip.block_hash);
             for block in blocks {
@@ -115,7 +119,7 @@ impl WalletStore {
                     deltas.push(delta);
                 }
             }
-            Ok(deltas)
+            Ok((deltas, true))
         })
     }
 }

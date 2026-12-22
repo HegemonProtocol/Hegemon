@@ -44,7 +44,7 @@ pub(super) fn serialize_v23(
     Ok(bincode::serialize(&payload)?)
 }
 
-pub(super) fn deserialize_v23(bytes: &[u8]) -> Result<WalletState, WalletError> {
+pub(super) fn decode_v23(bytes: &[u8]) -> Result<WalletState, WalletError> {
     if !bytes.starts_with(&SOLO_FILE_VERSION.to_le_bytes()) {
         return Err(WalletError::InvalidState(
             "solo wallet metadata version mismatch",

@@ -583,6 +583,10 @@ impl AsyncWalletSyncEngine {
             )
             .await?;
             self.store.set_last_synced_tip(latest.height, latest_hash)?;
+            if let NativeScanRoute::Source(token) = &route {
+                self.store
+                    .checkpoint_private_spend_sync(token, latest.height, latest_hash);
+            }
 
             return Ok(outcome);
         }
@@ -926,7 +930,7 @@ impl SharedSyncEngine {
 mod birthday_tests;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::viewing::{FullViewingKey, IncomingViewingKey};
     use crate::{
@@ -936,7 +940,7 @@ mod tests {
     use rand::{rngs::StdRng, SeedableRng};
     use serde::Deserialize;
 
-    pub(super) fn release_rpc_fixture() -> (serde_json::Value, serde_json::Value, [u8; 32], [u8; 32])
+    pub(crate) fn release_rpc_fixture() -> (serde_json::Value, serde_json::Value, [u8; 32], [u8; 32])
     {
         use serde_json::json;
         let manifest: serde_json::Value =

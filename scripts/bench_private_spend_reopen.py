@@ -45,8 +45,10 @@ def status(binary, wallet, phrase, network):
     cmd = [binary, "--wallet", wallet, "--json", "--passphrase-stdin", *network, "status"]
     with TemporaryFile(dir=wallet.parent) as output:
         start = time.monotonic()
+        env = {"PATH": os.defpath,
+               "HEGEMON_WALLET_CACHE_DIR": str(wallet.parent.resolve() / "validation-cache")}
         with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=output,
-                              stderr=subprocess.PIPE, env={"PATH": os.defpath}) as child:
+                              stderr=subprocess.PIPE, env=env) as child:
             child.stdin.write(phrase)
             child.stdin.close()
             completed = tree_completions(child.stderr)

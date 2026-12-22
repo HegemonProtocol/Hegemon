@@ -675,17 +675,19 @@ async fn sync(
     token: &SpendAuthority,
 ) -> Result<()> {
     token.initialize(s)?;
-    loop {
-        let tip = s.poseidon2_v8_tip()?;
-        if node.block_hash(tip.height).await? == Some(tip.block_hash) {
-            break;
-        }
-        ensure!(tip.height > 0, "node genesis changed");
-        let height = tip.height - 1;
-        let hash = s
-            .poseidon2_v8_canonical_hash(height)?
+    // Locate the common ancestor before detaching. Rollback rebuilds and
+    // validates the retained history, so only do it once per fork.
+    let tip = s.poseidon2_v8_tip()?;
+    let (mut ancestor, mut hash) = (tip.height, tip.block_hash);
+    while node.block_hash(ancestor).await? != Some(hash) {
+        ensure!(ancestor > 0, "node genesis changed");
+        ancestor -= 1;
+        hash = s
+            .poseidon2_v8_canonical_hash(ancestor)?
             .context("mirror rollback checkpoint absent")?;
-        s.rollback_poseidon2_v8_to(height, hash)?;
+    }
+    if ancestor < tip.height {
+        s.rollback_poseidon2_v8_to(ancestor, hash)?;
     }
     let target = node.latest_block().await?;
     let end = target.height;
@@ -732,6 +734,11 @@ async fn sync(
             && node.block_hash(end).await? == Some(end_hash),
         "wallet sync target changed"
     );
+    match token {
+        SpendAuthority::Source(source) => s.checkpoint_private_spend_sync(source, end, end_hash),
+        #[cfg(feature = "private-spend-dev-artifacts")]
+        SpendAuthority::Development(_) => {}
+    }
     print_wallet_progress(
         "done",
         synced.height,

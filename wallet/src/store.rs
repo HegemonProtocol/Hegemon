@@ -65,9 +65,12 @@ pub use private_spend_balance::{BalanceAmount, PrivateSpendBalance};
 mod private_spend_birthday;
 pub use private_spend_birthday::FreshBirthScan;
 mod private_spend_page;
+pub(crate) use private_spend_page::scan_workers;
 mod private_spend_recovery;
 mod solo_recovery;
+mod validation_checkpoint;
 pub use solo_recovery::SoloRecovery;
+use validation_checkpoint::Checkpoint;
 
 /// V13 added treasury state, V14 added RP06 candidates, and V15 stores private
 /// per-output encryption witnesses. Earlier positional bincode schemas remain frozen.
@@ -146,6 +149,7 @@ pub struct WalletStore {
     // Handle-local only. All accesses occur under the state mutex. This is
     // never loaded from disk or inferred from a matching node tip.
     mirror_validated: AtomicBool,
+    checkpoint: Checkpoint,
     // Legacy with_mut keeps its completed changes in memory on write error.
     // An otherwise unchanged sync must retry that publication under the lock.
     unpublished_changes: AtomicBool,
@@ -472,6 +476,7 @@ impl WalletStore {
             salt,
             state: Mutex::new(state),
             mirror_validated: AtomicBool::new(false),
+            checkpoint: Checkpoint::new(validation_checkpoint::configured_directory()),
             unpublished_changes: AtomicBool::new(false),
             commitment_tree_cache: Mutex::new(None),
             initial_birth_scan: false.into(),
@@ -486,16 +491,26 @@ impl WalletStore {
     }
 
     pub fn open<P: AsRef<Path>>(path: P, passphrase: &str) -> Result<Self, WalletError> {
-        Self::open_inner(path.as_ref(), passphrase, false)
+        Self::open_inner(
+            path.as_ref(),
+            passphrase,
+            false,
+            validation_checkpoint::configured_directory(),
+        )
     }
 
     /// Decrypt one coherent atomic disk snapshot while another process owns
     /// the writer. This handle cannot mutate, migrate or recover reservations.
     pub fn open_read_only<P: AsRef<Path>>(path: P, passphrase: &str) -> Result<Self, WalletError> {
-        Self::open_inner(path.as_ref(), passphrase, true)
+        Self::open_inner(path.as_ref(), passphrase, true, None)
     }
 
-    fn open_inner(path: &Path, passphrase: &str, read_only: bool) -> Result<Self, WalletError> {
+    fn open_inner(
+        path: &Path,
+        passphrase: &str,
+        read_only: bool,
+        cache: Option<PathBuf>,
+    ) -> Result<Self, WalletError> {
         let (path, file_lock) = if read_only {
             (path.to_path_buf(), None)
         } else {
@@ -516,12 +531,15 @@ impl WalletStore {
             )
             .map_err(|_| WalletError::DecryptionFailure)?;
         let plaintext = zeroize::Zeroizing::new(plaintext);
+        let checkpoint = if read_only || file.version < FILE_VERSION {
+            Checkpoint::default()
+        } else {
+            Checkpoint::new(cache)
+        };
         let mut state: WalletState = match file.version {
-            SOLO_FILE_VERSION => solo_recovery::deserialize_v23(&plaintext)?,
-            METADATA_FILE_VERSION => deserialize_wallet_state_v22(&plaintext)?,
-            FILE_VERSION | ABANDONED_CANDIDATE_FILE_VERSION => {
-                deserialize_wallet_state(&plaintext)?
-            }
+            SOLO_FILE_VERSION => solo_recovery::decode_v23(&plaintext)?,
+            METADATA_FILE_VERSION => decode_wallet_state_v22(&plaintext)?,
+            FILE_VERSION | ABANDONED_CANDIDATE_FILE_VERSION => decode_wallet_state(&plaintext)?,
             LEGACY_FILE_VERSION_V19 => deserialize_wallet_state_v19(&plaintext)?,
             LEGACY_FILE_VERSION_V18 => deserialize_wallet_state_v18(&plaintext)?,
             LEGACY_FILE_VERSION_V17 => deserialize_wallet_state_v17(&plaintext)?,
@@ -542,6 +560,19 @@ impl WalletStore {
                 )));
             }
         };
+        // All current codecs converge here after AEAD and exact decoding.
+        // Never return the image or issue a receipt until validation succeeds.
+        if file.version >= FILE_VERSION {
+            checkpoint.remember(&bytes, true);
+            let hit = std::env::var_os("HEGEMON_WALLET_FULL_VALIDATION").is_none()
+                && checkpoint.matches(&path, &key, &state);
+            validate_wallet_state_inner(&state, hit)?;
+            if hit {
+                eprintln!(
+                    "wallet-progress stage=checkpoint current=1 target=1 notes=0 elapsed_ms=0"
+                );
+            }
+        }
         // Legacy snapshots may never contain a V21 abandonment. A V22
         // envelope can carry both old abandonments and new metadata.
         if state.file_version() != file.version.max(FILE_VERSION) {
@@ -579,8 +610,9 @@ impl WalletStore {
             snapshot_digest: read_only.then(|| solo_recovery::snapshot_digest(&bytes)),
             key,
             salt: file.salt,
-            // Current codecs all call validate_wallet_state before returning.
+            // Validation above covers this exact authenticated image.
             mirror_validated: AtomicBool::new(file.version >= FILE_VERSION),
+            checkpoint,
             unpublished_changes: AtomicBool::new(false),
             state: Mutex::new(state),
             commitment_tree_cache: Mutex::new(None),
@@ -1037,6 +1069,7 @@ impl WalletStore {
         self.with_mut(|state| {
             reset_legacy_sync_fields(state, true);
             self.mirror_validated.store(false, Ordering::Relaxed);
+            self.checkpoint.invalidate();
             state.poseidon2_v8.clear();
             state.private_spend_notes.clear();
             state.asset_spend = Default::default();
@@ -1240,7 +1273,16 @@ impl WalletStore {
         block_hash: [u8; 32],
     ) -> Result<(), WalletError> {
         self.finish_birth_scan();
-        self.with_poseidon2_v8_mut(|mirror, _| mirror.rollback_to(height, block_hash))
+        self.with_v8_commit(None, |state, _| {
+            self.mirror_validated.store(false, Ordering::Relaxed);
+            self.checkpoint.invalidate();
+            // rollback_to rebuilds the retained tree and checks the full
+            // history. A new image can be bound only after reconciliation.
+            state.poseidon2_v8.rollback_to(height, block_hash)?;
+            Self::reconcile_v8_block(state, None, None, true, None)?;
+            self.mirror_validated.store(true, Ordering::Relaxed);
+            Ok(((), true))
+        })
     }
 
     /// Repair note positions by re-mapping commitments to indices.
@@ -2508,6 +2550,7 @@ impl WalletStore {
             // Invalidate before exposing a mutable mirror, including on
             // rollback, reorg and page application. Failure is conservative.
             self.mirror_validated.store(false, Ordering::Relaxed);
+            self.checkpoint.invalidate();
             update(state, was_unpinned).map(|value| (value, true))
         })
     }
@@ -2581,6 +2624,7 @@ impl WalletStore {
         });
         if result.is_err() {
             self.mirror_validated.store(false, Ordering::Relaxed);
+            self.checkpoint.invalidate();
             state.private_spend_issued = previous_registry;
             state.next_address_index = previous_next_index;
             state.poseidon2_v8 = previous;
@@ -2757,6 +2801,8 @@ impl WalletStore {
         };
         let bytes = bincode::serialize(&file)?;
         publish_private_file(&self.path, &bytes, replace)?;
+        self.checkpoint
+            .remember(&bytes, self.mirror_validated.load(Ordering::Relaxed));
         Ok(())
     }
 
@@ -3087,7 +3133,7 @@ impl WalletState {
     }
 }
 
-fn deserialize_wallet_state_v22(bytes: &[u8]) -> Result<WalletState, WalletError> {
+fn decode_wallet_state_v22(bytes: &[u8]) -> Result<WalletState, WalletError> {
     // Reject relabeled historical payloads before parsing at a shifted offset.
     if !bytes.starts_with(&METADATA_FILE_VERSION.to_le_bytes()) {
         return Err(WalletError::InvalidState(
@@ -3117,22 +3163,37 @@ fn restore_metadata(payload: WalletPayloadV22<WalletState>) -> Result<WalletStat
     }
     state.private_spend_birth = payload.birth;
     state.private_spend_issued.restore_search = payload.restore_search;
+    Ok(state)
+}
+
+#[cfg(test)]
+fn deserialize_wallet_state_v22(bytes: &[u8]) -> Result<WalletState, WalletError> {
+    let state = decode_wallet_state_v22(bytes)?;
     validate_wallet_state(&state)?;
     Ok(state)
 }
 
+#[cfg(test)]
 fn deserialize_wallet_state(bytes: &[u8]) -> Result<WalletState, WalletError> {
-    let state = deserialize_exact::<WalletState>(bytes).map_err(|err| match err {
+    let state = decode_wallet_state(bytes)?;
+    validate_wallet_state(&state)?;
+    Ok(state)
+}
+
+fn decode_wallet_state(bytes: &[u8]) -> Result<WalletState, WalletError> {
+    deserialize_exact::<WalletState>(bytes).map_err(|err| match err {
         WalletError::Serialization(message) => {
             WalletError::Serialization(format!("failed to deserialize wallet state: {message}"))
         }
         other => other,
-    })?;
-    validate_wallet_state(&state)?;
-    Ok(state)
+    })
 }
 
 fn validate_wallet_state(state: &WalletState) -> Result<(), WalletError> {
+    validate_wallet_state_inner(state, false)
+}
+
+fn validate_wallet_state_inner(state: &WalletState, checkpointed: bool) -> Result<(), WalletError> {
     state.validate_solo_binding()?;
     if let Some((start, end)) = state.private_spend_issued.restore_search {
         if state.mode != WalletMode::Full
@@ -3152,7 +3213,11 @@ fn validate_wallet_state(state: &WalletState) -> Result<(), WalletError> {
     state.validate_private_spend_journal()?;
     state.validate_asset_spend_state()?;
     state.validate_recovery_state()?;
-    state.poseidon2_v8.validate()?;
+    if checkpointed {
+        state.poseidon2_v8.validate_checkpointed()?;
+    } else {
+        state.poseidon2_v8.validate()?;
+    }
     if !state.private_spend_notes.is_empty() && state.native_launch_context.is_none() {
         return Err(WalletError::InvalidState(
             "private notes require pinned launch context",
@@ -6626,7 +6691,7 @@ mod tests {
     }
 
     #[test]
-    fn mirror_validation_does_not_survive_mutation_or_reset() {
+    fn mirror_validation_is_refreshed_on_rollback_and_cleared_on_failure_or_reset() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("mirror.wallet");
         let store = WalletStore::create_full(&path, "test").unwrap();
@@ -6635,8 +6700,10 @@ mod tests {
 
         let reopened = WalletStore::open(&path, "test").unwrap();
         assert!(reopened.mirror_validated.load(Ordering::Relaxed));
-        reopened.rollback_poseidon2_v8_to(0, [1; 32]).unwrap();
+        assert!(reopened.rollback_poseidon2_v8_to(0, [2; 32]).is_err());
         assert!(!reopened.mirror_validated.load(Ordering::Relaxed));
+        reopened.rollback_poseidon2_v8_to(0, [1; 32]).unwrap();
+        assert!(reopened.mirror_validated.load(Ordering::Relaxed));
         drop(reopened);
 
         let reopened = WalletStore::open(&path, "test").unwrap();
