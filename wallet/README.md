@@ -95,10 +95,21 @@ The maximum page is 32 blocks and 1 MiB, with larger single blocks
 fetched separately. A newly created connected wallet still publishes
 its initial scan only when it reaches the exact observed creation block.
 
-On reopen, `private-spend status` authenticates the wallet and validates
-its full note history once. It checks the connected node and reconciles
-local records even at the same height. If nothing changed, the encrypted
-wallet file stays untouched. No configuration or conversion is needed.
+On reopen, `private-spend status` authenticates the wallet, checks the
+connected node and reconciles local records even at the same height.
+After a successful source sync, macOS and other Unix systems can reuse
+verified history for the exact saved wallet. An unchanged wallet keeps
+its existing encrypted file. New blocks are checked normally. A missing
+or invalid checkpoint triggers a full check using the same worker limit.
+
+The default private directory is `~/.hegemon-wallet-validation`. It holds
+a random local authentication key and one tag per wallet path. Keep this
+directory local and separate from backups. No conversion is required.
+Use `HEGEMON_WALLET_CACHE_DIR` to select a trusted absolute path under
+your account with mode `0700`. An empty value disables the cache. Set
+`HEGEMON_WALLET_FULL_VALIDATION=1` for a full check on the next command.
+Read-only restore sources always get full validation. Other platforms
+use full validation on every open.
 
 For a **trusted encrypted backup** created with connected `private-spend new`
 on this same network, the following opt-in restore can skip downloading and

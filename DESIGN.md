@@ -1736,17 +1736,35 @@ and publishes one encrypted file. The exclusive creation scan retains its
 original all-or-genesis publication rule. Issuance, reservations, signing
 and submission keep their existing durability boundaries.
 
-Each native wallet open authenticates the file and validates the mirror,
-including every historical note root. The process computes the fixed
-public empty-tree hashes once using the protocol implementation. It
-still computes populated branches from the stored commitments. Under
-the wallet lock, source initialization can reuse the validation of the
-same unchanged, pinned mirror. Mutation, reset or a failed update clears
-that permission. It never survives closing the handle. Source authority,
-launch identity, genesis roots and journal reconciliation are checked
-on every initialization. New pins, journal repairs and changed sync
-state still require encrypted publication. A fully synced status check
-with no changes leaves the existing encrypted snapshot in place.
+Every native open authenticates and decodes the encrypted file. Full
+validation recomputes every root from the commitments. For large trees
+the wallet builds final levels bottom-up, then distributes prefix roots
+across bounded CPU workers. Each path uses completed left siblings from
+those levels and the public empty-tree defaults on the right. Collapse
+only consecutive equal roots in the log. Check each block against the
+root at its exact leaf count. One worker uses serial append replay.
+
+On Unix a local validation checkpoint can replace only that reconstruction
+for a previously checked image. It uses a separate random 256-bit account
+key and a BLAKE2b-512 MAC over a versioned domain, release, canonical path
+digest, wallet encryption key, SHA-512 digest of the complete encrypted
+file, source chain, genesis, manifest and tip height and hash. Only the
+tag is saved per wallet. The local key and tags reside in an owner-only
+directory separate from the wallet. This assumes a trusted local account
+and cache directory. It does not establish freshness or prevent rollback
+of the wallet and cache together. Connected sync independently checks
+the canonical block at the saved height and its final target.
+
+Read-only backup sources, explicit full checks and cache misses require
+complete validation. Both paths check the journal, roots at block
+boundaries, reward maturity, owned notes, nullifiers and reservations.
+Source initialization checks authority, launch identity and genesis
+roots, and reconciles the journals. Under the store lock, verified
+source pages can extend a validated prefix. General mirror mutations
+and failed transactions clear eligibility. Rollback fully validates the
+retained history. Only a successfully synced, published image can earn a
+tag. Hash exactly the bytes opened or published under the lock. A cache
+write failure leaves wallet durability and recovery unchanged.
 
 A full wallet can opt in to one ordinary transfer recipient from its solo
 payout schedule. Matching requires the entire address at index zero of the

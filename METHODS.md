@@ -726,6 +726,22 @@ wallet should keep its encrypted bytes, modification time and inode.
 The [reopening results](wallet/benchmarks/v0.12.4-reopen.md) cover the
 native CLI on one laptop.
 
+To compare authenticated checkpoints, use the same release build flags
+with `BEFORE` from `b9c1136c32` and `B` from the checkpoint candidate.
+Choose a new fixture name. Each comparison uses a private temporary
+cache. Do not copy the generated cache or credentials into a report.
+
+    python3 -B scripts/bench_private_spend_sync.py --release "$R" --fixture "$D/checkpoint" --init --prepare-only
+    python3 -B scripts/bench_private_spend_reopen.py --release "$R" --fixture "$D/checkpoint" --before "$BEFORE" --prepare
+    python3 -B scripts/bench_private_spend_checkpoint.py --release "$R" --fixture "$D/checkpoint" --before "$BEFORE" --after "$B" --runs 3 --single-worker
+
+Each round alternates the baseline and a pair of new processes on a
+fresh wallet copy. Require one complete validation on the first open
+and one authenticated checkpoint hit on the second. The last control
+uses serial replay on another copy. Verify identical status, canonical
+hashes, read-only RPC counts, wallet bytes, modification time and inode.
+See the [checkpoint measurements](wallet/benchmarks/v0.12.4-checkpoint.md).
+
 #### Wallet and fork synchronization in v0.12.3
 
 The combined node and wallet change uses the full v0.12 release controls.

@@ -97,3 +97,35 @@ Run the release builds, suites and two-proof test from METHODS.md. Use scripts/b
 Reopening revision, 2026-12-22. Added the separately authorized optimization milestone and its before-and-after verification plan.
 
 Reopening results, 2026-12-22. Recorded the [three paired measurements](../wallet/benchmarks/v0.12.4-reopen.md) and the direct moving-tip check. A mandatory full history check still takes about 7.61 s on this fixture. The measurements cover an empty native wallet on the existing laptop node. They do not qualify a release or establish browser or mobile performance.
+
+## Follow-up milestone for authenticated validation checkpoints
+
+### Purpose and orientation
+
+An unchanged, verified wallet should reopen without rehashing all historical note roots. In wallet/src/store.rs the authenticated file is decoded and the local chain mirror is validated before returning a handle. wallet/src/poseidon2_v8_sync.rs reconstructs the full tree and the root history that supports rollback. The previous median reconstruction took 7.608 seconds. Preserve all checks on a miss and all checks unrelated to reconstructing roots on a hit.
+
+### Progress
+
+- [x] 2026-12-22 05:46 UTC. Checked the release branch and started a new disposable sync from genesis to H5377 with the b9c1136c32 CLI.
+- [x] 2026-12-22 05:54 UTC. Bound the exact validated image to a private local key and the wallet, path, network and validation rules. Missing or unusable local storage invokes full validation.
+- [x] 2026-12-22 06:00 UTC. Completed a fresh sync to H5377 and compared parallel and serial reconstruction including malformed logs and intermediate roots. Verified failure, restore and direct catch-up to H5391. Damaging a disposable tag forced a full check and a later cache hit. A pre-change process read the same file unchanged.
+- [x] 2026-12-22 06:01 UTC. Built all three native targets in release mode. Wallet and daemon suites passed 459 tests with 15 ignored. One of those ignored tests passed separately with two real proofs in 94.76 seconds.
+- [x] 2026-12-22 06:02 UTC. Completed three paired rounds and the single-worker control with identical status, unchanged encrypted files and identical RPC counts. Recorded the [checkpoint measurements](../wallet/benchmarks/v0.12.4-checkpoint.md).
+
+### Decisions and work
+
+Use a private per-account cache outside the wallet. Only trust a keyed authentication tag over the exact snapshot after ordinary passphrase-based decryption. Require a verified source context. Never rely on a file timestamp, a persisted boolean, a caller-supplied root or a matching block height. The cache must be dispensable, have bounded reads and never expose wallet contents. Retain full checks for read-only backup sources and a forced validation mode. A successful source sync can renew the tag only for a validated prefix and checked suffix. Keep the node's canonical hash checks and full rollback validation. No changes to the encrypted wallet encoding, protocols, proof implementation, dependencies or node.
+
+For full verification, build final tree levels from the leaves and use only completed left subtrees and default right siblings to reconstruct independent historical roots. Preserve one-worker replay and the ordered log with consecutive duplicate roots collapsed. Reuse the existing worker cap and test against the serial oracle.
+
+### Acceptance and recovery
+
+Run the release builds, suites and ignored two-proof test in METHODS.md. From the checkout prepare a fresh encrypted fixture with scripts/bench_private_spend_sync.py --init --prepare-only and scripts/bench_private_spend_reopen.py --prepare. Use python3 -B scripts/bench_private_spend_checkpoint.py --release "$R" --fixture "$D" --before "$BEFORE" --after "$AFTER" --runs 3 --single-worker. Require identical status, canonical tip and RPC counts, untouched wallet files, one completed reconstruction on a miss and none on an authenticated hit. Keep local keys and all wallet files in private scratch directories. On interruption use a fresh directory and preserve existing files.
+
+Checkpoint revision, 2026-12-22. Added the authorized cross-process reuse and bounded parallel validation milestone. See the progress entries above for the active stage.
+
+### Outcomes and retrospective
+
+The median reopen fell from 8.379 s to 0.283 s. A full four-worker validation took 3.254 s and used 31.2% more CPU time than serial baseline. Retaining the serial path provides a lower-concurrency option. Both full and checkpointed validation now require the same block journal bounds and root log endpoints. A fork locates the common ancestor before detaching, fully validates the retained history and can earn a fresh checkpoint after the final canonical check. Source page extension preserves eligibility only for an already validated prefix.
+
+Results revision, 2026-12-22. Closed the checkpoint milestone after release-mode regression tests and the local comparison. Cache availability is conditional on a trusted Unix account and private directory. Historical validation remains available on all platforms. No release, publication or deployment was performed.
