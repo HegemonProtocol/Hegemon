@@ -1,4 +1,4 @@
-pub const RELEASE_VERSION: &str = "0.12.4";
+pub const RELEASE_VERSION: &str = "0.12.5";
 
 pub mod address;
 pub mod asset_recovery_build_v1;

@@ -1628,6 +1628,18 @@ Issuance and burn therefore stay shielded: the proof shows `inputs - outputs = i
 
 A full wallet issues public destinations. A watch-only wallet can scan supported ciphertexts, but its viewing material cannot supply the seven spend-derived authorization words needed for a v5 address.
 
+During PrivateSpend recovery, the full wallet derives trial decryption
+keys on first use within one live block or one source page. Workers
+share a bounded cache for the same immutable registry. Key reuse does
+not change the ordered selection of restore candidates. The root scanner
+retains up to 256 ML-KEM-1024 secret keys and their public recipient
+encodings. It still tries every remaining issued or restore index on
+a miss. A selected solo payout child uses a separate scanner for index
+zero. Both scanners zeroize retained keys when dropped, including on
+error. Nothing from this cache is saved or sent to a node. Each trial
+still uses ordinary decapsulation and authenticated decryption. Each
+match must pass the same recipient, authority and commitment checks.
+
 ### 4.1 Secret key hierarchy
 
 ```mermaid

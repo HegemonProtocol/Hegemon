@@ -2,8 +2,8 @@
 //! The ordered pass owns the canonical parent, tree positions and nullifiers.
 use super::*;
 use crate::private_spend::{
-    private_spend_trials, recover_private_spend_note, IssuedPrivateSpendAddresses,
-    PrivateSpendTrial, RecoveredPrivateSpendNote, StoredPrivateSpendNote,
+    IssuedPrivateSpendAddresses, PrivateSpendScanner, PrivateSpendTrial, RecoveredPrivateSpendNote,
+    StoredPrivateSpendNote,
 };
 use protocol_shielded_pool::private_spend_transport::DecodedPrivateSpend;
 use std::sync::Mutex;
@@ -33,14 +33,11 @@ type Match = (RecoveredPrivateSpendNote, bool);
 fn trial(
     decoded: &DecodedPrivateSpend<'_>,
     slot: usize,
-    keys: &DerivedKeys,
-    issued: Option<&IssuedPrivateSpendAddresses>,
-    child: Option<&DerivedKeys>,
+    root: Option<&PrivateSpendScanner<'_>>,
+    child: Option<&PrivateSpendScanner<'_>>,
 ) -> Result<Option<Match>, WalletError> {
-    let recover = |owner, addresses: &IssuedPrivateSpendAddresses| {
-        recover_private_spend_note(
-            owner,
-            addresses,
+    let recover = |scanner: &PrivateSpendScanner<'_>| {
+        scanner.recover(
             decoded.public.relation_digest,
             decoded.public.chain_id,
             slot as u8,
@@ -48,19 +45,13 @@ fn trial(
             decoded.ciphertexts[slot],
         )
     };
-    if let Some(note) = issued
-        .map(|addresses| recover(keys, addresses))
-        .transpose()?
-        .flatten()
-    {
+    if let Some(note) = root.map(recover).transpose()?.flatten() {
         return Ok(Some((note, false)));
     }
     if let Some(owner) = child {
-        if let Some(note) =
-            recover(owner, &IssuedPrivateSpendAddresses::default())?.filter(|note| {
-                note.address_index == 0 && matches!(&note.payload.state, NoteState::Ordinary { .. })
-            })
-        {
+        if let Some(note) = recover(owner)?.filter(|note| {
+            note.address_index == 0 && matches!(&note.payload.state, NoteState::Ordinary { .. })
+        }) {
             return Ok(Some((note, true)));
         }
     }
@@ -76,7 +67,7 @@ pub(super) struct OutputTrial {
 }
 
 pub(super) enum PrivateTrials<'a> {
-    Live(Option<&'a IssuedPrivateSpendAddresses>),
+    Live(Option<PrivateSpendScanner<'a>>),
     Prepared(std::vec::IntoIter<OutputTrial>),
 }
 
@@ -85,11 +76,10 @@ impl PrivateTrials<'_> {
         &mut self,
         decoded: &DecodedPrivateSpend<'_>,
         slot: usize,
-        keys: &DerivedKeys,
-        child: Option<&DerivedKeys>,
+        child: Option<&PrivateSpendScanner<'_>>,
     ) -> Result<Option<Match>, WalletError> {
         match self {
-            Self::Live(issued) => trial(decoded, slot, keys, *issued, child),
+            Self::Live(root) => trial(decoded, slot, root.as_ref(), child),
             Self::Prepared(outputs) => {
                 let output = outputs
                     .next()
@@ -146,31 +136,30 @@ impl BlockTrials {
 
 fn scan_action(
     decoded: &DecodedPrivateSpend<'_>,
-    (keys, issued): Scan<'_>,
-    child: Option<&DerivedKeys>,
+    root: &PrivateSpendScanner<'_>,
+    child: Option<&PrivateSpendScanner<'_>>,
 ) -> Result<[OutputTrial; 2], WalletError> {
     let scan_slot = |slot: usize| -> Result<OutputTrial, WalletError> {
         let commitment = decoded.public.commitments[slot];
         let mut restore_candidates = Vec::new();
-        let found = if issued.restore_search.is_some() {
-            restore_candidates = private_spend_trials(
-                keys,
-                issued,
-                decoded.public.relation_digest,
-                decoded.public.chain_id,
-                slot as u8,
-                commitment,
-                decoded.ciphertexts[slot],
-            )?
-            .collect();
+        let found = if root.restoring() {
+            restore_candidates = root
+                .trials(
+                    decoded.public.relation_digest,
+                    decoded.public.chain_id,
+                    slot as u8,
+                    commitment,
+                    decoded.ciphertexts[slot],
+                )?
+                .collect();
             if restore_candidates.is_empty() {
                 // Discoveries reorder the same set. A miss remains a miss.
-                trial(decoded, slot, keys, None, child)?
+                trial(decoded, slot, None, child)?
             } else {
                 None
             }
         } else {
-            trial(decoded, slot, keys, Some(issued), child)?
+            trial(decoded, slot, Some(root), child)?
         };
         Ok(OutputTrial {
             slot,
@@ -243,6 +232,13 @@ pub(crate) fn prepare_source_page<'a>(
     let child = scan
         .zip(solo_height)
         .map(|((keys, _), height)| keys.solo_payout_keys(context.chain_id(), height));
+    // One bounded cache per identity across workers. No keys are retained in
+    // prepared blocks. Only the ordered pass resolves restore precedence.
+    let root_scan = scan.map(|(keys, issued)| PrivateSpendScanner::new(keys, issued));
+    let child_issued = IssuedPrivateSpendAddresses::default();
+    let child_scan = child
+        .as_ref()
+        .map(|keys| PrivateSpendScanner::new(keys, &child_issued));
     let verified = ordered_parallel_map(&jobs, workers, |&(index, encoded)| {
         let mut outputs = None;
         Poseidon2V8WalletState::verify_private_spend_source_action(
@@ -250,8 +246,8 @@ pub(crate) fn prepare_source_page<'a>(
             context,
             blocks[index].height,
             |decoded| {
-                if let Some(scan) = scan {
-                    outputs = Some(scan_action(decoded, scan, child.as_ref())?);
+                if let Some(root) = &root_scan {
+                    outputs = Some(scan_action(decoded, root, child_scan.as_ref())?);
                 }
                 Ok(())
             },

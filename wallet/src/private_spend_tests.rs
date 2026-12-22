@@ -1586,3 +1586,174 @@ fn private_spend_mirror_pending_reward_does_not_shift_outputs_and_releases_after
     assert!(reopened.private_spend_notes().unwrap().is_empty());
     assert!(reopened.poseidon2_v8_owned_notes().unwrap().is_empty());
 }
+
+mod block_scan {
+    use super::*;
+    use crate::private_spend::{PrivateSpendScanner, PRIVATE_SPEND_CACHE_LIMIT};
+
+    #[test]
+    fn private_spend_block_scan_matches_single_output_and_rechecks_every_context() {
+        let root = keys();
+        let mut registry = issued();
+        // Sparse index 37 is also in the restore window. It must be tried once.
+        registry.restore_search = Some((35, 38));
+        let scan = PrivateSpendScanner::new(&root, &registry);
+        let rel = relation();
+        let child = root.solo_payout_keys(CHAIN, 27);
+        let one = IssuedPrivateSpendAddresses::default();
+        let payout = PrivateSpendScanner::new(&child, &one);
+        assert_eq!(scan.trial_stats(), (0, 0));
+        for (index, state, slot, value, tag) in [
+            (0, ordinary(&root), 0, 0, 800),
+            (38, ordinary(&root), 1, 13, 801),
+            (INDEX, htlc(&root), 0, 17, 802),
+            (INDEX, accumulator(), 1, 0, 803),
+            (35, ordinary(&root), 0, 4, 804),
+        ] {
+            let p = payload_at(&root, index, state, value, tag);
+            let ct = encrypt_at(&root, index, &p, slot, tag);
+            let cm = commitment(&p);
+            let raw = ct.as_bytes();
+            let expected = recover_private_spend_note(&root, &registry, rel, CHAIN, slot, cm, raw)
+                .unwrap()
+                .unwrap();
+            let got = scan.recover(rel, CHAIN, slot, cm, raw).unwrap().unwrap();
+            assert_eq!((got.address_index, expected.address_index), (index, index));
+            let encoded = got.payload.encode(CHAIN).unwrap();
+            assert!(encoded.as_bytes() == expected.payload.encode(CHAIN).unwrap().as_bytes());
+            assert!(encoded.as_bytes() == p.encode(CHAIN).unwrap().as_bytes());
+            if tag == 800 {
+                // First hit stops without deriving any of the remaining keys.
+                assert_eq!(scan.trial_stats(), (1, 1));
+            }
+            assert!(payout.recover(rel, CHAIN, slot, cm, raw).unwrap().is_none());
+            for (r, chain, s, c) in [
+                ([9; 48], CHAIN, slot, cm),
+                (rel, [8; 32], slot, cm),
+                (rel, CHAIN, 1 - slot, cm),
+                (rel, CHAIN, slot, [0; 7]),
+            ] {
+                assert!(scan.recover(r, chain, s, c, raw).unwrap().is_none());
+            }
+            assert!(scan.recover(rel, CHAIN, 2, cm, raw).is_err());
+            assert!(scan.recover(rel, CHAIN, slot, cm, &raw[1..]).is_err());
+        }
+        let p = payload_at(&child, 0, ordinary(&child), 9, 805);
+        let ct = encrypt_at(&child, 0, &p, 1, 805);
+        let cm = commitment(&p);
+        assert!(scan
+            .recover(rel, CHAIN, 1, cm, ct.as_bytes())
+            .unwrap()
+            .is_none());
+        let hit = payout
+            .recover(rel, CHAIN, 1, cm, ct.as_bytes())
+            .unwrap()
+            .unwrap();
+        assert_eq!((hit.address_index, hit.payload.note.value), (0, 9));
+        // A valid ciphertext for a different authority still fails ownership.
+        let p = payload(&root, ordinary(&child), 5, 806);
+        let ct = encrypt(&root, &p, 0, 806);
+        assert!(scan
+            .recover(rel, CHAIN, 0, commitment(&p), ct.as_bytes())
+            .unwrap()
+            .is_none());
+        assert_eq!(scan.trial_stats(), (5, 5));
+        assert_eq!(payout.trial_stats(), (1, 1));
+        assert!(!registry.contains(38));
+        assert_eq!(
+            PrivateSpendScanner::new(&root, &registry).trial_stats(),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn private_spend_block_scan_limit_never_truncates_restore() {
+        let root = keys();
+        let cap = PRIVATE_SPEND_CACHE_LIMIT as u32;
+        let mut registry = IssuedPrivateSpendAddresses::from_legacy_issued_count(cap);
+        registry.restore_search = Some((cap, cap + 1));
+        let p = payload_at(&root, cap + 1, ordinary(&root), 32, 807);
+        let ct = encrypt_at(&root, cap + 1, &p, 0, 807);
+        let scan = PrivateSpendScanner::new(&root, &registry);
+        for pass in 1..=2 {
+            let hit = scan
+                .recover(relation(), CHAIN, 0, commitment(&p), ct.as_bytes())
+                .unwrap()
+                .unwrap();
+            assert_eq!(hit.address_index, cap + 1);
+            assert!(
+                hit.payload.encode(CHAIN).unwrap().as_bytes()
+                    == p.encode(CHAIN).unwrap().as_bytes()
+            );
+            assert_eq!(
+                scan.trial_stats(),
+                (
+                    PRIVATE_SPEND_CACHE_LIMIT,
+                    PRIVATE_SPEND_CACHE_LIMIT + 2 * pass
+                )
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "synthetic CPU benchmark, use --release --ignored --nocapture"]
+    fn private_spend_block_scan_benchmark() {
+        use std::time::Instant;
+        let root = keys();
+        let other = RootSecret::from_bytes([144; 32]).derive();
+        let rel = relation();
+        // Misses exercise all addresses. Setup and encryption are outside the timer.
+        let outputs: Vec<_> = (0..16u64)
+            .map(|i| {
+                let slot = (i % 2) as u8;
+                let p = payload_at(&other, 0, ordinary(&other), i, i + 900);
+                let ct = encrypt_at(&other, 0, &p, slot, i + 900);
+                (slot, commitment(&p), ct)
+            })
+            .collect();
+        for n in [1, 8, 64, 256] {
+            let registry = IssuedPrivateSpendAddresses::from_legacy_issued_count(n);
+            for size in [2, 16] {
+                let measure = |cached: bool| {
+                    let start = Instant::now();
+                    let scanner = cached.then(|| PrivateSpendScanner::new(&root, &registry));
+                    for (slot, cm, ct) in &outputs[..size] {
+                        let recovered = match &scanner {
+                            Some(scan) => scan.recover(rel, CHAIN, *slot, *cm, ct.as_bytes()),
+                            None => recover_private_spend_note(
+                                &root,
+                                &registry,
+                                rel,
+                                CHAIN,
+                                *slot,
+                                *cm,
+                                ct.as_bytes(),
+                            ),
+                        }
+                        .unwrap();
+                        assert!(recovered.is_none());
+                    }
+                    drop(scanner);
+                    start.elapsed().as_secs_f64() * 1e6
+                };
+                // Warm the binary. Every sample still starts with an empty cache.
+                measure(false);
+                measure(true);
+                let mut reference = [0.; 9];
+                let mut cached = [0.; 9];
+                for i in 0..9 {
+                    if i % 2 == 0 {
+                        reference[i] = measure(false);
+                        cached[i] = measure(true);
+                    } else {
+                        cached[i] = measure(true);
+                        reference[i] = measure(false);
+                    }
+                }
+                reference.sort_by(f64::total_cmp);
+                cached.sort_by(f64::total_cmp);
+                println!("addresses={n} outputs={size} median_single_us={:.1} median_cached_us={:.1} speedup={:.2}x", reference[4], cached[4], reference[4] / cached[4]);
+            }
+        }
+    }
+}

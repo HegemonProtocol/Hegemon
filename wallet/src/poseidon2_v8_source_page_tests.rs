@@ -236,10 +236,25 @@ fn parallel_encrypted_trials_match_live_discovery_and_reject_occurrence_drift() 
     issued.restore_search = Some((1, index));
     let decoded =
         transport::decode_exact(private_spend_expected(context).unwrap(), &carrier).unwrap();
+    let root = PrivateSpendScanner::new(&keys, &issued);
     let jobs = ordered_parallel_map(&[&decoded, &decoded], 2, |decoded| {
-        scan_action(decoded, (&keys, &issued), None)
+        scan_action(decoded, &root, None)
     })
     .unwrap();
+    // Both workers scan the same range. Concurrent first use may race, but
+    // the next action must reuse all keys and produce the same candidates.
+    let stats = root.trial_stats();
+    assert_eq!(stats.0, index as usize + 1);
+    assert!((stats.0..=2 * stats.0).contains(&stats.1));
+    let warm = scan_action(&decoded, &root, None).unwrap();
+    assert_eq!(stats, root.trial_stats());
+    for outputs in jobs.iter().chain([&warm]) {
+        assert!(outputs[0].restore_candidates.is_empty());
+        assert_eq!(outputs[1].restore_candidates.len(), 1);
+        let (found, result) = &outputs[1].restore_candidates[0];
+        assert_eq!(*found, index);
+        assert_eq!(result.as_ref().unwrap().address_index, index);
+    }
     let mut trials = BlockTrials {
         solo_height: None,
         outputs: jobs.into_iter().next().unwrap().into(),
@@ -272,7 +287,7 @@ fn parallel_encrypted_trials_match_live_discovery_and_reject_occurrence_drift() 
     assert!(recover(Vec::new()).is_err());
     let mut corrupt = BlockTrials {
         solo_height: None,
-        outputs: scan_action(&decoded, (&keys, &registry), None)
+        outputs: scan_action(&decoded, &PrivateSpendScanner::new(&keys, &registry), None)
             .unwrap()
             .into(),
     };

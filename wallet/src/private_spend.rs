@@ -5,8 +5,13 @@
 
 use crate::{DerivedKeys, WalletError};
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, collections::BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    sync::OnceLock,
+};
 use synthetic_crypto::{
+    ml_kem::MlKemSecretKey,
     private_note_encryption::{PrivateNoteCiphertextRef, PrivateNoteContext},
     private_note_payload::{NoteState, PrivateNotePayload},
 };
@@ -101,96 +106,206 @@ pub fn recover_private_spend_note(
     commitment: Digest,
     ciphertext: &[u8],
 ) -> Result<Option<RecoveredPrivateSpendNote>, WalletError> {
-    private_spend_trials(
-        keys,
-        issued,
+    PrivateSpendScanner {
+        cache: None,
+        ..PrivateSpendScanner::new(keys, issued)
+    }
+    .recover(
         relation_digest,
         chain_id,
         output_slot,
         commitment,
         ciphertext,
-    )?
-    .next()
-    .map(|(_, result)| result)
-    .transpose()
+    )
 }
 
 pub(crate) type PrivateSpendTrial = (u32, Result<RecoveredPrivateSpendNote, WalletError>);
 
-/// The first result is the exact issued-first serial decision. When a page
-/// includes a restore range the caller can also retain all candidates that
-/// may take precedence after earlier blocks discover additional addresses.
-pub(crate) fn private_spend_trials<'a>(
+// This bounds retention only. Trials beyond this many addresses still run.
+pub(crate) const PRIVATE_SPEND_CACHE_LIMIT: usize = 256;
+
+#[derive(zeroize::ZeroizeOnDrop)]
+struct CachedTrialKey {
+    secret: MlKemSecretKey,
+    recipient: [u8; 32],
+}
+
+type TrialSlots = BTreeMap<u32, OnceLock<Box<CachedTrialKey>>>;
+
+/// Owned by one serial block or one parallel page, never by a receipt or the store.
+/// All workers share one immutable registry and one wallet identity. A payout
+/// child has its own scanner and can never use the root's address range.
+pub(crate) struct PrivateSpendScanner<'a> {
     keys: &'a DerivedKeys,
     issued: &'a IssuedPrivateSpendAddresses,
-    relation_digest: [u8; 48],
-    chain_id: [u8; 32],
-    output_slot: u8,
-    commitment: Digest,
-    ciphertext: &'a [u8],
-) -> Result<impl Iterator<Item = PrivateSpendTrial> + 'a, WalletError> {
-    let mut commitment_bytes = [0u8; 56];
-    for (out, word) in commitment_bytes.chunks_exact_mut(8).zip(commitment) {
-        out.copy_from_slice(&word.to_le_bytes());
+    cache: Option<OnceLock<TrialSlots>>,
+    #[cfg(test)]
+    trial_derivations: std::sync::atomic::AtomicUsize,
+}
+
+impl<'a> PrivateSpendScanner<'a> {
+    pub(crate) fn new(keys: &'a DerivedKeys, issued: &'a IssuedPrivateSpendAddresses) -> Self {
+        Self {
+            keys,
+            issued,
+            cache: Some(OnceLock::new()),
+            #[cfg(test)]
+            trial_derivations: std::sync::atomic::AtomicUsize::new(0),
+        }
     }
-    let context = PrivateNoteContext::new(relation_digest, chain_id, output_slot, commitment_bytes)
-        .map_err(|_| WalletError::InvalidState("invalid private-spend output context"))?;
-    let ciphertext = PrivateNoteCiphertextRef::from_bytes_exact(ciphertext)
-        .map_err(|_| WalletError::InvalidState("invalid private-spend ciphertext width"))?;
-    // The caller passes a persisted finite set, not an attacker-controlled hint
-    // or an unbounded address search. No public recipient metadata is consumed.
-    let extra = issued
-        .restore_search
-        .into_iter()
-        .flat_map(|(start, end)| start..=end)
-        .filter(move |&index| !issued.contains(index));
-    let trial = move |index| -> Result<_, WalletError> {
-        let material = keys.poseidon2_v8_address(index)?;
-        let Ok(plaintext) = ciphertext.decrypt(material.secret_key(), &context) else {
-            return Ok(None);
+
+    pub(crate) fn restoring(&self) -> bool {
+        self.issued.restore_search.is_some()
+    }
+
+    fn extra(&self) -> impl Iterator<Item = u32> + '_ {
+        self.issued
+            .restore_search
+            .into_iter()
+            .flat_map(|(start, end)| start..=end)
+            .filter(|&index| !self.issued.contains(index))
+    }
+
+    // Allocate the bounded local index map only after an output needs trials.
+    // Each secret is separately boxed so inserting it doesn't relocate other keys.
+    fn slot(&self, index: u32) -> Option<&OnceLock<Box<CachedTrialKey>>> {
+        self.cache
+            .as_ref()?
+            .get_or_init(|| {
+                self.issued
+                    .issued_indices()
+                    .chain(self.extra())
+                    .take(PRIVATE_SPEND_CACHE_LIMIT)
+                    .map(|i| (i, OnceLock::new()))
+                    .collect()
+            })
+            .get(&index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trial_stats(&self) -> (usize, usize) {
+        let entries = self.cache.as_ref().and_then(OnceLock::get).map_or(0, |m| {
+            m.values().filter(|slot| slot.get().is_some()).count()
+        });
+        (
+            entries,
+            self.trial_derivations
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    pub(crate) fn recover(
+        &self,
+        relation_digest: [u8; 48],
+        chain_id: [u8; 32],
+        output_slot: u8,
+        commitment: Digest,
+        ciphertext: &[u8],
+    ) -> Result<Option<RecoveredPrivateSpendNote>, WalletError> {
+        self.trials(
+            relation_digest,
+            chain_id,
+            output_slot,
+            commitment,
+            ciphertext,
+        )?
+        .next()
+        .map(|(_, result)| result)
+        .transpose()
+    }
+
+    /// First result matches serial recovery. Keep every possible higher priority
+    /// restore hit until the ordered pass resolves discoveries from earlier blocks.
+    pub(crate) fn trials<'s>(
+        &'s self,
+        relation_digest: [u8; 48],
+        chain_id: [u8; 32],
+        output_slot: u8,
+        commitment: Digest,
+        ciphertext: &'s [u8],
+    ) -> Result<impl Iterator<Item = PrivateSpendTrial> + 's, WalletError> {
+        let keys = self.keys;
+        let issued = self.issued;
+        let mut commitment_bytes = [0u8; 56];
+        for (out, word) in commitment_bytes.chunks_exact_mut(8).zip(commitment) {
+            out.copy_from_slice(&word.to_le_bytes());
+        }
+        let context =
+            PrivateNoteContext::new(relation_digest, chain_id, output_slot, commitment_bytes)
+                .map_err(|_| WalletError::InvalidState("invalid private-spend output context"))?;
+        let ciphertext = PrivateNoteCiphertextRef::from_bytes_exact(ciphertext)
+            .map_err(|_| WalletError::InvalidState("invalid private-spend ciphertext width"))?;
+        // The caller passes a persisted finite set, not an attacker-controlled hint
+        // or an unbounded address search. No public recipient metadata is consumed.
+        let extra = self.extra();
+        let trial = move |index| -> Result<_, WalletError> {
+            let fresh;
+            let slot = self.slot(index);
+            let (secret, recipient_bytes) = if let Some(hit) = slot.and_then(OnceLock::get) {
+                (&hit.secret, hit.recipient)
+            } else {
+                fresh = keys.poseidon2_v8_address(index)?;
+                #[cfg(test)]
+                self.trial_derivations
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(slot) = slot {
+                    // Racing workers may derive the same key. Only one copy survives,
+                    // and a losing worker drops its zeroizing copy immediately.
+                    let _ = slot.set(Box::new(CachedTrialKey {
+                        secret: fresh.secret_key().clone(),
+                        recipient: fresh.pk_recipient,
+                    }));
+                }
+                (fresh.secret_key(), fresh.pk_recipient)
+            };
+            let Ok(plaintext) = ciphertext.decrypt(secret, &context) else {
+                return Ok(None);
+            };
+            let Ok(payload) = PrivateNotePayload::decode(&plaintext, chain_id) else {
+                return Ok(None);
+            };
+            if payload.recipient_index != index {
+                return Ok(None);
+            }
+            let recipient =
+                poseidon2_v8_words_from_canonical_bytes(recipient_bytes).map_err(|_| {
+                    WalletError::InvalidState("noncanonical local private-spend recipient")
+                })?;
+            if payload.note.recipient_key != recipient {
+                return Ok(None);
+            }
+            if validate_stored_payload_owner(&payload, keys).is_err() {
+                return Ok(None);
+            }
+            let note = Note {
+                value: payload.note.value,
+                asset_id: payload.note.asset_id,
+                recipient_key: payload.note.recipient_key,
+                authorization_key: payload.note.authorization_key,
+                rho: payload.note.rho,
+                randomness: payload.note.randomness,
+            };
+            if note_commitment(note).ok() != Some(commitment) {
+                return Ok(None);
+            }
+            Ok(Some(RecoveredPrivateSpendNote {
+                address_index: index,
+                payload,
+            }))
         };
-        let Ok(payload) = PrivateNotePayload::decode(&plaintext, chain_id) else {
-            return Ok(None);
-        };
-        if payload.recipient_index != index {
-            return Ok(None);
-        }
-        let recipient = poseidon2_v8_words_from_canonical_bytes(material.pk_recipient)
-            .map_err(|_| WalletError::InvalidState("noncanonical local private-spend recipient"))?;
-        if payload.note.recipient_key != recipient {
-            return Ok(None);
-        }
-        if validate_stored_payload_owner(&payload, keys).is_err() {
-            return Ok(None);
-        }
-        let note = Note {
-            value: payload.note.value,
-            asset_id: payload.note.asset_id,
-            recipient_key: payload.note.recipient_key,
-            authorization_key: payload.note.authorization_key,
-            rho: payload.note.rho,
-            randomness: payload.note.randomness,
-        };
-        if note_commitment(note).ok() != Some(commitment) {
-            return Ok(None);
-        }
-        Ok(Some(RecoveredPrivateSpendNote {
-            address_index: index,
-            payload,
-        }))
-    };
-    // A discovery can insert a smaller index before the first issued hit
-    // (including an error), but cannot change the order of issued addresses.
-    // A lookahead address may also pass every other unissued address.
-    let first = issued
-        .issued_indices()
-        .find_map(|i| trial(i).transpose().map(|r| (i, r)));
-    let limit = first.as_ref().map(|(i, _)| *i);
-    Ok(first.into_iter().chain(
-        extra
-            .take_while(move |i| limit.is_none_or(|end| *i < end))
-            .filter_map(move |i| trial(i).transpose().map(|r| (i, r))),
-    ))
+        // A discovery can insert a smaller index before the first issued hit
+        // (including an error), but cannot change the order of issued addresses.
+        // A lookahead address may also pass every other unissued address.
+        let first = issued
+            .issued_indices()
+            .find_map(|i| trial(i).transpose().map(|r| (i, r)));
+        let limit = first.as_ref().map(|(i, _)| *i);
+        Ok(first.into_iter().chain(
+            extra
+                .take_while(move |i| limit.is_none_or(|end| *i < end))
+                .filter_map(move |i| trial(i).transpose().map(|r| (i, r))),
+        ))
+    }
 }
 
 /// Exact authenticated payload retained only inside the encrypted wallet file.

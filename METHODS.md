@@ -670,6 +670,30 @@ The combined v0.12.1 node and wallet release stays on the full release workflow.
 
 In the controller run `python3 -I -B scripts/check_wallet_maintenance.py source --source ../candidate --source-sha FULL_SHA --version 0.12.2` with a clean full checkout. Use the same source_sha and version for workflow dispatch on the reviewed controller branch. Each host tests and packages wallet, private-spend and walletd. Verify each downloaded archive with the same controller and the digest reported by the job. For example, run `python3 -I -B scripts/check_wallet_maintenance.py verify --source ../candidate --source-sha FULL_SHA --version 0.12.2 --platform linux-x86_64 --archive PATH --sha256 DIGEST_FROM_RUN_SUMMARY --extract NEW_DIRECTORY`. Repeat with windows-x86_64, macos-arm64 and macos-x86_64. The workflow has no write or publication permission. It cannot qualify a node, new dependency set, proof change or network edit.
 
+#### Measuring PrivateSpend trial decryption
+
+Run these checks from the repository root with the pinned Rust toolchain.
+
+    cargo test --locked --release -p wallet --lib private_spend_tests
+    cargo test --locked --release -p wallet --lib private_spend_block_scan_benchmark -- --ignored --nocapture
+
+The first command checks recovery against the uncached single-output
+path, including both slots, zero amounts, policy notes and separate
+payout keys. It checks that the 256-key retention limit preserves later
+restore matches. The mirror tests also exercise restore, restart and
+chain replacement. They use synthetic fixtures for wallet behavior.
+
+The second command times the same unrelated encrypted outputs with
+and without key reuse. It reports median microseconds per batch over
+nine paired samples, alternating the order after warmup. Each batch
+starts empty and includes key derivation and cache destruction.
+Compare 2 and 16 outputs at 1, 8, 64 and 256 addresses. The test
+excludes fixture generation, network traffic, storage and proof checks.
+Real wallet timings also depend on how often and how early a key matches.
+
+Run `cargo test --locked --release -p wallet --lib source_page` to check
+parallel worker reuse and ordered promotion of restore candidates.
+
 #### Native wallet sync in v0.12.4
 
 Use the [native wallet guide](wallet/README.md#faster-native-sync-and-same-network-restore-in-v0124)

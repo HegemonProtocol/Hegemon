@@ -1260,7 +1260,9 @@ impl Poseidon2V8WalletState {
             block,
             index,
             keys,
-            PrivateTrials::Live(Some(issued)),
+            PrivateTrials::Live(Some(crate::private_spend::PrivateSpendScanner::new(
+                keys, issued,
+            ))),
             solo_height,
             context,
         )
@@ -1386,6 +1388,11 @@ impl Poseidon2V8WalletState {
             .filter(|b| b.block_hash == block.hash && b.height == block.height)
             .ok_or(invalid("private-spend recovery block was not projected"))?;
         let child = solo_height.map(|h| keys.solo_payout_keys(context.chain_id(), h));
+        let child_issued = crate::private_spend::IssuedPrivateSpendAddresses::default();
+        let child_scan = child
+            .as_ref()
+            .filter(|_| matches!(trials, PrivateTrials::Live(_)))
+            .map(|owner| crate::private_spend::PrivateSpendScanner::new(owner, &child_issued));
         let mut position = stored.leaf_count_before;
         let mut recovered = Vec::new();
         for encoded in &block.action_bytes {
@@ -1413,7 +1420,7 @@ impl Poseidon2V8WalletState {
                             ));
                         }
                         if let Some((note, is_child)) =
-                            trials.next(&decoded, slot, keys, child.as_ref())?
+                            trials.next(&decoded, slot, child_scan.as_ref())?
                         {
                             let owner = if is_child {
                                 child
