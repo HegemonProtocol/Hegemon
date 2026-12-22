@@ -1003,6 +1003,15 @@ protocol. Test the 48-bit height bound, T-1 rejection/T acceptance at the parent
 (T+1 earliest inclusion), disabled padding, invalid authority/hash witnesses,
 independent-controller encrypted handoff and canonical import.
 
+For a separate [Lean policy review](scripts/bounded_private_spend/README.md),
+run `python3 scripts/bounded_private_spend/check.py --self-test`. Compare the
+17 audited statements and the definitions they use against the reviewed
+digests. Check that minimum reference-parent height 10 rejects 9 and admits
+10 and 11. A temporary strict comparison must still prove all 17 statements
+while rejecting 10. Lean replays the declarations in its own kernel. The
+optional Nanoda check replays all 17 original roots independently. This
+pilot grants no native refinement or production credit.
+
 Public release must be committed by the branch, or by a newly releasing HTLC
 owner selected at lock creation. Verify the exact preimage against SHA256 and
 the public flag/bytes, including mandatory disclosure and canonical all-zero
