@@ -481,7 +481,8 @@ impl WalletState {
     pub(super) fn reconcile_private_spend_attempts(
         &mut self,
         observed: &[([u8; 48], u64, [u8; 32])],
-    ) -> Result<(), WalletError> {
+    ) -> Result<bool, WalletError> {
+        let mut changed = false;
         for r in &mut self.private_spend_attempts {
             if r.mined_in
                 .is_some_and(|(h, hash)| self.poseidon2_v8.canonical_hash(h) != Some(hash))
@@ -496,6 +497,7 @@ impl WalletState {
                     r.status = StoredStatus::ExposureRecorded;
                 }
                 r.mined_in = None;
+                changed = true;
             }
             if let Some((_, h, hash)) = observed
                 .iter()
@@ -511,10 +513,11 @@ impl WalletState {
                         "private attempt receipt does not match canonical inputs",
                     ));
                 }
+                changed |= r.mined_in != Some((*h, *hash));
                 r.mined_in = Some((*h, *hash));
             }
         }
-        Ok(())
+        Ok(changed)
     }
 }
 impl WalletStore {
@@ -1847,8 +1850,9 @@ mod tests {
             let mut r = attempt();
             r.mined_in = Some((100, [22; 32]));
             state.private_spend_attempts.push(r);
-            state.reconcile_private_spend_attempts(&[])?;
+            assert!(state.reconcile_private_spend_attempts(&[])?);
             assert!(state.private_spend_attempts[0].mined_in.is_none());
+            assert!(!state.reconcile_private_spend_attempts(&[])?);
             assert!(state.reserved_poseidon2_v8_nullifiers().contains(&[5; 7]));
             Ok(())
         })

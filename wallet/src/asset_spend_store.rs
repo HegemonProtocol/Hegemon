@@ -293,21 +293,26 @@ impl WalletState {
             ))
             .collect()
     }
-    pub(super) fn reconcile_asset_spend_state(&mut self) -> Result<(), WalletError> {
+    pub(super) fn reconcile_asset_spend_state(&mut self) -> Result<bool, WalletError> {
+        let previous_len = self.asset_spend.notes.len();
         self.asset_spend
             .notes
             .retain(|n| self.poseidon2_v8.canonical_hash(n.height) == Some(n.block));
+        let mut changed = self.asset_spend.notes.len() != previous_len;
         for n in &mut self.asset_spend.notes {
-            n.spent = self.poseidon2_v8.has_canonical_nullifier(n.nullifier);
+            let spent = self.poseidon2_v8.has_canonical_nullifier(n.nullifier);
+            changed |= n.spent != spent;
+            n.spent = spent;
         }
         for a in &mut self.asset_spend.attempts {
             if a.mined_in
                 .is_some_and(|(h, b)| self.poseidon2_v8.canonical_hash(h) != Some(b))
             {
                 a.mined_in = None;
+                changed = true;
             }
         }
-        Ok(())
+        Ok(changed)
     }
     pub(super) fn validate_asset_spend_state(&self) -> Result<(), WalletError> {
         let a = &self.asset_spend;

@@ -659,8 +659,7 @@ impl Poseidon2V8WalletState {
         Ok(())
     }
 
-    pub(crate) fn ensure_launch_genesis(
-        &mut self,
+    fn check_launch_genesis_inputs(
         genesis_hash: [u8; 32],
         stablecoin_root: Poseidon2V8Digest,
         note_root: Poseidon2V8Digest,
@@ -671,38 +670,56 @@ impl Poseidon2V8WalletState {
                 "launch genesis requires canonical empty note tree",
             ));
         }
-        match self.genesis_hash {
-            None => {
-                if !self.blocks.is_empty() || !self.root_log.is_empty() {
-                    return Err(WalletError::InvalidState(
-                        "launch genesis mirror is not pristine",
-                    ));
-                }
-                self.genesis_hash = Some(genesis_hash);
-                self.tree_levels = empty_tree_levels();
-                self.root_log = vec![note_root];
-                self.stablecoin_root = Some(stablecoin_root);
-                self.maturity_blocks = protocol_versioning::COINBASE_MATURITY;
-            }
-            Some(existing) if existing == genesis_hash => {
-                let original_stable = self
-                    .blocks
-                    .first()
-                    .map(|block| block.stablecoin_root_before)
-                    .unwrap_or(self.stablecoin_root);
-                if self.root_log.first() != Some(&note_root)
-                    || original_stable != Some(stablecoin_root)
-                {
-                    return Err(WalletError::InvalidState(
-                        "launch genesis roots differ from pinned mirror",
-                    ));
-                }
-            }
-            Some(_) => {
+        Ok(())
+    }
+
+    /// Check only the launch identity of an already validated mirror. Opening
+    /// persisted state still requires full tree, root log and journal replay.
+    pub(crate) fn check_launch_genesis(
+        &self,
+        genesis_hash: [u8; 32],
+        stablecoin_root: Poseidon2V8Digest,
+        note_root: Poseidon2V8Digest,
+    ) -> Result<(), WalletError> {
+        Self::check_launch_genesis_inputs(genesis_hash, stablecoin_root, note_root)?;
+        if self.genesis_hash != Some(genesis_hash) {
+            return Err(WalletError::InvalidState(
+                "launch wallet mirror genesis mismatch",
+            ));
+        }
+        let original_stable = self
+            .blocks
+            .first()
+            .map(|block| block.stablecoin_root_before)
+            .unwrap_or(self.stablecoin_root);
+        if self.root_log.first() != Some(&note_root) || original_stable != Some(stablecoin_root) {
+            return Err(WalletError::InvalidState(
+                "launch genesis roots differ from pinned mirror",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_launch_genesis(
+        &mut self,
+        genesis_hash: [u8; 32],
+        stablecoin_root: Poseidon2V8Digest,
+        note_root: Poseidon2V8Digest,
+    ) -> Result<(), WalletError> {
+        if self.genesis_hash.is_none() {
+            Self::check_launch_genesis_inputs(genesis_hash, stablecoin_root, note_root)?;
+            if !self.blocks.is_empty() || !self.root_log.is_empty() {
                 return Err(WalletError::InvalidState(
-                    "launch wallet mirror genesis mismatch",
-                ))
+                    "launch genesis mirror is not pristine",
+                ));
             }
+            self.genesis_hash = Some(genesis_hash);
+            self.tree_levels = empty_tree_levels();
+            self.root_log = vec![note_root];
+            self.stablecoin_root = Some(stablecoin_root);
+            self.maturity_blocks = protocol_versioning::COINBASE_MATURITY;
+        } else {
+            self.check_launch_genesis(genesis_hash, stablecoin_root, note_root)?;
         }
         self.validate()
     }
@@ -2297,8 +2314,17 @@ fn owned_note_nullifier(
         .ok_or(WalletError::InvalidState("V8 nullifier hash call missing"))
 }
 
+// Only fixed public protocol defaults are shared. Every populated tree and
+// historical prefix root is still computed from the wallet's commitments.
+type DefaultNoteNodes = [Poseidon2V8Digest; SMALLWOOD_POSEIDON2_V8_MERKLE_DEPTH + 1];
+
+fn default_note_nodes() -> &'static DefaultNoteNodes {
+    static DEFAULTS: std::sync::OnceLock<DefaultNoteNodes> = std::sync::OnceLock::new();
+    DEFAULTS.get_or_init(poseidon2_v8_default_note_nodes)
+}
+
 pub(crate) fn empty_note_root() -> Poseidon2V8Digest {
-    poseidon2_v8_default_note_nodes()[SMALLWOOD_POSEIDON2_V8_MERKLE_DEPTH]
+    default_note_nodes()[SMALLWOOD_POSEIDON2_V8_MERKLE_DEPTH]
 }
 
 fn production_stablecoin_genesis(
@@ -2328,7 +2354,10 @@ fn felt_digest_to_words(digest: [hegemon_field::Goldilocks; 7]) -> Poseidon2V8Di
 }
 
 fn empty_tree_levels() -> Vec<Vec<Poseidon2V8Digest>> {
-    note_levels(&[]).expect("the fixed empty V8 note tree is valid")
+    // The leaf level records only actual commitments, even in the empty tree.
+    std::iter::once(Vec::new())
+        .chain(default_note_nodes()[1..].iter().map(|&node| vec![node]))
+        .collect()
 }
 
 fn commitment_count(levels: &[Vec<Poseidon2V8Digest>]) -> Result<usize, WalletError> {
@@ -2359,7 +2388,7 @@ fn append_note_tree(
     let position = commitment_count(levels)?;
     ensure_digest("V8 commitment", commitment)?;
     levels[0].push(commitment);
-    let defaults = poseidon2_v8_default_note_nodes();
+    let defaults = default_note_nodes();
     let mut current = commitment;
     let mut node_index = position;
     for level in 0..SMALLWOOD_POSEIDON2_V8_MERKLE_DEPTH {
@@ -2447,7 +2476,7 @@ fn note_path_from_levels(
             "V8 note position is outside the tree",
         ));
     }
-    let defaults = poseidon2_v8_default_note_nodes();
+    let defaults = default_note_nodes();
     let mut index = position;
     let mut path = [[0u64; 7]; SMALLWOOD_POSEIDON2_V8_MERKLE_DEPTH];
     for level in 0..SMALLWOOD_POSEIDON2_V8_MERKLE_DEPTH {
@@ -2460,6 +2489,8 @@ fn note_path_from_levels(
     Ok(path)
 }
 
+// Independent bottom-up test oracle. Use the original primitive directly.
+#[cfg(test)]
 fn note_levels(
     commitments: &[Poseidon2V8Digest],
 ) -> Result<Vec<Vec<Poseidon2V8Digest>>, WalletError> {
@@ -3824,6 +3855,95 @@ pub(crate) mod tests {
             }
         }
         state
+    }
+
+    #[test]
+    fn cached_defaults_match_uncached_levels_paths_and_every_prefix_root() {
+        let defaults = poseidon2_v8_default_note_nodes();
+        assert_eq!(default_note_nodes(), &defaults);
+        let mut commitments: Vec<Poseidon2V8Digest> = (1..=17u64)
+            .map(|i| std::array::from_fn(|j| 17 * i + j as u64))
+            .collect();
+        // This first append preserves the empty root. Prefix indices and
+        // deduplicated log indices must still remain distinct.
+        commitments[0] = defaults[0];
+        let (levels, log, roots) =
+            rebuild_note_tree_with_prefix_roots(&commitments, |_| {}).unwrap();
+        let mut incremental = empty_tree_levels();
+        let mut expected_log = Vec::new();
+        assert_eq!(roots.len(), commitments.len() + 1);
+        for (length, root) in roots.into_iter().enumerate() {
+            if length > 0 {
+                append_note_tree(&mut incremental, commitments[length - 1]).unwrap();
+            }
+            let expected = note_levels(&commitments[..length]).unwrap();
+            assert_eq!(incremental, expected, "tree at prefix {length}");
+            assert_eq!(root, expected[SMALLWOOD_POSEIDON2_V8_MERKLE_DEPTH][0]);
+            if expected_log.last() != Some(&root) {
+                expected_log.push(root);
+            }
+            if length > 0 {
+                let index = length - 1;
+                let path = note_path_from_levels(&incremental, index as u64).unwrap();
+                for (level, sibling) in path.into_iter().enumerate() {
+                    assert_eq!(
+                        sibling,
+                        expected[level]
+                            .get((index >> level) ^ 1)
+                            .copied()
+                            .unwrap_or(defaults[level])
+                    );
+                }
+            }
+        }
+        assert_eq!(levels, incremental);
+        assert_eq!(log, expected_log);
+    }
+
+    #[test]
+    fn launch_genesis_identity_checks_only_an_initialized_matching_mirror() {
+        let empty = empty_note_root();
+        let mut state = Poseidon2V8WalletState::default();
+        assert!(state
+            .check_launch_genesis(GENESIS, TEST_STABLECOIN_ROOT, empty)
+            .is_err());
+        state
+            .ensure_launch_genesis(GENESIS, TEST_STABLECOIN_ROOT, empty)
+            .unwrap();
+        state
+            .check_launch_genesis(GENESIS, TEST_STABLECOIN_ROOT, empty)
+            .unwrap();
+        assert!(state
+            .check_launch_genesis([0; 32], TEST_STABLECOIN_ROOT, empty)
+            .is_err());
+        assert!(state
+            .check_launch_genesis(BLOCK_1, TEST_STABLECOIN_ROOT, empty)
+            .is_err());
+        assert!(state.check_launch_genesis(GENESIS, [0; 7], empty).is_err());
+        assert!(state
+            .check_launch_genesis(GENESIS, [FIELD_MODULUS_U64; 7], empty)
+            .is_err());
+        assert!(state
+            .check_launch_genesis(GENESIS, TEST_STABLECOIN_ROOT, [0; 7])
+            .is_err());
+        let mut state = prefix_validation_fixture();
+        state
+            .check_launch_genesis(GENESIS, TEST_STABLECOIN_ROOT, empty)
+            .unwrap();
+        state.blocks[0].stablecoin_root_before = None;
+        assert!(state
+            .check_launch_genesis(GENESIS, TEST_STABLECOIN_ROOT, empty)
+            .is_err());
+        state.blocks[0].stablecoin_root_before = Some(TEST_STABLECOIN_ROOT);
+        state.root_log[0] = [0; 7];
+        assert!(state
+            .check_launch_genesis(GENESIS, TEST_STABLECOIN_ROOT, empty)
+            .is_err());
+        state.root_log[0] = empty;
+        state.blocks[1].root_after = [999; 7];
+        assert!(state
+            .ensure_launch_genesis(GENESIS, TEST_STABLECOIN_ROOT, empty)
+            .is_err());
     }
 
     #[test]

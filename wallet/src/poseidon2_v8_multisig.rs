@@ -3007,13 +3007,15 @@ pub(crate) fn reconcile_v8_treasury_attempts(
     treasuries: &mut [StoredV8Treasury],
     mirror: &crate::poseidon2_v8_sync::Poseidon2V8WalletState,
     observed_actions: &[([u8; 48], u64, [u8; 32])],
-) -> Result<(), WalletError> {
+) -> Result<bool, WalletError> {
+    let mut changed = false;
     for treasury in treasuries {
         treasury.descriptor.validate()?;
         for attempt in &mut treasury.attempts {
             if let Some((height, hash)) = attempt.mined_in {
                 if mirror.canonical_hash(height) != Some(hash) {
                     attempt.mined_in = None;
+                    changed = true;
                     attempt.status = if attempt.action_id.is_some() {
                         V8TreasuryAttemptStatus::Submitted
                     } else {
@@ -3039,13 +3041,15 @@ pub(crate) fn reconcile_v8_treasury_attempts(
                             "treasury inclusion receipt differs from canonical action/nullifiers",
                         ));
                     }
+                    changed |= attempt.status != V8TreasuryAttemptStatus::Mined
+                        || attempt.mined_in != Some((*height, *hash));
                     attempt.status = V8TreasuryAttemptStatus::Mined;
                     attempt.mined_in = Some((*height, *hash));
                 }
             }
         }
     }
-    Ok(())
+    Ok(changed)
 }
 /// Public reward openings are recoverable even when the miner supplies an undecryptable KEM.
 /// Consensus and the verified mirror authenticate the opening/commitment; this hook matches the

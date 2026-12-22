@@ -582,8 +582,7 @@ impl AsyncWalletSyncEngine {
                 &mut outcome,
             )
             .await?;
-            self.store.set_last_synced_block_hash(latest_hash)?;
-            self.store.set_last_synced_height(latest.height)?;
+            self.store.set_last_synced_tip(latest.height, latest_hash)?;
 
             return Ok(outcome);
         }
@@ -1176,6 +1175,88 @@ mod tests {
         assert_eq!(pin.genesis_hash(), genesis);
         assert!(require_rpc_identity(&config, [1; 32], chain, Some(pin)).is_err());
         assert_eq!(reopened.poseidon2_v8_tip().unwrap().height, 0);
+    }
+
+    #[test]
+    fn unchanged_source_sync_preserves_reopened_snapshot_and_requires_a_writer() {
+        use crate::poseidon2_v8_coinbase::build_poseidon2_v8_coinbase_args;
+        use crate::poseidon2_v8_sync::tests::one_note_reward_action;
+        use std::{collections::HashSet, fs};
+
+        let (config, parameters, genesis, _) = release_rpc_fixture();
+        let route = NativeScanRoute::source(&config, &parameters, genesis, 1).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synced.wallet");
+        let store =
+            WalletStore::create_from_root(&path, "test", RootSecret::from_bytes([0x62; 32]))
+                .unwrap();
+        let depth = WALLET_SYNC_EXPECTED_TREE_DEPTH as u32;
+        // Start with a different cached depth so the first pass must change it.
+        store.set_tree_depth(depth - 1).unwrap();
+        assert_eq!(
+            store.commitment_tree().unwrap().depth(),
+            (depth - 1) as usize
+        );
+        let initial = fs::read(&path).unwrap();
+        store.set_genesis_hash(genesis).unwrap();
+        assert!(fs::read(&path).unwrap() != initial);
+        route.initialize(&store, genesis).unwrap();
+        let pinned = fs::read(&path).unwrap();
+        store.set_tree_depth(depth).unwrap();
+        assert!(fs::read(&path).unwrap() != pinned);
+        assert_eq!(store.commitment_tree().unwrap().depth(), depth as usize);
+        let reward = build_poseidon2_v8_coinbase_args(
+            &store.primary_address().unwrap(),
+            37,
+            &mut StdRng::seed_from_u64(7),
+        )
+        .unwrap()
+        .miner_note;
+        let block = Poseidon2V8CanonicalBlock {
+            height: 1,
+            hash: [0x64; 32],
+            parent_hash: genesis,
+            action_bytes: vec![one_note_reward_action(reward)],
+        };
+        route.apply(&store, genesis, &block).unwrap();
+        let tip = store.poseidon2_v8_tip().unwrap();
+        let balance = store.private_spend_balance().unwrap();
+        assert_eq!(balance.immature_coinbase.atoms, 37);
+        store.set_last_synced_tip(block.height, block.hash).unwrap();
+        drop(store);
+
+        let snapshot = fs::read(&path).unwrap();
+        let reopened = WalletStore::open(&path, "test").unwrap();
+        assert_eq!(reopened.genesis_hash().unwrap(), Some(genesis));
+        assert!(reopened.pinned_launch_context().unwrap().is_some());
+        assert_eq!(reopened.commitment_tree().unwrap().depth(), depth as usize);
+        assert_eq!(reopened.last_synced_height().unwrap(), block.height);
+        assert_eq!(reopened.last_synced_block_hash().unwrap(), Some(block.hash));
+        let empty = HashSet::new();
+        reopened.set_genesis_hash(genesis).unwrap();
+        route.initialize(&reopened, genesis).unwrap();
+        assert!(fs::read(&path).unwrap() == snapshot);
+        reopened.set_tree_depth(depth).unwrap();
+        assert_eq!(reopened.mark_nullifiers(&empty).unwrap(), 0);
+        reopened.refresh_pending(block.height, &empty).unwrap();
+        reopened
+            .set_last_synced_tip(block.height, block.hash)
+            .unwrap();
+        assert_eq!(reopened.poseidon2_v8_tip().unwrap(), tip);
+        assert_eq!(reopened.private_spend_balance().unwrap(), balance);
+        assert!(fs::read(&path).unwrap() == snapshot);
+
+        // No-op shortcuts must still enforce the same write permissions.
+        let reader = WalletStore::open_read_only(&path, "test").unwrap();
+        assert!(route.initialize(&reader, genesis).is_err());
+        assert!(reader.set_genesis_hash(genesis).is_err());
+        assert!(reader.set_tree_depth(depth).is_err());
+        assert!(reader.mark_nullifiers(&empty).is_err());
+        assert!(reader.refresh_pending(block.height, &empty).is_err());
+        assert!(reader
+            .set_last_synced_tip(block.height, block.hash)
+            .is_err());
+        assert!(fs::read(&path).unwrap() == snapshot);
     }
 
     #[test]

@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -122,6 +123,8 @@ where
 /// counted their commitments and ciphertexts.
 #[derive(Default)]
 struct PrivateSpendNoteDelta {
+    // Includes repairs to other journals during source initialization.
+    journals_changed: bool,
     recovered: usize,
     spent: usize,
 }
@@ -140,9 +143,15 @@ pub struct WalletStore {
     key: [u8; KEY_LEN],
     salt: [u8; SALT_LEN],
     state: Mutex<WalletState>,
+    // Handle-local only. All accesses occur under the state mutex. This is
+    // never loaded from disk or inferred from a matching node tip.
+    mirror_validated: AtomicBool,
+    // Legacy with_mut keeps its completed changes in memory on write error.
+    // An otherwise unchanged sync must retry that publication under the lock.
+    unpublished_changes: AtomicBool,
     commitment_tree_cache: Mutex<Option<CommitmentTree>>,
     // True only on the fresh handle created after observing a chain tip.
-    initial_birth_scan: std::sync::atomic::AtomicBool,
+    initial_birth_scan: AtomicBool,
     // Only set inside an owned FreshBirthScan. A skipped prefix must never
     // become a durable sync cursor until it reaches the exact observed block.
     staging_birth: bool,
@@ -462,6 +471,8 @@ impl WalletStore {
             key,
             salt,
             state: Mutex::new(state),
+            mirror_validated: AtomicBool::new(false),
+            unpublished_changes: AtomicBool::new(false),
             commitment_tree_cache: Mutex::new(None),
             initial_birth_scan: false.into(),
             staging_birth: false,
@@ -568,6 +579,9 @@ impl WalletStore {
             snapshot_digest: read_only.then(|| solo_recovery::snapshot_digest(&bytes)),
             key,
             salt: file.salt,
+            // Current codecs all call validate_wallet_state before returning.
+            mirror_validated: AtomicBool::new(file.version >= FILE_VERSION),
+            unpublished_changes: AtomicBool::new(false),
             state: Mutex::new(state),
             commitment_tree_cache: Mutex::new(None),
             initial_birth_scan: false.into(),
@@ -912,25 +926,72 @@ impl WalletStore {
         self.with_state(|state| Ok(state.next_ciphertext_index))
     }
 
+    // Keep the comparison, update and publication under one lock. On a
+    // failed write the next pass must retry rather than seeing a false hit.
+    fn update_sync_metadata(
+        &self,
+        update: impl FnOnce(&mut WalletState) -> Result<(), WalletError>,
+    ) -> Result<(), WalletError> {
+        let mut state = self.writable_state()?;
+        let fields = |s: &WalletState| {
+            (
+                s.genesis_hash,
+                s.tree_depth,
+                s.last_synced_height,
+                s.last_synced_block_hash,
+            )
+        };
+        let previous = fields(&state);
+        let result = update(&mut state).and_then(|()| {
+            if fields(&state) != previous || self.unpublished_changes.load(Ordering::Relaxed) {
+                self.write_state(&state)?;
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            (
+                state.genesis_hash,
+                state.tree_depth,
+                state.last_synced_height,
+                state.last_synced_block_hash,
+            ) = previous;
+        }
+        result
+    }
+
     pub fn set_tree_depth(&self, depth: u32) -> Result<(), WalletError> {
-        self.with_mut(|state| {
+        self.update_sync_metadata(|state| {
             if state.tree_depth != depth {
-                state.tree_depth = depth;
                 self.invalidate_commitment_tree_cache()?;
+                state.tree_depth = depth;
             }
             Ok(())
         })
     }
 
     pub fn set_last_synced_height(&self, height: u64) -> Result<(), WalletError> {
-        self.with_mut(|state| {
+        self.update_sync_metadata(|state| {
             state.last_synced_height = height;
             Ok(())
         })
     }
 
     pub fn set_last_synced_block_hash(&self, hash: [u8; 32]) -> Result<(), WalletError> {
-        self.with_mut(|state| {
+        self.update_sync_metadata(|state| {
+            state.last_synced_block_hash = Some(hash);
+            Ok(())
+        })
+    }
+
+    /// Persist both halves of a verified sync cursor in a single snapshot.
+    #[cfg(feature = "rpc-client")]
+    pub(crate) fn set_last_synced_tip(
+        &self,
+        height: u64,
+        hash: [u8; 32],
+    ) -> Result<(), WalletError> {
+        self.update_sync_metadata(|state| {
+            state.last_synced_height = height;
             state.last_synced_block_hash = Some(hash);
             Ok(())
         })
@@ -952,7 +1013,7 @@ impl WalletStore {
     /// Set the genesis hash. Only succeeds if not already set, or if matches.
     /// Returns Err(ChainMismatch) if already set to a different value.
     pub fn set_genesis_hash(&self, hash: [u8; 32]) -> Result<(), WalletError> {
-        self.with_mut(|state| match state.genesis_hash {
+        self.update_sync_metadata(|state| match state.genesis_hash {
             None => {
                 state.genesis_hash = Some(hash);
                 Ok(())
@@ -975,6 +1036,7 @@ impl WalletStore {
     pub fn reset_sync_state(&self) -> Result<(), WalletError> {
         self.with_mut(|state| {
             reset_legacy_sync_fields(state, true);
+            self.mirror_validated.store(false, Ordering::Relaxed);
             state.poseidon2_v8.clear();
             state.private_spend_notes.clear();
             state.asset_spend = Default::default();
@@ -1729,23 +1791,30 @@ impl WalletStore {
     }
 
     pub fn mark_nullifiers(&self, nullifiers: &HashSet<[u8; 48]>) -> Result<usize, WalletError> {
-        let mut updated = 0;
-        self.with_mut(|state| {
-            for note in &mut state.notes {
-                if note.spent {
-                    continue;
-                }
-                if let Some(nullifier) = &note.nullifier {
-                    if nullifiers.contains(nullifier) {
-                        note.spent = true;
-                        note.pending_spend = false;
-                        updated += 1;
-                    }
-                }
+        let mut state = self.writable_state()?;
+        let mut updated = Vec::new();
+        for (index, note) in state.notes.iter_mut().enumerate() {
+            if !note.spent
+                && note
+                    .nullifier
+                    .as_ref()
+                    .is_some_and(|nf| nullifiers.contains(nf))
+            {
+                updated.push((index, note.pending_spend));
+                note.spent = true;
+                note.pending_spend = false;
             }
-            Ok(())
-        })?;
-        Ok(updated)
+        }
+        if !updated.is_empty() || self.unpublished_changes.load(Ordering::Relaxed) {
+            if let Err(error) = self.write_state(&state) {
+                for (index, pending) in updated {
+                    state.notes[index].spent = false;
+                    state.notes[index].pending_spend = pending;
+                }
+                return Err(error);
+            }
+        }
+        Ok(updated.len())
     }
 
     pub fn balances(&self) -> Result<BTreeMap<u64, u64>, WalletError> {
@@ -2134,9 +2203,8 @@ impl WalletStore {
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(DEFAULT_CONSOLIDATION_PENDING_TIMEOUT_SECS);
 
-        self.with_mut(|state| {
-            let mut expired_indexes: Vec<usize> = Vec::new();
-            let mut mined_indexes: Vec<usize> = Vec::new();
+        self.update_pending(|state| {
+            let mut finished = Vec::new();
 
             // Debug output contains counts only, never nullifiers/action ids.
             if std::env::var("WALLET_DEBUG_PENDING").is_ok() {
@@ -2148,7 +2216,7 @@ impl WalletStore {
 
             for (i, tx) in state.pending.iter_mut().enumerate() {
                 if matches!(tx.status, PendingStatus::Mined { .. }) {
-                    mined_indexes.push(i);
+                    finished.push(i);
                     continue;
                 }
 
@@ -2184,7 +2252,7 @@ impl WalletStore {
                             note.pending_spend = false;
                         }
                     }
-                    mined_indexes.push(i);
+                    finished.push(i);
                 } else {
                     let is_consolidation = tx
                         .recipients
@@ -2205,13 +2273,20 @@ impl WalletStore {
                                 }
                             }
                         }
-                        expired_indexes.push(i);
+                        finished.push(i);
                     }
                 }
             }
 
             const MAX_RECENT_TRANSACTIONS: usize = 128;
-            for i in mined_indexes.into_iter().rev() {
+            let changed = !finished.is_empty()
+                || state.recent.len() > MAX_RECENT_TRANSACTIONS
+                || !state
+                    .recent
+                    .is_sorted_by_key(|tx| std::cmp::Reverse(tx.submitted_at));
+            // Mined and expired indices refer to the same original vector.
+            // Remove both kinds together so earlier removals cannot shift them.
+            for i in finished.into_iter().rev() {
                 let tx = state.pending.remove(i);
                 let PendingStatus::Mined { height } = tx.status else {
                     continue;
@@ -2228,11 +2303,6 @@ impl WalletStore {
                 .recent
                 .sort_by_key(|tx| std::cmp::Reverse(tx.submitted_at));
             state.recent.truncate(MAX_RECENT_TRANSACTIONS);
-
-            // Remove expired transactions (iterate in reverse to preserve indexes)
-            for i in expired_indexes.into_iter().rev() {
-                state.pending.remove(i);
-            }
 
             // Release any notes marked pending that are not referenced by a pending tx.
             // This can happen if a submit failed or the process crashed before recording.
@@ -2254,8 +2324,36 @@ impl WalletStore {
                 );
             }
 
-            Ok(())
+            changed || released != 0
         })
+    }
+
+    // refresh_pending can repair orphaned note holds even when the pending
+    // list is empty. Snapshot only what that operation can modify.
+    fn update_pending(
+        &self,
+        update: impl FnOnce(&mut WalletState) -> bool,
+    ) -> Result<(), WalletError> {
+        let mut state = self.writable_state()?;
+        let previous_pending = state.pending.clone();
+        let previous_recent = state.recent.clone();
+        let flags: Vec<_> = state
+            .notes
+            .iter()
+            .map(|n| (n.spent, n.pending_spend))
+            .collect();
+        if update(&mut state) || self.unpublished_changes.load(Ordering::Relaxed) {
+            if let Err(error) = self.write_state(&state) {
+                state.pending = previous_pending;
+                state.recent = previous_recent;
+                for (note, (spent, pending)) in state.notes.iter_mut().zip(flags) {
+                    note.spent = spent;
+                    note.pending_spend = pending;
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     fn build_commitment_tree_from_state(
@@ -2309,18 +2407,21 @@ impl WalletStore {
         func(&state)
     }
 
+    fn writable_state(&self) -> Result<std::sync::MutexGuard<'_, WalletState>, WalletError> {
+        self.ensure_writable()?;
+        self.state
+            .lock()
+            .map_err(|_| WalletError::InvalidState("wallet poisoned"))
+    }
+
     fn with_mut<F, T>(&self, func: F) -> Result<T, WalletError>
     where
         F: FnOnce(&mut WalletState) -> Result<T, WalletError>,
     {
-        self.ensure_writable()?;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| WalletError::InvalidState("wallet poisoned"))?;
+        let mut state = self.writable_state()?;
         let result = func(&mut state)?;
-        drop(state);
-        self.write_locked()?;
+        self.unpublished_changes.store(true, Ordering::Relaxed);
+        self.write_state(&state)?;
         Ok(result)
     }
 
@@ -2403,11 +2504,22 @@ impl WalletStore {
         launch_context: Option<(crate::poseidon2_v8_sync::LaunchWalletContext, bool)>,
         update: impl FnOnce(&mut WalletState, bool) -> Result<T, WalletError>,
     ) -> Result<T, WalletError> {
-        self.ensure_writable()?;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| WalletError::InvalidState("wallet poisoned"))?;
+        self.with_v8_commit(launch_context, |state, was_unpinned| {
+            // Invalidate before exposing a mutable mirror, including on
+            // rollback, reorg and page application. Failure is conservative.
+            self.mirror_validated.store(false, Ordering::Relaxed);
+            update(state, was_unpinned).map(|value| (value, true))
+        })
+    }
+
+    // Only source initialization can report unchanged state. A new pin
+    // must be published even when there is no block or journal change.
+    fn with_v8_commit<T>(
+        &self,
+        launch_context: Option<(crate::poseidon2_v8_sync::LaunchWalletContext, bool)>,
+        update: impl FnOnce(&mut WalletState, bool) -> Result<(T, bool), WalletError>,
+    ) -> Result<T, WalletError> {
+        let mut state = self.writable_state()?;
         let previous_context = state.native_launch_context.clone();
         let previous_private_pin = state.private_spend_relation_digest.clone();
         if let Some((context, require_authority)) = launch_context {
@@ -2453,13 +2565,22 @@ impl WalletStore {
         let previous_htlc = state.htlc_swaps.clone();
         let previous_registry = state.private_spend_issued.clone();
         let previous_next_index = state.next_address_index;
-        let result = update(&mut state, previous_context.is_none()).and_then(|value| {
+        let pin_changed = launch_context.is_some()
+            && (previous_context.is_none() || previous_private_pin.is_none());
+        let result = update(&mut state, previous_context.is_none()).and_then(|(value, changed)| {
             if !self.staging_birth {
-                self.write_state(&state)?;
+                if pin_changed || changed || self.unpublished_changes.load(Ordering::Relaxed) {
+                    self.write_state(&state)?;
+                } else {
+                    // Retain the metadata checks normally run by publication.
+                    state.validate_private_spend_birthday()?;
+                    state.validate_solo_binding()?;
+                }
             }
             Ok(value)
         });
         if result.is_err() {
+            self.mirror_validated.store(false, Ordering::Relaxed);
             state.private_spend_issued = previous_registry;
             state.next_address_index = previous_next_index;
             state.poseidon2_v8 = previous;
@@ -2531,7 +2652,7 @@ impl WalletStore {
             poseidon2_v8_treasuries,
             ..
         } = &mut *state;
-        crate::poseidon2_v8_multisig::reconcile_v8_treasury_attempts(
+        private.journals_changed = crate::poseidon2_v8_multisig::reconcile_v8_treasury_attempts(
             poseidon2_v8_treasuries,
             poseidon2_v8,
             &observed_actions,
@@ -2541,19 +2662,24 @@ impl WalletStore {
             private_spend_notes,
             ..
         } = &mut *state;
+        let previous_count = private_spend_notes.len();
         private_spend_notes.retain(|note| {
             poseidon2_v8.canonical_hash(note.created_height) == Some(note.created_block_hash)
         });
+        private.journals_changed |=
+            previous_count != private_spend_notes.len() || private.recovered != 0;
         for note in private_spend_notes {
             let spent = poseidon2_v8.has_canonical_nullifier(note.nullifier);
             if spent && !note.spent {
                 private.spent += 1;
             }
+            private.journals_changed |= note.spent != spent;
             note.spent = spent;
         }
-        state.reconcile_private_spend_attempts(&observed_actions)?;
-        state.reconcile_asset_spend_state()?;
-        state.reconcile_recovery_state()?;
+        // Do not short-circuit. Every ledger must still be reconciled.
+        private.journals_changed |= state.reconcile_private_spend_attempts(&observed_actions)?;
+        private.journals_changed |= state.reconcile_asset_spend_state()?;
+        private.journals_changed |= state.reconcile_recovery_state()?;
         state.validate_asset_spend_state()?;
         state.validate_recovery_state()?;
         state.validate_htlc_swaps()?;
@@ -2581,7 +2707,9 @@ impl WalletStore {
     }
 
     fn write_state(&self, state: &WalletState) -> Result<(), WalletError> {
-        self.publish_state(state, true)
+        self.publish_state(state, true)?;
+        self.unpublished_changes.store(false, Ordering::Relaxed);
+        Ok(())
     }
 
     fn publish_state(&self, state: &WalletState, replace: bool) -> Result<(), WalletError> {
@@ -6498,6 +6626,111 @@ mod tests {
     }
 
     #[test]
+    fn mirror_validation_does_not_survive_mutation_or_reset() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mirror.wallet");
+        let store = WalletStore::create_full(&path, "test").unwrap();
+        store.ensure_poseidon2_v8_genesis([1; 32]).unwrap();
+        drop(store);
+
+        let reopened = WalletStore::open(&path, "test").unwrap();
+        assert!(reopened.mirror_validated.load(Ordering::Relaxed));
+        reopened.rollback_poseidon2_v8_to(0, [1; 32]).unwrap();
+        assert!(!reopened.mirror_validated.load(Ordering::Relaxed));
+        drop(reopened);
+
+        let reopened = WalletStore::open(&path, "test").unwrap();
+        assert!(reopened.mirror_validated.load(Ordering::Relaxed));
+        reopened.reset_sync_state().unwrap();
+        assert!(!reopened.mirror_validated.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn unchanged_sync_retries_an_unpublished_source_backfill() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("backfill.wallet");
+        let mut store = WalletStore::create_full(&path, "test").unwrap();
+        let (_, opening, commitment) = accumulator_ciphertext_fixture(&store, [43; 32], 43);
+        store.append_commitments(&[(0, commitment)]).unwrap();
+        store.record_local_note_opening(opening).unwrap();
+        store.apply_ciphertext_batch(0, vec![None]).unwrap();
+        let height = store.last_synced_height().unwrap();
+        let before = fs::read(&path).unwrap();
+        store.path = path.join("unwritable");
+        assert!(store
+            .backfill_commitment_sources(&[(0, NoteSource::MiningReward)])
+            .is_err());
+        assert!(!store.commitment_sources_need_backfill().unwrap());
+        assert!(store.set_last_synced_height(height).is_err());
+        assert!(fs::read(&path).unwrap() == before);
+
+        store.path = path.clone();
+        store.set_last_synced_height(height).unwrap();
+        let saved = fs::read(&path).unwrap();
+        assert!(saved != before);
+        store.set_last_synced_height(height).unwrap();
+        assert!(fs::read(&path).unwrap() == saved);
+        drop(store);
+        let reader = WalletStore::open(&path, "test").unwrap();
+        assert_eq!(
+            reader.tracked_notes().unwrap()[0].source,
+            NoteSource::MiningReward
+        );
+    }
+
+    #[test]
+    fn sync_fields_retry_failed_writes_and_reconcile_mixed_pending_rows() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("pending.wallet");
+        let mut store = WalletStore::create_full(&path, "test").unwrap();
+        for tag in [1u8, 2, 3] {
+            store
+                .record_pending_submission(
+                    ActionId48::new([tag; 48]),
+                    vec![[tag; 48]],
+                    vec![],
+                    vec![],
+                    0,
+                )
+                .unwrap();
+        }
+        store
+            .with_mut(|state| {
+                state.pending[1].submitted_at = 0; // expired between two mined rows
+                Ok(())
+            })
+            .unwrap();
+        let mined = HashSet::from([[1u8; 48], [3; 48]]);
+        let before = fs::read(&path).unwrap();
+        // A file cannot serve as the parent directory of a staged write.
+        store.path = path.join("unwritable");
+        assert!(store.set_genesis_hash([7; 32]).is_err());
+        assert!(store.refresh_pending(7, &mined).is_err());
+        assert_eq!(store.genesis_hash().unwrap(), None);
+        assert_eq!(store.pending_transactions().unwrap().len(), 3);
+        assert!(store.recent_transactions().unwrap().is_empty());
+        assert!(fs::read(&path).unwrap() == before);
+
+        store.path = path.clone();
+        store.set_genesis_hash([7; 32]).unwrap();
+        store.refresh_pending(7, &mined).unwrap();
+        drop(store);
+        let reopened = WalletStore::open(&path, "test").unwrap();
+        assert_eq!(reopened.genesis_hash().unwrap(), Some([7; 32]));
+        assert!(reopened.pending_transactions().unwrap().is_empty());
+        let recent = reopened.recent_transactions().unwrap();
+        assert_eq!(recent.len(), 2);
+        for tag in [1, 3] {
+            assert!(recent
+                .iter()
+                .any(|r| r.tx_id == ActionId48::new([tag; 48]) && r.mined_height == 7));
+        }
+        let saved = fs::read(&path).unwrap();
+        reopened.refresh_pending(8, &mined).unwrap();
+        assert!(fs::read(&path).unwrap() == saved);
+    }
+
+    #[test]
     fn orphaned_pending_notes_are_released() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("wallet.dat");
@@ -6591,8 +6824,23 @@ mod tests {
 
         let mut chain_nullifiers = HashSet::new();
         chain_nullifiers.insert(nullifier);
+        // Exercise the explicit nullifier update on its own copy. Pending
+        // refresh on the original must still mark its inputs spent by itself.
+        let copy = dir.path().join("nullifiers.wallet");
+        fs::copy(&path, &copy).unwrap();
+        let mut retry = WalletStore::open(&copy, "passphrase").unwrap();
+        retry.path = copy.join("unwritable");
+        assert!(retry.mark_nullifiers(&chain_nullifiers).is_err());
+        assert_eq!(retry.pending_spend_notes(0).unwrap().len(), 1);
+        retry.path = copy.clone();
+        assert_eq!(retry.mark_nullifiers(&chain_nullifiers).unwrap(), 1);
+        let spent = fs::read(&copy).unwrap();
+        assert_eq!(retry.mark_nullifiers(&chain_nullifiers).unwrap(), 0);
+        assert!(fs::read(&copy).unwrap() == spent);
         store.refresh_pending(7, &chain_nullifiers).unwrap();
 
+        assert!(store.spendable_notes(0).unwrap().is_empty());
+        assert!(store.pending_spend_notes(0).unwrap().is_empty());
         assert!(store.pending_transactions().unwrap().is_empty());
         let recent = store.recent_transactions().unwrap();
         assert_eq!(recent.len(), 1);
@@ -7339,13 +7587,24 @@ impl WalletStore {
         let context = token.context();
         token.authorize(context, token.activation_height(), 1)?;
         let (stablecoin_root, note_root) = context.source_genesis_roots()?;
-        self.with_poseidon2_v8_mutation(None, Some((context, true)), |mirror, _, was_unpinned| {
+        let launch = Some((context, true));
+        self.with_v8_commit(launch, |state, was_unpinned| {
+            let mirror = &mut state.poseidon2_v8;
+            let initialize = was_unpinned || mirror.canonical_hash(0).is_none();
             if was_unpinned {
                 mirror.prepare_unpinned_source_replay(context.genesis_hash(), stablecoin_root)?;
             }
-            mirror.ensure_launch_genesis(context.genesis_hash(), stablecoin_root, note_root)
+            if !initialize && self.mirror_validated.load(Ordering::Relaxed) {
+                // Full validation already covered this exact locked mirror.
+                // Always check the fresh authority and original genesis roots.
+                mirror.check_launch_genesis(context.genesis_hash(), stablecoin_root, note_root)?;
+            } else {
+                mirror.ensure_launch_genesis(context.genesis_hash(), stablecoin_root, note_root)?;
+                self.mirror_validated.store(true, Ordering::Relaxed);
+            }
+            let delta = Self::reconcile_v8_block(state, None, launch, true, None)?;
+            Ok(((), initialize || delta.journals_changed))
         })
-        .map(|(result, _)| result)
     }
     pub fn apply_private_spend_source_block(
         &self,
