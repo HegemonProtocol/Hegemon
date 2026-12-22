@@ -1,35 +1,30 @@
 name: Qualify wallet maintenance
 
 on:
-  workflow_dispatch:
-    inputs:
-      source_sha:
-        description: Full commit SHA of the separate wallet candidate based on v0.12.0
-        required: true
-        type: string
-      version:
-        description: Wallet-only version (0.12.2 or later in the 0.12 series)
-        required: true
-        type: string
+  push:
+    branches: ['codex/qualify-wallet-v0124']
 
 permissions:
   contents: read
 
 env:
-  SOURCE_SHA: ${{ inputs.source_sha }}
-  WALLET_VERSION: ${{ inputs.version }}
+  SOURCE_SHA: '590a90a85dd9ce17e547fc1f3f726cc05007cd62'
+  WALLET_VERSION: '0.12.4'
+  # Both the controller and candidate are checked against exact Git blob bytes.
+  GIT_CONFIG_COUNT: '2'
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: 'false'
+  GIT_CONFIG_KEY_1: core.longpaths
+  GIT_CONFIG_VALUE_1: 'true'
 
 jobs:
   classify:
+    if: github.repository == 'HegemonProtocol/Hegemon' && github.ref == 'refs/heads/codex/qualify-wallet-v0124' && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - name: Require a branch controller and exact candidate commit
-        shell: bash
-        run: |
-          test "$GITHUB_REF_TYPE" = branch
-          [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
-          [[ "$WALLET_VERSION" =~ ^0\.12\.([2-9]|[1-9][0-9]+)$ ]]
+      - name: Require Python 3.10 or newer
+        run: python3 -I -B -c 'import sys; assert sys.version_info >= (3, 10)'
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           ref: ${{ github.sha }}
@@ -37,7 +32,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          ref: ${{ inputs.source_sha }}
+          ref: ${{ env.SOURCE_SHA }}
           path: candidate
           fetch-depth: 0
           persist-credentials: false
@@ -50,6 +45,7 @@ jobs:
 
   qualify:
     needs: classify
+    if: github.repository == 'HegemonProtocol/Hegemon' && github.ref == 'refs/heads/codex/qualify-wallet-v0124' && !github.event.deleted
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     strategy:
@@ -65,6 +61,7 @@ jobs:
           - platform: windows-x86_64
             runner: windows-2025
     env:
+      RUSTUP_TOOLCHAIN: '1.91.1'
       PLATFORM: ${{ matrix.platform }}
       CARGO_BUILD_JOBS: '2'
     defaults:
@@ -78,7 +75,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          ref: ${{ inputs.source_sha }}
+          ref: ${{ env.SOURCE_SHA }}
           path: candidate
           fetch-depth: 0
           persist-credentials: false
@@ -110,11 +107,43 @@ jobs:
         with:
           toolchain: '1.91.1'
           components: rust-src
-      - name: Recheck source, test wallet and walletd, verify and package three binaries
+      - name: Recheck source, test and package wallet products on Linux and macOS
+        if: runner.os != 'Windows'
         run: |
+          python3 -I -B -c 'import sys; assert sys.version_info >= (3, 10)'
           python3 -I -B controller/scripts/check_wallet_maintenance.py qualify \
             --source candidate --source-sha "$SOURCE_SHA" --version "$WALLET_VERSION" \
             --platform "$PLATFORM" --output-dir wallet-artifacts
+      - name: Recheck source, test and package wallet products with native Windows MSVC
+        if: runner.os == 'Windows'
+        shell: python -I -B {0}
+        run: |
+          import os, pathlib, shutil, subprocess, sys
+          assert sys.version_info >= (3, 10) and sys.platform == "win32"
+          # The controlled builder retains PATH, INCLUDE and LIB. Set these in
+          # native Python so that Git Bash cannot put /usr/bin/link first.
+          path = pathlib.Path
+          vswhere = path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
+          vs = subprocess.check_output([str(vswhere), "-latest", "-products", "*", "-requires",
+              "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"],
+              text=True).strip()
+          assert vs
+          vcvars = path(vs) / "VC/Auxiliary/Build/vcvars64.bat"
+          assert vcvars.is_file()
+          raw = subprocess.check_output('cmd.exe /d /s /c ""' + str(vcvars) + '" >nul && set"',
+                                        text=True, errors="replace")
+          env = {k.upper(): v for k, v in (line.split("=", 1) for line in raw.splitlines()
+                 if "=" in line and not line.startswith("="))}
+          for key in ("PATH", "INCLUDE", "LIB"):
+              assert env.get(key)
+              os.environ[key] = env[key]
+          linker = path(shutil.which("link.exe")).resolve(strict=True)
+          assert linker.is_relative_to(path(vs).resolve()) and linker.parent.name.lower() == "x64"
+          print("Native linker", linker, flush=True)
+          subprocess.run([sys.executable, "-I", "-B", "controller/scripts/check_wallet_maintenance.py",
+              "qualify", "--source", "candidate", "--source-sha", os.environ["SOURCE_SHA"],
+              "--version", os.environ["WALLET_VERSION"], "--platform", os.environ["PLATFORM"],
+              "--output-dir", "wallet-artifacts"], check=True)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: wallet-maintenance-${{ matrix.platform }}
