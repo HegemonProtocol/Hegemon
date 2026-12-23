@@ -666,9 +666,67 @@ See [the evidence contract](docs/releases/SMZL_REVIEW.md).
 
 #### Wallet-only maintenance qualification
 
-The combined v0.12.1 node and wallet release stays on the full release workflow. For a later wallet-only patch use the separate read-only workflow in .github/workflows/qualify-wallet-maintenance.yml. Its controller runs outside the candidate checkout. Review the exact changed wallet file hashes and the wallet-local version against the controller's pinned baseline before dispatch. The initial template uses the v0.12.0 baseline and the reviewed wallet changes. A different baseline or different files require a new controller review. A version string alone never makes a patch eligible.
+Use `.github/workflows/qualify-wallet-maintenance.yml` on a separate reviewed controller branch.
+The original v0.12.0 dispatch template can test a patch. Publication requires a controller
+like the one used for v0.12.5, with the exact baseline, candidate commit and tree, wallet
+version, dependency lock digest and every changed file hash pinned before qualification.
+Keep the controller, its tests and the publication tool out of the candidate. Review each
+new set of pins independently. A change to the node, protocol, proof, dependency set or
+network must go through the full release process.
 
-In the controller run `python3 -I -B scripts/check_wallet_maintenance.py source --source ../candidate --source-sha FULL_SHA --version 0.12.2` with a clean full checkout. Use the same source_sha and version for workflow dispatch on the reviewed controller branch. Each host tests and packages wallet, private-spend and walletd. Verify each downloaded archive with the same controller and the digest reported by the job. For example, run `python3 -I -B scripts/check_wallet_maintenance.py verify --source ../candidate --source-sha FULL_SHA --version 0.12.2 --platform linux-x86_64 --archive PATH --sha256 DIGEST_FROM_RUN_SUMMARY --extract NEW_DIRECTORY`. Repeat with windows-x86_64, macos-arm64 and macos-x86_64. The workflow has no write or publication permission. It cannot qualify a node, new dependency set, proof change or network edit.
+From that controller, check a clean full candidate checkout before the hosted run.
+
+```sh
+python3 -I -B scripts/check_wallet_maintenance.py source \
+  --source ../candidate --source-sha "$source_sha" --version "$version"
+```
+
+Use the same source and version in the reviewed workflow. Classification reports the
+proposed tag. Wait for all four native jobs to pass on the same controller commit.
+Each tests and packages wallet, private-spend and walletd. Verify every downloaded
+archive using its own job digest and a new extraction directory. For example, on Linux run
+
+```sh
+python3 -I -B scripts/check_wallet_maintenance.py verify \
+  --source ../candidate --source-sha "$source_sha" --version "$version" \
+  --platform linux-x86_64 --archive "$archive" --sha256 "$job_digest" --extract "$new_dir"
+```
+
+##### Wallet-only publication
+
+Use `wallet-v0.12.N` for new wallet-only releases. A `v*` tag always enters the
+combined node workflow, including one created by publishing a draft. Keep historical
+tags intact. Never create a second tag for the same wallet version. Package filenames
+and binary version strings still use the bare version.
+
+Compute the tag from the reviewed version in the controller checkout.
+
+```sh
+tag=$(python3 -I -B scripts/wallet_release.py tag "$version")
+```
+
+Use this exact tag for the GitHub draft in `HegemonProtocol/Hegemon` and for links under
+`/releases/download/$tag/`. Target the full source commit, leave Latest on the node
+release and use a title starting with `Hegemon Wallet v` followed by the version.
+Stage only the four verified tar files, their `.sha256` sidecars and `SHA256SUMS`.
+Build the last file by concatenating sidecars in order of Linux x86-64, Windows x86-64,
+Apple Silicon and Intel Mac. Keep the same nine files in a separate local directory.
+
+Run the read-only check locally using the numeric run and draft IDs and reviewed notes.
+
+```sh
+python3 -I -B scripts/wallet_release.py check --source ../candidate \
+  --run-id "$run_id" --draft-id "$draft_id" --assets "$assets" \
+  --title "$title" --notes "$notes"
+```
+
+The checker uses the operator's authenticated GitHub CLI. It verifies the candidate,
+the hosted jobs, all nine digests and the draft. Qualification remains read-only and
+grants no publication authority. Only after explicit distribution approval, repeat
+the check with `--publish "$tag"`. This publishes the checked draft, verifies its tag
+target, checks that Latest stayed unchanged and hashes all nine public downloads.
+If any response is uncertain, inspect the release ID, tag and downloads before any
+further action. Do not retry a write automatically or fall back to a combined tag.
 
 #### Native wallet sync in v0.12.4
 
