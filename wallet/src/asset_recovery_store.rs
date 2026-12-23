@@ -715,7 +715,10 @@ impl WalletStore {
                 .current_context()?;
             let decoded = wire::decode_spend_ref(&a.body)
                 .map_err(|_| invalid("recovery retained artifact framing"))?;
-            if decoded.public.words().map_err(|_| invalid("recovery retained public"))?
+            if decoded
+                .public
+                .words()
+                .map_err(|_| invalid("recovery retained public"))?
                 != a.public_words
                 || decoded.public.base.nullifiers != a.nullifiers
                 || decoded.public.base.chain_id != context.chain_id()
@@ -1120,24 +1123,41 @@ mod tests {
         fn retained_journal_fixture(f: &ApiFixture) -> ([u8; 32], Vec<u8>) {
             let body = journal_body_fixture(&f.public);
             let public = wire::decode_spend_ref(&body).unwrap().public;
-            let id = f.store.reserve_recovery_delegate_spend(
-                f.context, &public, &f.material, f.position, f.fees[0].position,
-            ).unwrap();
+            let id = f
+                .store
+                .reserve_recovery_delegate_spend(
+                    f.context,
+                    &public,
+                    &f.material,
+                    f.position,
+                    f.fees[0].position,
+                )
+                .unwrap();
             // Framing is NOT proof validity. Production retention must reject;
             // only this existing private cfg(test) journal seam seeds the body.
             assert!(f.store.retain_recovery_spend(id, &body).is_err());
-            f.store.with_recovery_mut(|state| {
-                let a = state.recovery.attempts.iter_mut().find(|a| a.id == id).unwrap();
-                assert_eq!(a.status, RecoveryAttemptStatus::Proving);
-                assert!(a.body.is_empty());
-                a.body = body.clone();
-                a.status = RecoveryAttemptStatus::Candidate;
-                Ok(())
-            }).unwrap();
+            f.store
+                .with_recovery_mut(|state| {
+                    let a = state
+                        .recovery
+                        .attempts
+                        .iter_mut()
+                        .find(|a| a.id == id)
+                        .unwrap();
+                    assert_eq!(a.status, RecoveryAttemptStatus::Proving);
+                    assert!(a.body.is_empty());
+                    a.body = body.clone();
+                    a.status = RecoveryAttemptStatus::Candidate;
+                    Ok(())
+                })
+                .unwrap();
             (id, body)
         }
         fn candidate_and_submission_reject_unchanged(
-            store: &WalletStore, path: &std::path::Path, id: [u8; 32], expected: &'static str,
+            store: &WalletStore,
+            path: &std::path::Path,
+            id: [u8; 32],
+            expected: &'static str,
         ) {
             let disk = fs::read(path).unwrap();
             let attempts = store.recovery_attempts().unwrap();
@@ -1156,45 +1176,66 @@ mod tests {
             f.store.mark_recovery_submitted(id, [0x75; 48]).unwrap();
             let tip = f.store.poseidon2_v8_tip().unwrap();
             let included = Poseidon2V8CanonicalBlock {
-                height: tip.height + 1, hash: [0x76; 32], parent_hash: tip.block_hash,
+                height: tip.height + 1,
+                hash: [0x76; 32],
+                parent_hash: tip.block_hash,
                 action_bytes: vec![],
             };
-            f.store.with_recovery_mut(|state| {
-                state.poseidon2_v8.apply_block(&included, None)?;
-                // Journal-only canonical-NF fixture. Keep private mirror fields
-                // private: serialize the disposable fixture, add matching block
-                // rows/owned-fee markers, then run the actual mirror validator.
-                // This neither accepts a block/proof nor adds a runtime hook.
-                let mut mirror = serde_json::to_value(&state.poseidon2_v8).unwrap();
-                for nf in f.public.base.nullifiers {
-                    mirror["nullifiers"].as_array_mut().unwrap().push(
-                        serde_json::json!({"value":nf,"block_hash":included.hash}));
-                    for note in mirror["owned_notes"].as_array_mut().unwrap() {
-                        if note["nullifier"] == serde_json::json!(nf) {
-                            note["spent_by"] = serde_json::json!(included.hash);
+            f.store
+                .with_recovery_mut(|state| {
+                    state.poseidon2_v8.apply_block(&included, None)?;
+                    // Journal-only canonical-NF fixture. Keep private mirror fields
+                    // private: serialize the disposable fixture, add matching block
+                    // rows/owned-fee markers, then run the actual mirror validator.
+                    // This neither accepts a block/proof nor adds a runtime hook.
+                    let mut mirror = serde_json::to_value(&state.poseidon2_v8).unwrap();
+                    for nf in f.public.base.nullifiers {
+                        mirror["nullifiers"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(serde_json::json!({"value":nf,"block_hash":included.hash}));
+                        for note in mirror["owned_notes"].as_array_mut().unwrap() {
+                            if note["nullifier"] == serde_json::json!(nf) {
+                                note["spent_by"] = serde_json::json!(included.hash);
+                            }
                         }
                     }
-                }
-                mirror["blocks"].as_array_mut().unwrap().last_mut().unwrap()
-                    ["introduced_nullifiers"] = serde_json::json!(f.public.base.nullifiers);
-                state.poseidon2_v8 = serde_json::from_value(mirror).unwrap();
-                state.poseidon2_v8.validate()?;
-                state.recovery.attempts.iter_mut().find(|a| a.id == id).unwrap().mined =
-                    Some((included.height, included.hash));
-                Ok(())
-            }).unwrap();
+                    mirror["blocks"].as_array_mut().unwrap().last_mut().unwrap()
+                        ["introduced_nullifiers"] = serde_json::json!(f.public.base.nullifiers);
+                    state.poseidon2_v8 = serde_json::from_value(mirror).unwrap();
+                    state.poseidon2_v8.validate()?;
+                    state
+                        .recovery
+                        .attempts
+                        .iter_mut()
+                        .find(|a| a.id == id)
+                        .unwrap()
+                        .mined = Some((included.height, included.hash));
+                    Ok(())
+                })
+                .unwrap();
             assert_eq!(f.store.recovery_retained_bytes(id).unwrap(), body);
             candidate_and_submission_reject_unchanged(
-                &f.store, &f.path, id, "recovery input canonically consumed");
+                &f.store,
+                &f.path,
+                id,
+                "recovery input canonically consumed",
+            );
             let path = f.path.clone();
             drop(f.store);
             let reopened = WalletStore::open(&path, "disposable").unwrap();
             let disk = fs::read(&path).unwrap();
             assert_eq!(reopened.recovery_retained_bytes(id).unwrap(), body);
-            assert_eq!(reopened.recovery_attempts().unwrap()[0].mined_in,
-                Some((included.height, included.hash)));
+            assert_eq!(
+                reopened.recovery_attempts().unwrap()[0].mined_in,
+                Some((included.height, included.hash))
+            );
             candidate_and_submission_reject_unchanged(
-                &reopened, &path, id, "recovery input canonically consumed");
+                &reopened,
+                &path,
+                id,
+                "recovery input canonically consumed",
+            );
             assert_eq!(fs::read(&path).unwrap(), disk);
         }
         #[test]
@@ -1203,30 +1244,45 @@ mod tests {
                 let f = ApiFixture::new();
                 let (id, body) = retained_journal_fixture(&f);
                 if orphaned {
-                    f.store.with_recovery_mut(|state| {
-                        let height = f.public.base.parent_height - 1;
-                        let hash = state.poseidon2_v8.canonical_hash(height).unwrap();
-                        state.poseidon2_v8.rollback_to(height, hash)?;
-                        Ok(())
-                    }).unwrap();
+                    f.store
+                        .with_recovery_mut(|state| {
+                            let height = f.public.base.parent_height - 1;
+                            let hash = state.poseidon2_v8.canonical_hash(height).unwrap();
+                            state.poseidon2_v8.rollback_to(height, hash)?;
+                            Ok(())
+                        })
+                        .unwrap();
                 } else {
-                    for step in 0..=protocol_versioning::launch_reference_policy::LAUNCH_REFERENCE_WINDOW {
+                    for step in
+                        0..=protocol_versioning::launch_reference_policy::LAUNCH_REFERENCE_WINDOW
+                    {
                         let tip = f.store.poseidon2_v8_tip().unwrap();
                         let block = Poseidon2V8CanonicalBlock {
-                            height: tip.height + 1, hash: [0x80 + step as u8; 32],
-                            parent_hash: tip.block_hash, action_bytes: vec![],
+                            height: tip.height + 1,
+                            hash: [0x80 + step as u8; 32],
+                            parent_hash: tip.block_hash,
+                            action_bytes: vec![],
                         };
-                        f.store.with_recovery_mut(|state| {
-                            state.poseidon2_v8.apply_block(&block, None)?;
-                            Ok(())
-                        }).unwrap();
+                        f.store
+                            .with_recovery_mut(|state| {
+                                state.poseidon2_v8.apply_block(&block, None)?;
+                                Ok(())
+                            })
+                            .unwrap();
                     }
                 }
                 let disk = fs::read(&f.path).unwrap();
                 assert_eq!(f.store.recovery_retained_bytes(id).unwrap(), body);
-                candidate_and_submission_reject_unchanged(&f.store, &f.path, id, if orphaned {
-                    "recovery original reference orphaned"
-                } else { "asset reference outside canonical window" });
+                candidate_and_submission_reject_unchanged(
+                    &f.store,
+                    &f.path,
+                    id,
+                    if orphaned {
+                        "recovery original reference orphaned"
+                    } else {
+                        "asset reference outside canonical window"
+                    },
+                );
                 assert_eq!(fs::read(&f.path).unwrap(), disk);
             }
         }
@@ -1235,7 +1291,10 @@ mod tests {
             let f = ApiFixture::new();
             let (id, body) = retained_journal_fixture(&f);
             assert!(f.store.recovery_retained_bytes([0xff; 32]).is_err());
-            let original = f.store.with_state(|state| Ok(state.recovery.attempts[0].clone())).unwrap();
+            let original = f
+                .store
+                .with_state(|state| Ok(state.recovery.attempts[0].clone()))
+                .unwrap();
             for case in 0..9 {
                 {
                     let mut state = f.store.state.lock().unwrap();
@@ -1245,7 +1304,9 @@ mod tests {
                         0 => a.status = RecoveryAttemptStatus::Proving,
                         1 => a.status = RecoveryAttemptStatus::Abandoned,
                         2 => a.body.clear(),
-                        3 => { a.body.pop(); },
+                        3 => {
+                            a.body.pop();
+                        }
                         4 => a.public_words[0] = changed(a.public_words[0]),
                         5 => a.nullifiers[0][0] = changed(a.nullifiers[0][0]),
                         6 => a.parent_height += 1,
