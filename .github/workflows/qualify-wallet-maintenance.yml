@@ -47,6 +47,12 @@ jobs:
         run: |
           python3 -I -B controller/scripts/check_wallet_maintenance.py source \
             --source candidate --source-sha "$SOURCE_SHA" --version "$WALLET_VERSION"
+      - name: Check wallet publication routing
+        run: python3 -I -B controller/scripts/test_wallet_release.py
+      - name: Record the wallet tag for separate operator approval
+        run: |
+          tag=$(python3 -I -B controller/scripts/wallet_release.py tag "$WALLET_VERSION")
+          printf 'Wallet-only tag for later publication: `%s`. Qualification grants no publication authority.\n' "$tag" >> "$GITHUB_STEP_SUMMARY"
 
   qualify:
     needs: classify

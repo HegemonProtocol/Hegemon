@@ -184,6 +184,8 @@ The [v0.12 SMZL identity](docs/releases/V0.12.md) binds the release target, time
 
 The v0.12 production decision is separate from the build contract. The reviewed subject binds the native inputs, workflow, history, proof relation, verifier and platform product descriptors. A release containing the node or protocol changes requires a source-pinned independent evidence index. A separate read-only workflow qualifies reviewed wallet-only patches against an immutable baseline. That workflow cannot produce a node, change launch authority or publish a tag. A local package, its test receipts and a matching network identity carry no launch authority.
 
+New wallet-only releases use the `wallet-v` tag prefix after four-platform qualification and separate distribution approval. The release tag identifies the wallet source commit. The controller and publisher stay outside that source. The `v*` trigger and all gates for node and combined releases remain unchanged. See [wallet-only publication](METHODS.md#wallet-only-publication).
+
 For a known SMZL network, require the exact H1 mint and spend routes before opening any node store. An incompatible historical source must fail at startup. In CPU tests only, verify the original and current source digests against the same 40 program files and each respective lock. Use the original wire context and registry for the CPU chain and the current implementation to verify proofs. This test path grants no production authority.
 
 On fresh-chain restart, reconstruct up to 512 recent post-states from the
