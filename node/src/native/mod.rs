@@ -4,6 +4,7 @@
 //! It keeps the existing JSON-RPC compatibility surface while the ledger,
 //! mempool, sync, and shielded state machines are native.
 
+use self::treasury::treasury_reward_policy_for_network;
 use anyhow::{anyhow, Context, Result};
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -167,6 +168,8 @@ pub(crate) const NATIVE_SYNC_CHUNK_SESSION_MAX_LIFETIME: Duration = Duration::fr
 pub(crate) const NATIVE_SYNC_REQUEST_BLOCKS: u64 = 64;
 pub(crate) const MAX_NATIVE_SYNC_IMPORT_BATCH_BLOCKS: usize = 32;
 pub(crate) const NATIVE_SYNC_BEST_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(2);
+const NATIVE_SYNC_ANNOUNCEMENT_TTL: Duration = Duration::from_secs(30);
+const MAX_NATIVE_SYNC_ANNOUNCEMENT_PEERS: usize = 4096;
 pub(crate) const NATIVE_SYNC_PENDING_ACTION_REBROADCAST_INTERVAL: Duration = Duration::from_secs(5);
 pub(crate) const NATIVE_SYNC_PENDING_ACTION_REBROADCAST_LIMIT: usize = 8;
 pub(crate) const NATIVE_SYNC_PENDING_ACTION_REBROADCAST_BYTES: usize = 8 * 1024 * 1024;
@@ -349,6 +352,9 @@ pub struct NativeCli {
     /// Print the compiled production cryptographic profile as JSON and exit.
     #[arg(long)]
     pub print_crypto_profile: bool,
+    /// File of public solo-miner payout addresses exported by the wallet.
+    #[arg(long, value_name = "PATH")]
+    pub solo_payout_schedule: Option<PathBuf>,
     /// Explicit network selection. Omission preserves the legacy chain.
     #[arg(long, value_enum)]
     pub network: Option<NativeNetworkProfile>,
@@ -390,12 +396,19 @@ pub struct NativeCli {
     /// Expose JSON-RPC on all interfaces.
     #[arg(long)]
     pub rpc_external: bool,
-    /// RPC method policy: auto, safe, pool (loopback only), or unsafe.
-    #[arg(long, default_value = "auto")]
+    /// RPC policy: auto (safe), safe, public-submit, pool (loopback only), or unsafe (loopback only).
+    #[arg(
+        long,
+        default_value = "auto",
+        default_value_if("wallet_rpc", "true", "public-submit")
+    )]
     pub rpc_methods: String,
     /// CORS policy. Default is no browser cross-origin access; set explicitly for trusted UIs.
     #[arg(long)]
     pub rpc_cors: Option<String>,
+    /// Admission budgets for --rpc-methods=public-submit or --wallet-rpc.
+    #[command(flatten)]
+    pub public_rpc_limits: PublicRpcLimits,
     /// P2P listen port.
     #[arg(long, default_value_t = 30333)]
     pub port: u16,
@@ -420,18 +433,21 @@ pub struct NativeConfig {
     pub rpc_methods: String,
     pub rpc_external: bool,
     pub rpc_cors: Option<String>,
+    pub public_rpc_limits: PublicRpcLimits,
     pub seeds: Vec<String>,
     pub max_peers: u32,
     pub mine: bool,
     pub mine_threads: u32,
     pub bootstrap_mining_authoring: bool,
     pub miner_address: Option<String>,
+    pub solo_payout_schedule: Option<PathBuf>,
     pub pow_bits: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RpcMethodPolicy {
     Safe,
+    PublicSubmit,
     Pool,
     Unsafe,
 }
@@ -440,6 +456,7 @@ impl RpcMethodPolicy {
     fn label(self) -> &'static str {
         match self {
             Self::Safe => "safe",
+            Self::PublicSubmit => "public-submit",
             Self::Pool => "pool",
             Self::Unsafe => "unsafe",
         }
@@ -484,6 +501,56 @@ impl NativeConfig {
                 ))
             }
         };
+        if network.profile() == NativeNetworkProfile::Mainnet {
+            let manifest = network
+                .manifest()
+                .expect("mainnet manifest validated above");
+            if manifest.rules_hash != hex32(&consensus_light_client::MAINNET_LAUNCH_RULES_HASH)
+                || !consensus_light_client::is_fresh_mainnet_launch(&network.chain_id())
+            {
+                return Err(anyhow!("mainnet requires an exact source-selected fresh-launch manifest; refusing legacy fallback"));
+            }
+            // CPU tuples are for in-process regression fixtures only. A feature-unified
+            // dependency must never make them selectable by the ordinary executable.
+            if !cfg!(test) && network.chain_id() != consensus_light_client::SMZL_CHAIN_ID {
+                return Err(anyhow!("CPU rehearsal identity is not enabled"));
+            }
+            if network.chain_id() == consensus_light_client::SMZL_CHAIN_ID {
+                if cli.rpc_external {
+                    return Err(anyhow!("mainnet requires local RPC"));
+                }
+                let listener = cli
+                    .listen_addr
+                    .as_deref()
+                    .and_then(|v| v.parse::<std::net::SocketAddr>().ok())
+                    .ok_or_else(|| anyhow!("mainnet requires an explicit --listen-addr"))?;
+                if listener.ip().is_loopback()
+                    && env_list("HEGEMON_SEEDS").iter().any(|v| {
+                        !v.parse::<std::net::SocketAddr>()
+                            .is_ok_and(|a| a.ip().is_loopback() && a.port() != 0)
+                    })
+                {
+                    return Err(anyhow!("loopback mainnet requires loopback-only seeds"));
+                }
+            }
+            if consensus_light_client::is_provisional_smzl(&network.chain_id())
+                && (cli.rpc_external
+                    || !cli
+                        .listen_addr
+                        .as_deref()
+                        .and_then(|addr| addr.parse::<std::net::SocketAddr>().ok())
+                        .is_some_and(|addr| addr.ip().is_loopback())
+                    || env_list("HEGEMON_SEEDS").iter().any(|seed| {
+                        !seed
+                            .parse::<std::net::SocketAddr>()
+                            .is_ok_and(|addr| addr.ip().is_loopback() && addr.port() != 0)
+                    }))
+            {
+                return Err(anyhow!(
+                    "PROVISIONAL mainnet requires explicit loopback-only listeners and seeds"
+                ));
+            }
+        }
         if network.development_candidate().is_some() != development_candidate_opt_in {
             return Err(anyhow!(
                 "Development candidate manifest and --development-candidate opt-in must match"
@@ -493,6 +560,18 @@ impl NativeConfig {
         let db_path = base_path.join("native-chain.sled");
         let rpc_methods =
             effective_rpc_methods_label(&cli.rpc_methods, cli.rpc_external)?.to_string();
+        cli.public_rpc_limits.validate()?;
+        // NativeCli can also be constructed directly, bypassing clap conflicts.
+        if cli.public_rpc_limits.wallet_rpc
+            && (cli.rpc_external
+                || cli.rpc_cors.is_some()
+                || rpc_methods != RpcMethodPolicy::PublicSubmit.label())
+        {
+            return Err(anyhow!(
+                "--wallet-rpc requires loopback public-submit without CORS"
+            ));
+        }
+        validate_public_rpc_cors(&rpc_methods, cli.rpc_cors.as_deref())?;
         let rpc_ip = if cli.rpc_external {
             IpAddr::from(Ipv4Addr::UNSPECIFIED)
         } else {
@@ -532,10 +611,20 @@ impl NativeConfig {
                 APPROVED_PUBLIC_JOIN_SEEDS
             ));
         }
-        let miner_address = std::env::var("HEGEMON_MINER_ADDRESS")
-            .ok()
-            .map(|raw| raw.trim().to_string())
-            .filter(|raw| !raw.is_empty());
+        let miner_address = match std::env::var("HEGEMON_MINER_ADDRESS") {
+            Ok(raw) if !raw.is_empty() => {
+                ShieldedAddress::decode(&raw)
+                    .context("expected a canonical v5 HEGEMON_MINER_ADDRESS")?;
+                Some(raw)
+            }
+            Ok(_) | Err(std::env::VarError::NotPresent) => None,
+            Err(_) => return Err(anyhow!("HEGEMON_MINER_ADDRESS must be valid UTF-8")),
+        };
+        let solo_payout_schedule = cli.solo_payout_schedule.or_else(|| {
+            std::env::var_os("HEGEMON_SOLO_PAYOUT_SCHEDULE")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+        });
         let legacy_pow_bits = if cli.dev {
             NATIVE_DEV_POW_BITS
         } else {
@@ -555,14 +644,20 @@ impl NativeConfig {
             rpc_methods,
             rpc_external: cli.rpc_external,
             rpc_cors: cli.rpc_cors,
+            public_rpc_limits: cli.public_rpc_limits,
             seeds,
             max_peers,
             mine,
             mine_threads,
             bootstrap_mining_authoring,
             miner_address,
+            solo_payout_schedule,
             pow_bits,
         })
+    }
+
+    fn has_miner_payout(&self) -> bool {
+        self.miner_address.is_some() || self.solo_payout_schedule.is_some()
     }
 
     fn permits_empty_seed_authoring(&self) -> bool {
@@ -665,21 +760,17 @@ mod development_candidate_cli_tests {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NativeBlockMeta {
     chain_id: [u8; 32],
     rules_hash: [u8; 32],
     height: u64,
     hash: [u8; 32],
     parent_hash: [u8; 32],
-    #[serde(with = "serde_array48")]
     state_root: [u8; 48],
-    #[serde(with = "serde_array48")]
     kernel_root: [u8; 48],
-    #[serde(with = "serde_array48")]
     nullifier_root: [u8; 48],
     extrinsics_root: [u8; 32],
-    #[serde(with = "serde_array48")]
     message_root: [u8; 48],
     message_count: u32,
     header_mmr_root: [u8; 32],
@@ -688,22 +779,17 @@ pub(crate) struct NativeBlockMeta {
     pow_bits: u32,
     nonce: [u8; 32],
     work_hash: [u8; 32],
-    #[serde(with = "serde_array48")]
     cumulative_work: [u8; 48],
     supply_digest: u128,
     tx_count: u32,
-    #[serde(default)]
     action_bytes: Vec<Vec<u8>>,
-    #[serde(default = "native_empty_digest48_default", with = "serde_array48")]
     da_root: [u8; 48],
-    #[serde(default)]
     da_chunk_size: u32,
-    #[serde(default)]
     da_sample_count: u32,
-    #[serde(default)]
     da_blob_len: u64,
-    #[serde(default)]
     da_chunk_count: u32,
+    /// None preserves historical bytes; Some is the explicit combined payload.
+    mining_version: Option<u32>,
 }
 
 /// Fresh-genesis native V3 wire/canonical metadata.  Unlike the internal sled
@@ -940,6 +1026,7 @@ pub(crate) struct LegacyIdentityNativeBlockMetaV2 {
 
 #[derive(Clone, Debug)]
 pub(crate) struct NativeWork {
+    mining_version: u32,
     height: u64,
     parent_hash: [u8; 32],
     pre_hash: [u8; 32],
@@ -3105,6 +3192,8 @@ pub(crate) struct NativeBlockReplayRefinementInput {
     height: u64,
     fee_total: u64,
     has_coinbase: bool,
+    /// Exact gross issued-note amount when composed from canonical actions.
+    issued_coinbase_amount: Option<u64>,
     claimed_supply: u128,
     tx_count_matches: bool,
     state_root_matches: bool,
@@ -4478,6 +4567,7 @@ pub(crate) struct BitcoinAsicJobCache {
 
 #[derive(Clone)]
 pub(crate) struct BitcoinAsicJob {
+    chain_id: [u8; 32],
     work: NativeWork,
     created_at: Instant,
     pending_generation: u64,
@@ -4567,8 +4657,16 @@ impl Default for NativePendingActionGroupCommitTestControl {
     }
 }
 
+#[cfg(test)]
+type NativeSyncTestObserver = Arc<dyn Fn(&NativeNode) + Send + Sync>;
+
 pub struct NativeNode {
+    // The H1 ASERT anchor has no mining seal. Compare against its full
+    // manifest-derived record, including on cached ancestor reads.
+    asert_genesis: Option<NativeBlockMeta>,
     config: NativeConfig,
+    solo_payout: Option<solo_payout::SoloPayoutFile>,
+    public_rpc_admission: PublicRpcAdmission,
     db: sled::Db,
     meta_tree: sled::Tree,
     height_tree: sled::Tree,
@@ -4587,16 +4685,26 @@ pub struct NativeNode {
     mining: AtomicBool,
     mining_threads: AtomicU32,
     mining_round: AtomicU64,
-    mining_hashes: AtomicU64,
+    mining_telemetry: Arc<Mutex<mining_telemetry::MiningTelemetry>>,
+    #[cfg(test)]
+    mining_import_waits: AtomicU64,
     blocks_found: AtomicU64,
     canonical_state_generation: AtomicU64,
     last_announce_height: AtomicU64,
     pending_action_rebroadcast_cursor: AtomicU64,
+    /// Unverified peer claims for status RPCs only, separate from sync target evidence.
+    sync_announcements: Mutex<BTreeMap<PeerId, (u64, Instant)>>,
     sync_target_height: AtomicU64,
     sync_target_observed: AtomicBool,
     sync_target_peer: Mutex<Option<PeerId>>,
     sync_target_hash: Mutex<Option<[u8; 32]>>,
     sync_target_unverified_peer_hint: AtomicBool,
+    #[cfg(test)]
+    sync_hint_gate_close_observer: Mutex<Option<NativeSyncTestObserver>>,
+    #[cfg(test)]
+    sync_hint_gate_close_observations: AtomicU64,
+    #[cfg(test)]
+    sync_known_loser_classification_observer: Mutex<Option<NativeSyncTestObserver>>,
     sync_unverified_target_deferred_during_import: Mutex<Option<NativeSyncTargetSnapshot>>,
     sync_unverified_target_cooldowns: Mutex<BTreeMap<PeerId, Instant>>,
     sync_reorg_backfill_blocks: AtomicU64,
@@ -4633,10 +4741,16 @@ pub struct NativeNode {
     pending_action_persistence_lock: Mutex<()>,
     /// Serializes content-addressed block-body/refcount and fork-retention
     /// mutation. Canonical writers acquire `pending_action_persistence_lock`,
-    /// then this block-store epoch, then `canonical_import_lock`, then a short
-    /// `state` guard. Noncanonical writers acquire only this epoch. Neither
-    /// canonical nor state guards are held while waiting for it or across I/O.
+    /// then this block-store epoch. They release the snapshot guards before
+    /// taking `block_publication` and reacquire `state` only for RAM publication.
+    /// Fork writers keep this epoch through replay and acquire
+    /// `block_publication` only for the actual write and durability barrier.
     block_store_persistence_lock: Mutex<()>,
+    /// Acquired for writes only after the block-store epoch, with no state
+    /// guard held. Covers block record mutation and canonical publication,
+    /// excluding noncanonical classification and replay. Chunk readers take
+    /// only this lock for each short health and height-index sample.
+    block_publication: RwLock<()>,
     /// Advances only when a durable pending-action epoch is published to RAM.
     /// Callers snapshot it under `state` and compare again before publication.
     pending_action_generation: AtomicU64,
@@ -4647,6 +4761,7 @@ pub struct NativeNode {
     work_template_build_lock: Mutex<()>,
     work_template_cache: Mutex<Option<NativeWorkTemplateCacheEntry>>,
     bitcoin_asic_jobs: Mutex<BitcoinAsicJobCache>,
+    asert_anchor_cache: Mutex<node_impl::NativeAsertAnchorCache>,
     pending_action_group_commit: NativePendingActionGroupCommit,
     pending_proof_admissions_in_flight: Arc<Mutex<BTreeSet<ActionSemanticId48>>>,
     rejected_pending_actions: Mutex<RejectedPendingActionCache>,
@@ -4701,6 +4816,8 @@ pub struct NativeNode {
 
 mod admission;
 mod asic_mining;
+mod mining_payload;
+use mining_payload::*;
 mod asset_native;
 mod asset_recovery_native;
 mod asset_recovery_profile;
@@ -4722,23 +4839,54 @@ mod inactive_smallwood_v7;
 mod launch_reference;
 mod launch_v8_verifier;
 mod mining;
+mod mining_telemetry;
 mod native_proof_binding;
 pub mod network_profile;
 mod node_impl;
+pub(crate) use node_impl::{
+    NativeAsertResolutionDeferred, MAX_NATIVE_ASERT_ANCESTRY_HOPS_PER_CALL,
+};
 mod nullifier_accumulator;
 mod poseidon2_v8_pending;
 pub(crate) mod poseidon2_v8_state;
 pub(crate) mod poseidon2_v8_verifier;
 mod rp06_verifier;
 pub use network_profile::{NativeNetworkIdentity, NativeNetworkManifest, NativeNetworkProfile};
+#[cfg(test)]
+mod asert_tests;
+#[cfg(test)]
+mod mainnet_launch_tests;
 mod pow;
+mod public_admission;
 #[cfg(test)]
 mod reorg_wal;
+mod timestamp_admission;
+#[cfg(test)]
+mod timestamp_admission_tests;
+#[cfg(test)]
+mod timestamp_asic_tests;
+pub use public_admission::PublicRpcLimits;
+pub(crate) use public_admission::{
+    public_submit_action_route_allowed, PublicRpcAdmission, PublicSubmissionPermit,
+};
+#[cfg(test)]
+mod public_rpc_formal_tests;
+#[cfg(test)]
+mod public_rpc_http_tests;
+#[cfg(test)]
+mod public_submit_fixture_tests;
 mod rpc;
 mod service;
 pub(crate) mod smallwood_v8_lifetime;
+pub mod smzl;
+mod solo_payout;
 mod storage;
 mod sync_chunks;
+mod treasury;
+#[cfg(test)]
+mod treasury_formal_tests;
+#[cfg(test)]
+mod treasury_lifecycle_tests;
 mod util;
 
 pub(crate) use admission::*;
@@ -4764,10 +4912,13 @@ pub use service::run;
 pub(crate) use service::*;
 pub(crate) use storage::*;
 pub(crate) use sync_chunks::*;
+pub(crate) use timestamp_admission::*;
 pub(crate) use util::*;
 
 #[cfg(test)]
 mod bitcoin_asic_tests;
+#[cfg(test)]
+mod observed_tip_tests;
 #[cfg(test)]
 mod pending_action_canonicality_tests;
 #[cfg(test)]

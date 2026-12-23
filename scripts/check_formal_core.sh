@@ -202,6 +202,7 @@ LEAN_RECURSIVE_PUBLIC_REPLAY_VECTORS="$(mktemp)"
 LEAN_RECURSIVE_SEMANTIC_INPUT_VECTORS="$(mktemp)"
 LEAN_STATEMENT_ANCHOR_ADMISSION_VECTORS="$(mktemp)"
 LEAN_SUPPLY_VECTORS="$(mktemp)"
+LEAN_TREASURY_BATCH_SUPPLY_VECTORS="$(mktemp)"
 LEAN_SUPPLY_INVARIANT_VECTORS="$(mktemp)"
 LEAN_TREE_TRANSITION_VECTORS="$(mktemp)"
 LEAN_VERSION_POLICY_VECTORS="$(mktemp)"
@@ -315,7 +316,7 @@ LEAN_PROOF_WRAPPER_ADMISSION_VECTORS="$(mktemp)"
 LEAN_PROOF_WRAPPER_WIRE_VECTORS="$(mktemp)"
 LEAN_STATEMENT_HASH_VECTORS="$(mktemp)"
 LEAN_TX_VALIDITY_CLAIM_MATCHING_VECTORS="$(mktemp)"
-trap 'rm -f "$LEAN_BRIDGE_VECTORS" "$LEAN_BRIDGE_CHECKPOINT_OUTPUT_VECTORS" "$LEAN_BRIDGE_LONG_RANGE_VECTORS" "$LEAN_BRIDGE_HEADER_MMR_VECTORS" "$LEAN_BRIDGE_HEADER_MMR_TRANSCRIPT_VECTORS" "$LEAN_BRIDGE_FLYCLIENT_VECTORS" "$LEAN_COMMITMENT_TREE_APPEND_VECTORS" "$LEAN_DA_ROOT_VECTORS" "$LEAN_SHIELDED_VECTORS" "$LEAN_CONSENSUS_VECTORS" "$LEAN_HEADER_VECTORS" "$LEAN_MINER_IDENTITY_VECTORS" "$LEAN_NATIVE_TX_LEAF_ADMISSION_VECTORS" "$LEAN_POW_VECTORS" "$LEAN_PROOF_POLICY_VECTORS" "$LEAN_PROVEN_BATCH_BINDING_VECTORS" "$LEAN_RECEIPT_ROOT_ADMISSION_VECTORS" "$LEAN_RECURSIVE_BLOCK_ADMISSION_VECTORS" "$LEAN_RECURSIVE_BLOCK_V2_VERIFIER_SURFACE_VECTORS" "$LEAN_RECURSIVE_PUBLIC_REPLAY_VECTORS" "$LEAN_RECURSIVE_SEMANTIC_INPUT_VECTORS" "$LEAN_STATEMENT_ANCHOR_ADMISSION_VECTORS" "$LEAN_SUPPLY_VECTORS" "$LEAN_SUPPLY_INVARIANT_VECTORS" "$LEAN_TREE_TRANSITION_VECTORS" "$LEAN_VERSION_POLICY_VECTORS" "$LEAN_ACTION_ORDER_VECTORS" "$LEAN_ACTION_REQUEST_PROJECTION_ADMISSION_VECTORS" "$LEAN_ACTION_REQUEST_RAW_JSON_PROJECTION_VECTORS" "$LEAN_ATOMIC_COMMIT_MANIFEST_ADMISSION_VECTORS" "$LEAN_ACTION_HASH_ADMISSION_VECTORS" "$LEAN_ACTION_ROOT_TRANSCRIPT_VECTORS" "$LEAN_ACTION_STATE_EFFECT_VECTORS" "$LEAN_ACTION_STREAM_EFFECT_VECTORS" "$LEAN_ACTION_PLAN_APPLICATION_ADMISSION_VECTORS" "$LEAN_ACTION_WIRE_REPLAY_PROJECTION_ADMISSION_VECTORS" "$LEAN_ANNOUNCED_BLOCK_ADMISSION_VECTORS" "$LEAN_BLOCK_INDEX_RELOAD_VECTORS" "$LEAN_CANONICAL_STATE_RELOAD_VECTORS" "$LEAN_BRIDGE_REPLAY_RELOAD_VECTORS" "$LEAN_PENDING_ACTION_RELOAD_VECTORS" "$LEAN_ACTION_SCOPE_ADMISSION_VECTORS" "$LEAN_BLOCK_ACTION_VALIDATION_VECTORS" "$LEAN_BLOCK_ACTION_REPLAY_PUBLICATION_VECTORS" "$LEAN_PENDING_ACTION_FIELD_PROJECTION_VECTORS" "$LEAN_BRIDGE_ACTION_PAYLOAD_ADMISSION_VECTORS" "$LEAN_BRIDGE_ACTION_RESOURCE_ADMISSION_VECTORS" "$LEAN_BRIDGE_MINT_REPLAY_POLICY_VECTORS" "$LEAN_BRIDGE_MINT_PAYLOAD_ADMISSION_VECTORS" "$LEAN_BRIDGE_VERIFIER_REGISTRATION_POLICY_VECTORS" "$LEAN_BRIDGE_WITNESS_BACKSCAN_VECTORS" "$LEAN_BRIDGE_WITNESS_EXPORT_ADMISSION_VECTORS" "$LEAN_INBOUND_BRIDGE_RECEIPT_ADMISSION_VECTORS" "$LEAN_RISC0_RELEASE_VERIFIER_VECTORS" "$LEAN_NATIVE_BACKEND_REVIEW_POLICY_VECTORS" "$LEAN_NATIVE_BACKEND_ALGEBRA_VECTORS" "$LEAN_NATIVE_BACKEND_RELEASE_POSTURE_VECTORS" "$LEAN_RELEASE_PQ_BINARY_POLICY_VECTORS" "$LEAN_CI_RELEASE_GATE_VECTORS" "$LEAN_DEPENDENCY_AUDIT_POLICY_VECTORS" "$LEAN_ESSENCE_CORE_VECTORS" "$LEAN_TRANSFER_ACTION_PAYLOAD_ADMISSION_VECTORS" "$LEAN_TRANSFER_STATE_ADMISSION_VECTORS" "$LEAN_BLOCK_ARTIFACT_BINDING_ADMISSION_VECTORS" "$LEAN_BLOCK_COMMITMENT_ADMISSION_VECTORS" "$LEAN_CANDIDATE_ARTIFACT_ADMISSION_VECTORS" "$LEAN_CANDIDATE_ARTIFACT_SCALE_WIRE_VECTORS" "$LEAN_CANDIDATE_ARTIFACT_COUPLING_ADMISSION_VECTORS" "$LEAN_CANONICAL_REORG_CHAIN_ADMISSION_VECTORS" "$LEAN_CODEC_ADMISSION_VECTORS" "$LEAN_PENDING_ACTION_SCALE_WIRE_VECTORS" "$LEAN_COINBASE_ACCOUNTING_ADMISSION_VECTORS" "$LEAN_COINBASE_ACTION_PAYLOAD_ADMISSION_VECTORS" "$LEAN_COINBASE_ACTION_PAYLOAD_SCALE_WIRE_VECTORS" "$LEAN_OUTBOUND_BRIDGE_ACTION_PAYLOAD_SCALE_WIRE_VECTORS" "$LEAN_INBOUND_BRIDGE_ACTION_PAYLOAD_SCALE_WIRE_VECTORS" "$LEAN_BRIDGE_VERIFIER_REGISTRATION_SCALE_WIRE_VECTORS" "$LEAN_SHIELDED_TRANSFER_INLINE_SCALE_WIRE_VECTORS" "$LEAN_SHIELDED_TRANSFER_SIDECAR_SCALE_WIRE_VECTORS" "$LEAN_MINEABLE_ACTION_ADMISSION_VECTORS" "$LEAN_BLOCK_BODY_CHUNK_TRANSPORT_ADMISSION_VECTORS" "$LEAN_PENDING_ACTION_CANONICALITY_VECTORS" "$LEAN_NULLIFIER_ACCUMULATOR_VECTORS" "$LEAN_MINED_WORK_ADMISSION_VECTORS" "$LEAN_MINED_BLOCK_COMMIT_PUBLICATION_VECTORS" "$LEAN_WORK_TEMPLATE_ADMISSION_VECTORS" "$LEAN_RECURSIVE_ARTIFACT_CONTEXT_ADMISSION_VECTORS" "$LEAN_RESOURCE_BUDGET_ADMISSION_VECTORS" "$LEAN_BOUNDED_REQUEST_ADMISSION_VECTORS" "$LEAN_PREHEAVY_RESOURCE_BOUND_SURFACE_VECTORS" "$LEAN_RPC_ADMISSION_VECTORS" "$LEAN_STAGED_CIPHERTEXT_RELOAD_VECTORS" "$LEAN_STAGED_PROOF_RELOAD_VECTORS" "$LEAN_STABLECOIN_POLICY_AUTHORIZATION_VECTORS" "$LEAN_STORAGE_DURABILITY_ADMISSION_VECTORS" "$LEAN_SYNC_ADMISSION_VECTORS" "$LEAN_SYNC_BLOCK_RANGE_PUBLICATION_ADMISSION_VECTORS" "$LEAN_SYNC_RESPONSE_IMPORT_VECTORS" "$LEAN_NETWORK_SECURE_CHANNEL_VECTORS" "$LEAN_PQ_NOISE_VECTORS" "$LEAN_FRAME_RESOURCE_ADMISSION_VECTORS" "$LEAN_PEER_STORE_CAPACITY_ADMISSION_VECTORS" "$LEAN_QUEUE_RESOURCE_ADMISSION_VECTORS" "$LEAN_NOTE_CIPHERTEXT_WIRE_VECTORS" "$LEAN_WALLET_OUTPUT_BATCH_VECTORS" "$LEAN_CIPHERTEXT_ARCHIVE_BOUNDARY_VECTORS" "$LEAN_NATIVE_TX_LEAF_ARTIFACT_VECTORS" "$LEAN_NATIVE_RECEIPT_ROOT_VECTORS" "$LEAN_TRANSACTION_VECTORS" "$LEAN_NOTE_COMMITMENT_INPUT_VECTORS" "$LEAN_NULLIFIER_INPUT_VECTORS" "$LEAN_SMALLWOOD_SPEND_AUTHORIZATION_VECTORS" "$LEAN_PRIVATE_MULTISIG_ACCUMULATOR_VECTORS" "$LEAN_SMALLWOOD_CANDIDATE_WRAPPER_ADMISSION_VECTORS" "$LEAN_SMALLWOOD_PUBLIC_STATEMENT_BINDING_VECTORS" "$LEAN_SMALLWOOD_VERIFIER_STATEMENT_PROJECTION_VECTORS" "$LEAN_SMALLWOOD_PRODUCTION_CONSTRAINT_REFINEMENT_VECTORS" "$LEAN_ACCEPTED_SMALLWOOD_BLOCK_COMPOSITION_VECTORS" "$LEAN_SMALLWOOD_RECURSIVE_ENVELOPE_WIRE_VECTORS" "$LEAN_SMALLWOOD_TRANSCRIPT_BINDING_VECTORS" "$LEAN_MERKLE_VECTORS" "$LEAN_PUBLIC_INPUT_VECTORS" "$LEAN_PUBLIC_INPUT_BINDING_VECTORS" "$LEAN_PROOF_STATEMENT_BINDING_VECTORS" "$LEAN_PROOF_WRAPPER_ADMISSION_VECTORS" "$LEAN_PROOF_WRAPPER_WIRE_VECTORS" "$LEAN_STATEMENT_HASH_VECTORS" "$LEAN_TX_VALIDITY_CLAIM_MATCHING_VECTORS" "$LEAN_CANONICAL_REORG_PERSISTENCE_ADMISSION_VECTORS" "$LEAN_SYNC_BLOCK_CHUNK_ADMISSION_VECTORS" "$LEAN_SYNC_RAW_INGRESS_VECTORS"' EXIT
+trap 'rm -f "$LEAN_TREASURY_BATCH_SUPPLY_VECTORS" "$LEAN_BRIDGE_VECTORS" "$LEAN_BRIDGE_CHECKPOINT_OUTPUT_VECTORS" "$LEAN_BRIDGE_LONG_RANGE_VECTORS" "$LEAN_BRIDGE_HEADER_MMR_VECTORS" "$LEAN_BRIDGE_HEADER_MMR_TRANSCRIPT_VECTORS" "$LEAN_BRIDGE_FLYCLIENT_VECTORS" "$LEAN_COMMITMENT_TREE_APPEND_VECTORS" "$LEAN_DA_ROOT_VECTORS" "$LEAN_SHIELDED_VECTORS" "$LEAN_CONSENSUS_VECTORS" "$LEAN_HEADER_VECTORS" "$LEAN_MINER_IDENTITY_VECTORS" "$LEAN_NATIVE_TX_LEAF_ADMISSION_VECTORS" "$LEAN_POW_VECTORS" "$LEAN_PROOF_POLICY_VECTORS" "$LEAN_PROVEN_BATCH_BINDING_VECTORS" "$LEAN_RECEIPT_ROOT_ADMISSION_VECTORS" "$LEAN_RECURSIVE_BLOCK_ADMISSION_VECTORS" "$LEAN_RECURSIVE_BLOCK_V2_VERIFIER_SURFACE_VECTORS" "$LEAN_RECURSIVE_PUBLIC_REPLAY_VECTORS" "$LEAN_RECURSIVE_SEMANTIC_INPUT_VECTORS" "$LEAN_STATEMENT_ANCHOR_ADMISSION_VECTORS" "$LEAN_SUPPLY_VECTORS" "$LEAN_SUPPLY_INVARIANT_VECTORS" "$LEAN_TREE_TRANSITION_VECTORS" "$LEAN_VERSION_POLICY_VECTORS" "$LEAN_ACTION_ORDER_VECTORS" "$LEAN_ACTION_REQUEST_PROJECTION_ADMISSION_VECTORS" "$LEAN_ACTION_REQUEST_RAW_JSON_PROJECTION_VECTORS" "$LEAN_ATOMIC_COMMIT_MANIFEST_ADMISSION_VECTORS" "$LEAN_ACTION_HASH_ADMISSION_VECTORS" "$LEAN_ACTION_ROOT_TRANSCRIPT_VECTORS" "$LEAN_ACTION_STATE_EFFECT_VECTORS" "$LEAN_ACTION_STREAM_EFFECT_VECTORS" "$LEAN_ACTION_PLAN_APPLICATION_ADMISSION_VECTORS" "$LEAN_ACTION_WIRE_REPLAY_PROJECTION_ADMISSION_VECTORS" "$LEAN_ANNOUNCED_BLOCK_ADMISSION_VECTORS" "$LEAN_BLOCK_INDEX_RELOAD_VECTORS" "$LEAN_CANONICAL_STATE_RELOAD_VECTORS" "$LEAN_BRIDGE_REPLAY_RELOAD_VECTORS" "$LEAN_PENDING_ACTION_RELOAD_VECTORS" "$LEAN_ACTION_SCOPE_ADMISSION_VECTORS" "$LEAN_BLOCK_ACTION_VALIDATION_VECTORS" "$LEAN_BLOCK_ACTION_REPLAY_PUBLICATION_VECTORS" "$LEAN_PENDING_ACTION_FIELD_PROJECTION_VECTORS" "$LEAN_BRIDGE_ACTION_PAYLOAD_ADMISSION_VECTORS" "$LEAN_BRIDGE_ACTION_RESOURCE_ADMISSION_VECTORS" "$LEAN_BRIDGE_MINT_REPLAY_POLICY_VECTORS" "$LEAN_BRIDGE_MINT_PAYLOAD_ADMISSION_VECTORS" "$LEAN_BRIDGE_VERIFIER_REGISTRATION_POLICY_VECTORS" "$LEAN_BRIDGE_WITNESS_BACKSCAN_VECTORS" "$LEAN_BRIDGE_WITNESS_EXPORT_ADMISSION_VECTORS" "$LEAN_INBOUND_BRIDGE_RECEIPT_ADMISSION_VECTORS" "$LEAN_RISC0_RELEASE_VERIFIER_VECTORS" "$LEAN_NATIVE_BACKEND_REVIEW_POLICY_VECTORS" "$LEAN_NATIVE_BACKEND_ALGEBRA_VECTORS" "$LEAN_NATIVE_BACKEND_RELEASE_POSTURE_VECTORS" "$LEAN_RELEASE_PQ_BINARY_POLICY_VECTORS" "$LEAN_CI_RELEASE_GATE_VECTORS" "$LEAN_DEPENDENCY_AUDIT_POLICY_VECTORS" "$LEAN_ESSENCE_CORE_VECTORS" "$LEAN_TRANSFER_ACTION_PAYLOAD_ADMISSION_VECTORS" "$LEAN_TRANSFER_STATE_ADMISSION_VECTORS" "$LEAN_BLOCK_ARTIFACT_BINDING_ADMISSION_VECTORS" "$LEAN_BLOCK_COMMITMENT_ADMISSION_VECTORS" "$LEAN_CANDIDATE_ARTIFACT_ADMISSION_VECTORS" "$LEAN_CANDIDATE_ARTIFACT_SCALE_WIRE_VECTORS" "$LEAN_CANDIDATE_ARTIFACT_COUPLING_ADMISSION_VECTORS" "$LEAN_CANONICAL_REORG_CHAIN_ADMISSION_VECTORS" "$LEAN_CODEC_ADMISSION_VECTORS" "$LEAN_PENDING_ACTION_SCALE_WIRE_VECTORS" "$LEAN_COINBASE_ACCOUNTING_ADMISSION_VECTORS" "$LEAN_COINBASE_ACTION_PAYLOAD_ADMISSION_VECTORS" "$LEAN_COINBASE_ACTION_PAYLOAD_SCALE_WIRE_VECTORS" "$LEAN_OUTBOUND_BRIDGE_ACTION_PAYLOAD_SCALE_WIRE_VECTORS" "$LEAN_INBOUND_BRIDGE_ACTION_PAYLOAD_SCALE_WIRE_VECTORS" "$LEAN_BRIDGE_VERIFIER_REGISTRATION_SCALE_WIRE_VECTORS" "$LEAN_SHIELDED_TRANSFER_INLINE_SCALE_WIRE_VECTORS" "$LEAN_SHIELDED_TRANSFER_SIDECAR_SCALE_WIRE_VECTORS" "$LEAN_MINEABLE_ACTION_ADMISSION_VECTORS" "$LEAN_BLOCK_BODY_CHUNK_TRANSPORT_ADMISSION_VECTORS" "$LEAN_PENDING_ACTION_CANONICALITY_VECTORS" "$LEAN_NULLIFIER_ACCUMULATOR_VECTORS" "$LEAN_MINED_WORK_ADMISSION_VECTORS" "$LEAN_MINED_BLOCK_COMMIT_PUBLICATION_VECTORS" "$LEAN_WORK_TEMPLATE_ADMISSION_VECTORS" "$LEAN_RECURSIVE_ARTIFACT_CONTEXT_ADMISSION_VECTORS" "$LEAN_RESOURCE_BUDGET_ADMISSION_VECTORS" "$LEAN_BOUNDED_REQUEST_ADMISSION_VECTORS" "$LEAN_PREHEAVY_RESOURCE_BOUND_SURFACE_VECTORS" "$LEAN_RPC_ADMISSION_VECTORS" "$LEAN_STAGED_CIPHERTEXT_RELOAD_VECTORS" "$LEAN_STAGED_PROOF_RELOAD_VECTORS" "$LEAN_STABLECOIN_POLICY_AUTHORIZATION_VECTORS" "$LEAN_STORAGE_DURABILITY_ADMISSION_VECTORS" "$LEAN_SYNC_ADMISSION_VECTORS" "$LEAN_SYNC_BLOCK_RANGE_PUBLICATION_ADMISSION_VECTORS" "$LEAN_SYNC_RESPONSE_IMPORT_VECTORS" "$LEAN_NETWORK_SECURE_CHANNEL_VECTORS" "$LEAN_PQ_NOISE_VECTORS" "$LEAN_FRAME_RESOURCE_ADMISSION_VECTORS" "$LEAN_PEER_STORE_CAPACITY_ADMISSION_VECTORS" "$LEAN_QUEUE_RESOURCE_ADMISSION_VECTORS" "$LEAN_NOTE_CIPHERTEXT_WIRE_VECTORS" "$LEAN_WALLET_OUTPUT_BATCH_VECTORS" "$LEAN_CIPHERTEXT_ARCHIVE_BOUNDARY_VECTORS" "$LEAN_NATIVE_TX_LEAF_ARTIFACT_VECTORS" "$LEAN_NATIVE_RECEIPT_ROOT_VECTORS" "$LEAN_TRANSACTION_VECTORS" "$LEAN_NOTE_COMMITMENT_INPUT_VECTORS" "$LEAN_NULLIFIER_INPUT_VECTORS" "$LEAN_SMALLWOOD_SPEND_AUTHORIZATION_VECTORS" "$LEAN_PRIVATE_MULTISIG_ACCUMULATOR_VECTORS" "$LEAN_SMALLWOOD_CANDIDATE_WRAPPER_ADMISSION_VECTORS" "$LEAN_SMALLWOOD_PUBLIC_STATEMENT_BINDING_VECTORS" "$LEAN_SMALLWOOD_VERIFIER_STATEMENT_PROJECTION_VECTORS" "$LEAN_SMALLWOOD_PRODUCTION_CONSTRAINT_REFINEMENT_VECTORS" "$LEAN_ACCEPTED_SMALLWOOD_BLOCK_COMPOSITION_VECTORS" "$LEAN_SMALLWOOD_RECURSIVE_ENVELOPE_WIRE_VECTORS" "$LEAN_SMALLWOOD_TRANSCRIPT_BINDING_VECTORS" "$LEAN_MERKLE_VECTORS" "$LEAN_PUBLIC_INPUT_VECTORS" "$LEAN_PUBLIC_INPUT_BINDING_VECTORS" "$LEAN_PROOF_STATEMENT_BINDING_VECTORS" "$LEAN_PROOF_WRAPPER_ADMISSION_VECTORS" "$LEAN_PROOF_WRAPPER_WIRE_VECTORS" "$LEAN_STATEMENT_HASH_VECTORS" "$LEAN_TX_VALIDITY_CLAIM_MATCHING_VECTORS" "$LEAN_CANONICAL_REORG_PERSISTENCE_ADMISSION_VECTORS" "$LEAN_SYNC_BLOCK_CHUNK_ADMISSION_VECTORS" "$LEAN_SYNC_RAW_INGRESS_VECTORS"' EXIT
 (
   cd "$ROOT/formal/lean"
   lake exe gen_bridge_vectors > "$LEAN_BRIDGE_VECTORS"
@@ -341,6 +342,8 @@ trap 'rm -f "$LEAN_BRIDGE_VECTORS" "$LEAN_BRIDGE_CHECKPOINT_OUTPUT_VECTORS" "$LE
   lake exe gen_recursive_semantic_input_vectors > "$LEAN_RECURSIVE_SEMANTIC_INPUT_VECTORS"
   lake exe gen_statement_anchor_admission_vectors > "$LEAN_STATEMENT_ANCHOR_ADMISSION_VECTORS"
   lake exe gen_supply_vectors > "$LEAN_SUPPLY_VECTORS"
+  lake exe gen_treasury_batch_supply_vectors > "$LEAN_TREASURY_BATCH_SUPPLY_VECTORS"
+  cmp "$LEAN_TREASURY_BATCH_SUPPLY_VECTORS" "$ROOT/formal/core/treasury_batch_supply_vectors.json"
   lake exe gen_supply_invariant_vectors > "$LEAN_SUPPLY_INVARIANT_VECTORS"
   lake exe gen_tree_transition_vectors > "$LEAN_TREE_TRANSITION_VECTORS"
   lake exe gen_version_policy_vectors > "$LEAN_VERSION_POLICY_VECTORS"
@@ -545,7 +548,8 @@ HEGEMON_LEAN_ACTION_HASH_ADMISSION_VECTORS="$LEAN_ACTION_HASH_ADMISSION_VECTORS"
   cargo test -p hegemon-node lean_generated_action_hash_admission_vectors_match_production --lib --no-default-features -- --nocapture
 cargo test -p hegemon-node block_actions_reject --lib --no-default-features -- --nocapture
 cargo test -p hegemon-node load_pending_actions_ --lib --no-default-features -- --nocapture
-cargo test -p hegemon-node reorg_pending_revalidation_prioritizes_existing_pending_over_orphaned_duplicate_nullifier --lib --no-default-features -- --nocapture
+run_exact_lib_test hegemon-node native::tests::reorg_pending_legacy_conflict_preserves_first_index_owner_but_authorizes_neither --no-default-features
+run_exact_lib_test hegemon-node native::tests::reorg_pending_revalidation_quarantines_unauthorized_duplicate_nullifiers --no-default-features
 cargo test -p hegemon-node load_staged_sizes_ --lib --no-default-features -- --nocapture
 cargo test -p hegemon-node load_staged_proofs_ --lib --no-default-features -- --nocapture
 cargo test -p hegemon-node canonical_state_reload_ --lib --no-default-features -- --nocapture
@@ -760,21 +764,27 @@ cargo test -p hegemon-node action_block_commit_reloads_canonical_sled_state --li
 cargo test -p hegemon-node apply_planned_actions_rejects_commitment_batch_overflow_atomically --lib --no-default-features -- --nocapture
 cargo test -p hegemon-node action_byte_drift --lib --no-default-features -- --nocapture
 cargo test -p hegemon-node committed_sidecar_replay_materializes_ciphertext_from_archive --lib --no-default-features -- --nocapture
-cargo test -p hegemon-node startup_rejects_committed_sidecar_archive_hash_drift --lib --no-default-features -- --nocapture
-cargo test -p hegemon-node mixed_restart_reorg_rejects_sidecar_nullifier_bridge_replay_before_publication --lib --no-default-features -- --nocapture
-cargo test -p hegemon-node reorg_preserves_valid_pending_sidecar_when_staged_ciphertext_survives --lib --no-default-features -- --nocapture
+run_exact_lib_test hegemon-node native::tests::startup_rejects_retired_sidecar_without_repairing_hash_drifted_archive --no-default-features
+run_exact_lib_test hegemon-node native::tests::startup_rejects_committed_inactive_sidecar_before_archive_materialization --no-default-features
+run_exact_lib_test hegemon-node native::tests::restarted_reorg_rejects_both_mixed_route_orders_without_sidecar_or_bridge_writes --no-default-features
+run_exact_lib_test hegemon-node native::tests::heavier_reorg_preserves_hash_bound_staging_without_reviving_retired_sidecar --no-default-features
 HEGEMON_LEAN_BLOCK_COMMITMENT_ADMISSION_VECTORS="$LEAN_BLOCK_COMMITMENT_ADMISSION_VECTORS" \
   cargo test -p hegemon-node lean_generated_block_commitment_admission_vectors_match_production --lib --no-default-features -- --nocapture
+HEGEMON_LEAN_TREASURY_BATCH_SUPPLY_VECTORS="$LEAN_TREASURY_BATCH_SUPPLY_VECTORS" \
+  run_exact_lib_test hegemon-node native::treasury_formal_tests::lean_generated_treasury_batch_supply_vectors_match_production --no-default-features
 HEGEMON_LEAN_BLOCK_REPLAY_REFINEMENT_VECTORS="$LEAN_BLOCK_REPLAY_REFINEMENT_VECTORS" \
   cargo test -p hegemon-node lean_generated_block_replay_refinement_vectors_match_production --lib --no-default-features -- --nocapture
-cargo test -p hegemon-node announced_block_replay_commitment_mismatch_precedes_payload_validation --lib --no-default-features -- --nocapture
+run_exact_lib_test hegemon-node native::tests::announced_smzl_replay_state_root_mismatch_precedes_private_spend_metadata_binding --no-default-features
+run_exact_lib_test hegemon-node native::tests::announced_block_proof_authority_precedes_replay_and_payload_validation --no-default-features
 HEGEMON_LEAN_CANDIDATE_ARTIFACT_ADMISSION_VECTORS="$LEAN_CANDIDATE_ARTIFACT_ADMISSION_VECTORS" \
   cargo test -p hegemon-node lean_generated_candidate_artifact_admission_vectors_match_production --lib --no-default-features -- --nocapture
 HEGEMON_LEAN_CANDIDATE_ARTIFACT_SCALE_WIRE_VECTORS="$LEAN_CANDIDATE_ARTIFACT_SCALE_WIRE_VECTORS" \
   cargo test -p hegemon-node lean_generated_candidate_artifact_scale_wire_vectors_match_production --lib --no-default-features -- --nocapture
 HEGEMON_LEAN_CANDIDATE_ARTIFACT_COUPLING_ADMISSION_VECTORS="$LEAN_CANDIDATE_ARTIFACT_COUPLING_ADMISSION_VECTORS" \
   cargo test -p hegemon-node lean_generated_candidate_artifact_coupling_admission_vectors_match_production --lib --no-default-features -- --nocapture
-cargo test -p hegemon-node shielded_transfer_rejects_candidate_da_chunk_count_mismatch --lib --no-default-features -- --nocapture
+run_exact_lib_test hegemon-node native::tests::historical_candidate_binding_checks_encoded_inline_da_chunk_count --no-default-features
+run_exact_lib_test hegemon-node native::tests::announced_empty_block_da_count_rejected_before_publication_and_corrected_body_imports --no-default-features
+run_exact_lib_test hegemon-node native::tests::shielded_transfer_rejects_inactive_candidate_before_da_count_coupling --no-default-features
 HEGEMON_LEAN_CANONICAL_REORG_CHAIN_ADMISSION_VECTORS="$LEAN_CANONICAL_REORG_CHAIN_ADMISSION_VECTORS" \
   cargo test -p hegemon-node lean_generated_canonical_reorg_chain_admission_vectors_match_production --lib --no-default-features -- --nocapture
 HEGEMON_LEAN_CANONICAL_REORG_PERSISTENCE_ADMISSION_VECTORS="$LEAN_CANONICAL_REORG_PERSISTENCE_ADMISSION_VECTORS" \
@@ -791,7 +801,8 @@ cargo test -p hegemon-node consensus_route_scale_exact_decoders_match_raw_decode
 cargo test -p hegemon-node native_block_meta_bincode_budget --lib --no-default-features -- --nocapture
 cargo test -p hegemon-node native_block_meta_exact_decode_matches_bincode_oracle_on_mutation_corpus --lib --no-default-features -- --nocapture
 cargo test -p hegemon-node block_action_byte_budget --lib --no-default-features -- --nocapture
-cargo test -p block-circuit commitment_block_proof_decode_rejects --lib -- --nocapture
+run_exact_lib_test block-circuit native_commitment::tests::retired_commitment_verifier_rejects_empty_and_populated_wrappers
+run_exact_lib_test block-circuit native_commitment::tests::retired_provers_reject_without_mutating_tree_while_statement_commitment_remains_available
 HEGEMON_LEAN_COINBASE_ACCOUNTING_ADMISSION_VECTORS="$LEAN_COINBASE_ACCOUNTING_ADMISSION_VECTORS" \
   cargo test -p hegemon-node lean_generated_coinbase_accounting_admission_vectors_match_production --lib --no-default-features -- --nocapture
 HEGEMON_LEAN_COINBASE_ACTION_PAYLOAD_ADMISSION_VECTORS="$LEAN_COINBASE_ACTION_PAYLOAD_ADMISSION_VECTORS" \
@@ -840,7 +851,8 @@ HEGEMON_LEAN_SIDECAR_UPLOAD_ADMISSION_VECTORS="$LEAN_SIDECAR_UPLOAD_ADMISSION_VE
 HEGEMON_LEAN_SIDECAR_UPLOAD_RAW_JSON_PROJECTION_VECTORS="$LEAN_SIDECAR_UPLOAD_RAW_JSON_PROJECTION_VECTORS" \
   cargo test -p hegemon-node lean_generated_sidecar_upload_raw_json_projection_vectors_match_production --lib --no-default-features -- --nocapture
 cargo test -p hegemon-node mixed_batch_atomically --lib --no-default-features -- --nocapture
-cargo test -p hegemon-node submit_sidecar_action_consumes_embedded_staged_proof_atomically --lib --no-default-features -- --nocapture
+run_exact_lib_test hegemon-node native::tests::inactive_sidecar_submission_preserves_staged_bytes_across_reopen --no-default-features
+run_exact_lib_test hegemon-node native::tests::submit_sidecar_action_rejects_before_consuming_embedded_staged_proof --no-default-features
 HEGEMON_LEAN_STAGED_CIPHERTEXT_RELOAD_VECTORS="$LEAN_STAGED_CIPHERTEXT_RELOAD_VECTORS" \
   cargo test -p hegemon-node lean_generated_staged_ciphertext_reload_vectors_match_production --lib --no-default-features -- --nocapture
 HEGEMON_LEAN_STAGED_PROOF_RELOAD_VECTORS="$LEAN_STAGED_PROOF_RELOAD_VECTORS" \
@@ -901,16 +913,103 @@ run_exact_lib_test \
   hegemon-node \
   native::tests::all_known_winning_sync_corrupt_parent_cycle_is_terminal \
   --no-default-features
+# Require the surrounding fork, mining and live-queue recovery regressions.
+run_exact_lib_test \
+  hegemon-node \
+  native::tests::fork_recovery_qualification_tests::restart_after_short_known_prefix_recovers_large_winning_tip \
+  --no-default-features
+run_exact_lib_test \
+  hegemon-node \
+  native::tests::fork_recovery_qualification_tests::restart_after_short_known_prefix_preserves_large_losing_tip \
+  --no-default-features
+run_exact_lib_test \
+  hegemon-node \
+  native::tests::fork_recovery_qualification_tests::restart_after_durable_noncanonical_page_reuses_exact_rows_and_finishes \
+  --no-default-features
+run_exact_lib_test \
+  hegemon-node \
+  native::tests::fork_recovery_qualification_tests::old_valid_prefix_preserves_a_growing_same_peer_target \
+  --no-default-features
+run_exact_lib_test \
+  hegemon-node \
+  native::tests::fork_recovery_qualification_tests::old_wrong_parent_prefix_cannot_evict_a_newer_target \
+  --no-default-features
+run_exact_lib_test \
+  hegemon-node \
+  native::tests::fork_recovery_qualification_tests::wrong_peer_cannot_consume_a_request_but_right_peer_can_finish \
+  --no-default-features
+run_exact_lib_test \
+  hegemon-node \
+  native::tests::mining_recovery_qualification_tests::asic_cached_solution_rejects_closed_gate_then_survives_durable_loser_resolution \
+  --no-default-features
+run_exact_lib_test \
+  hegemon-node \
+  native::tests::mining_recovery_qualification_tests::asic_equal_height_reorg_rejects_old_valid_solution_then_accepts_new_parent_work \
+  --no-default-features
+run_exact_lib_test \
+  hegemon-node \
+  native::tests::mining_recovery_qualification_tests::asic_restart_discards_jobs_and_waits_for_durable_verified_recovery \
+  --no-default-features
+run_exact_lib_test \
+  hegemon-node \
+  native::tests::mining_recovery_qualification_tests::asic_import_busy_preserves_solved_job_for_retry_after_recovery \
+  --no-default-features
+run_exact_lib_test \
+  hegemon-node \
+  native::tests::mining_recovery_qualification_tests::delayed_loser_resolution_cannot_authorize_work_for_a_newer_unresolved_tip \
+  --no-default-features
+run_exact_lib_test \
+  hegemon-node \
+  native::tests::mining_recovery_qualification_tests::cpu_loop_does_no_hashing_until_durable_loser_resolution_then_mines \
+  --no-default-features
+run_exact_lib_test \
+  hegemon-node \
+  native::tests::mining_recovery_qualification_tests::cpu_solved_work_waiting_for_import_must_recheck_a_newly_closed_sync_gate \
+  --no-default-features
+run_exact_lib_test \
+  hegemon-node \
+  native::tests::mining_recovery_qualification_tests::resolved_canonical_target_allows_better_equal_height_discovery_and_mining \
+  --no-default-features
+run_exact_lib_test \
+  hegemon-node \
+  native::service::sync_queue_qualification_tests::live_queue_known_prefix_pages_finish_winning_and_losing_competing_tips \
+  --no-default-features
+run_exact_lib_test \
+  hegemon-node \
+  native::service::sync_queue_qualification_tests::live_blocked_queue_old_completion_preserves_new_target_and_continues \
+  --no-default-features
+# Require exact known-loser announcement admission and retained-work regressions.
+run_exact_lib_test \
+  hegemon-node \
+  native::tests::mining_recovery_qualification_tests::duplicate_stored_loser_compact_hints_never_close_gate_for_retained_asic_solution \
+  --no-default-features
+run_exact_lib_test \
+  hegemon-node \
+  native::tests::mining_recovery_qualification_tests::unknown_equal_height_and_higher_hints_keep_retained_asic_solution_gated_without_write \
+  --no-default-features
+run_exact_lib_test \
+  hegemon-node \
+  native::tests::sync_liveness_tests::stored_loser_classification_preserves_a_newer_unknown_target_and_backfill \
+  --no-default-features
 HEGEMON_LEAN_SYNC_BLOCK_RANGE_PUBLICATION_ADMISSION_VECTORS="$LEAN_SYNC_BLOCK_RANGE_PUBLICATION_ADMISSION_VECTORS" \
   cargo test -p hegemon-node lean_generated_sync_block_range_publication_admission_vectors_match_production --lib --no-default-features -- --nocapture
 cargo test -p hegemon-node native_sync_response_count_uses_bounded_request_item_gate --lib --no-default-features -- --nocapture
 cargo test -p hegemon-node native_sync_response_range_caps_overwide_response_with_bounded_request_item_facts --lib --no-default-features -- --nocapture
 cargo test -p hegemon-node block_range_rejects --lib --no-default-features -- --nocapture
-cargo test -p hegemon-node materialized_sidecar_observer_projection_ignores_received_time --lib --no-default-features -- --nocapture
+run_exact_lib_test hegemon-node native::tests::sidecar_observer_rejects_timestamped_wires_and_preserves_canonical_projection --no-default-features
+run_exact_lib_test hegemon-node native::tests::materialized_sidecar_observer_projection_is_deterministic_for_one_v3_body --no-default-features
 cargo test -p network --lib pq_connection_info_and_relay_config_do_not_change_wire_or_consensus_payload_projection -- --nocapture
 cargo test -p network oversized_handshake_frame_is_rejected --lib -- --nocapture
 cargo test -p network record_addresses_filters_and_caps_per_peer_entries --lib -- --nocapture
 cargo test -p network peer_sends_do_not_await_full_queues --lib -- --nocapture
+run_exact_lib_test network p2p::tests::split_connection_drains_simultaneous_large_frames_and_preserves_nonce_state
+run_exact_lib_test network p2p::tests::cancelled_partial_split_write_poisoned_session_cannot_reuse_nonce
+run_exact_lib_test network peer_manager::tests::rejected_duplicate_does_not_refresh_stale_active_session
+run_exact_lib_test network peer_manager::tests::closed_session_can_be_replaced_without_old_disconnect_removing_new_session
+run_exact_lib_test network service::tests::bounded_peer_deliveries_preserve_fifo_without_blocking_other_peers
+run_exact_lib_test network service::tests::bounded_peer_delivery_cap_and_failed_session_release_all_retained_messages
+run_exact_lib_test network service::tests::full_protocol_handler_does_not_suspend_other_protocols
+run_exact_lib_test network service::tests::peer_driver_receives_while_its_large_frame_write_is_backpressured
 HEGEMON_LEAN_NETWORK_SECURE_CHANNEL_VECTORS="$LEAN_NETWORK_SECURE_CHANNEL_VECTORS" \
   cargo test -p network lean_generated_secure_channel_vectors_match_production -- --nocapture
 HEGEMON_LEAN_PQ_NOISE_VECTORS="$LEAN_PQ_NOISE_VECTORS" \
@@ -1030,6 +1129,42 @@ HEGEMON_LEAN_STATEMENT_HASH_VECTORS="$LEAN_STATEMENT_HASH_VECTORS" \
 HEGEMON_LEAN_TX_VALIDITY_CLAIM_MATCHING_VECTORS="$LEAN_TX_VALIDITY_CLAIM_MATCHING_VECTORS" \
   cargo test -p consensus lean_generated_tx_validity_claim_matching_vectors_match_production --lib -- --nocapture
 cargo test -p consensus tx_validity_ --lib -- --nocapture
+
+# Both generated-vector tests return early when their input is absent.
+(
+  export HEGEMON_LEAN_NATIVE_TX_LEAF_ARTIFACT_VECTORS="$LEAN_NATIVE_TX_LEAF_ARTIFACT_VECTORS"
+  export HEGEMON_LEAN_NATIVE_RECEIPT_ROOT_VECTORS="$LEAN_NATIVE_RECEIPT_ROOT_VECTORS"
+  python3 -IB - <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+
+for name, schema, groups in (
+    ("HEGEMON_LEAN_NATIVE_TX_LEAF_ARTIFACT_VECTORS", 2,
+     ("native_tx_leaf_artifact_cases", "native_tx_leaf_projection_count_cases")),
+    ("HEGEMON_LEAN_NATIVE_RECEIPT_ROOT_VECTORS", 1, ("native_receipt_root_cases",)),
+):
+    raw = Path(os.environ[name]).read_bytes()
+    data = json.loads(raw)
+    if data.get("schema_version") != schema:
+        raise SystemExit(f"{name} requires schema {schema}")
+    for group in groups:
+        if not isinstance(data.get(group), list) or not data[group]:
+            raise SystemExit(f"{name} requires nonempty {group}")
+    counts = " ".join(f"{key}={len(data[key])}" for key in groups)
+    print(f"{name} schema={schema} {counts} sha256={hashlib.sha256(raw).hexdigest()}")
+PY
+  for test_name in \
+    tests::lean_generated_native_tx_leaf_artifact_vectors_match_production \
+    tests::native_tx_leaf_artifact_parser_matches_raw_byte_oracle_regression \
+    tests::lean_generated_native_receipt_root_vectors_match_production \
+    tests::native_receipt_root_parser_matches_independent_oracle_on_mutation_corpus
+  do
+    run_exact_lib_test superneo-hegemon "$test_name" 2>&1 |
+      awk '{ print } /skipping generated Lean vector check/ { skipped = 1 } END { if (skipped) exit 97 }'
+  done
+)
 fi
 
 if run_stage policy; then

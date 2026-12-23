@@ -43,6 +43,7 @@
 //! ```
 
 use std::collections::HashSet;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -62,7 +63,10 @@ use crate::error::WalletError;
 use crate::hx512_lifecycle::Hx512CandidateRpcRequest;
 use crate::notes::NoteCiphertext;
 use crate::poseidon2_v8::{poseidon2_v8_production_selection_at, WalletProofRoute};
-use crate::poseidon2_v8_sync::{canonical_action_id_exact, Poseidon2V8CanonicalBlock};
+use crate::poseidon2_v8_sync::{
+    canonical_action_id_exact, Poseidon2V8CanonicalBlock, MAX_NATIVE_ACTION_BODY_CHUNK_BYTES,
+    MAX_NATIVE_BLOCK_ACTIONS, MAX_NATIVE_BLOCK_ACTION_BYTES,
+};
 use crate::prover::FreshTransactionProofAuthority;
 use crate::rpc::TransactionBundle;
 use crate::store::NoteSource;
@@ -87,6 +91,8 @@ use protocol_shielded_pool::smallwood_v5_transport::decode_smallwood_v5_inline_a
 use protocol_shielded_pool::smallwood_v5_transport::encode_smallwood_v5_inline_args;
 use transaction_circuit::smallwood_v5_envelope::decode_envelope_exact;
 use transaction_circuit::StablecoinPolicyBinding;
+
+mod block_sync;
 
 fn is_method_unavailable(error: &WalletError, method: &str) -> bool {
     let WalletError::Rpc(message) = error else {
@@ -183,14 +189,11 @@ const NULLIFIER_PAGE_LIMIT: u64 = 1024;
 const DEFAULT_MAX_NULLIFIERS: u64 = 1_000_000;
 const MAX_RPC_STORAGE_VALUE_BYTES: usize = 64 * 1024;
 const NATIVE_ACTION_BODY_CHUNK_RPC_SCHEMA: &str = "hegemon.native.action-body-chunk-v1";
-const MAX_NATIVE_ACTION_BODY_CHUNK_BYTES: usize = 1024 * 1024;
-const MAX_NATIVE_BLOCK_ACTIONS: usize = 10_000;
 const MAX_NATIVE_BLOCK_ACTION_PAYLOAD_BYTES: usize = 2 * 1024 * 1024 + 16 * 1024;
 const MAX_NATIVE_RECOVERY_ACTION_BYTES: usize =
     transaction_circuit::asset_recovery_wire_v1::MAX_SPEND_ACTION_BYTES + 512;
 const MAX_NATIVE_RECOVERY_RPC_REQUEST_BYTES: usize =
     4 * transaction_circuit::asset_recovery_wire_v1::MAX_SPEND_ACTION_BYTES.div_ceil(3) + 16 * 1024;
-const MAX_NATIVE_BLOCK_ACTION_BYTES: usize = 64 * 1024 * 1024;
 const MAX_NATIVE_ACTION_BODY_BYTES: usize =
     MAX_NATIVE_BLOCK_ACTION_BYTES + 5 * (MAX_NATIVE_BLOCK_ACTIONS + 1);
 const MAX_NATIVE_ACTION_BODY_CHUNKS: usize =
@@ -489,6 +492,8 @@ pub struct NodeRpcClient {
     client: Arc<RwLock<RpcTransport>>,
     /// Optional archive provider JSON-RPC client
     archive_client: Arc<RwLock<Option<ArchiveRpcState>>>,
+    /// Cache only a definitive method-not-found response from this endpoint.
+    range_unavailable: AtomicBool,
     /// Client configuration
     config: NodeRpcConfig,
 }
@@ -582,6 +587,7 @@ impl NodeRpcClient {
         Ok(Self {
             client: Arc::new(RwLock::new(client)),
             archive_client: Arc::new(RwLock::new(None)),
+            range_unavailable: AtomicBool::new(false),
             config,
         })
     }
@@ -611,8 +617,11 @@ impl NodeRpcClient {
 
         if endpoint.starts_with("http://") {
             let mut builder = HttpClientBuilder::default().request_timeout(config.request_timeout);
-            if let Some(cap) = request_cap { builder = builder.max_request_size(cap); }
-            return builder.build(endpoint)
+            if let Some(cap) = request_cap {
+                builder = builder.max_request_size(cap);
+            }
+            return builder
+                .build(endpoint)
                 .map(|client| RpcTransport::Http(Box::new(client)))
                 .map_err(|e| {
                     WalletError::Rpc(format!("Failed to connect to {}: {}", endpoint, e))
@@ -622,7 +631,9 @@ impl NodeRpcClient {
         let mut builder = WsClientBuilder::default()
             .connection_timeout(config.connection_timeout)
             .request_timeout(config.request_timeout);
-        if let Some(cap) = request_cap { builder = builder.max_request_size(cap); }
+        if let Some(cap) = request_cap {
+            builder = builder.max_request_size(cap);
+        }
         builder.build(endpoint)
             .await
             .map(|client| RpcTransport::Ws(Box::new(client)))
@@ -719,9 +730,38 @@ impl NodeRpcClient {
         self.ensure_connected().await?;
         let client = self.client.read().await;
         client
-            .request("hegemon_nodeConfig", rpc_params![])
+            .sync_read("hegemon_nodeConfig", rpc_params![])
             .await
             .map_err(|error| WalletError::Rpc(format!("hegemon_nodeConfig failed: {error}")))
+    }
+
+    /// Read the native chain identity from the header addressed by the already
+    /// observed genesis hash. This is a consistency check on the trusted RPC.
+    pub(crate) async fn genesis_chain_id(
+        &self,
+        genesis: [u8; 32],
+    ) -> Result<[u8; 32], WalletError> {
+        self.ensure_connected().await?;
+        let header: serde_json::Value = self
+            .client
+            .read()
+            .await
+            .sync_read(
+                "chain_getHeader",
+                rpc_params![format!("0x{}", hex::encode(genesis))],
+            )
+            .await
+            .map_err(|error| {
+                WalletError::Rpc(format!("chain_getHeader(genesis) failed: {error}"))
+            })?;
+        if header["number"] != "0x0" {
+            return Err(WalletError::InvalidState(
+                "native genesis header is unavailable",
+            ));
+        }
+        hex_to_array(header["chainId"].as_str().ok_or(WalletError::InvalidState(
+            "native genesis header has no chain identity",
+        ))?)
     }
 
     /// Read the native private-spend descriptor for verified wallet sync.
@@ -730,7 +770,7 @@ impl NodeRpcClient {
         self.ensure_connected().await?;
         let client = self.client.read().await;
         client
-            .request("hegemon_privateSpendParameters", rpc_params![])
+            .sync_read("hegemon_privateSpendParameters", rpc_params![])
             .await
             .map_err(|error| {
                 WalletError::Rpc(format!("hegemon_privateSpendParameters failed: {error}"))
@@ -787,21 +827,34 @@ impl NodeRpcClient {
     /// Read the canonical current recovery parameters/row and optional sparse
     /// target path. The caller validates it against its selected source token.
     pub async fn recovery_snapshot(
-        &self, asset_id: Option<u32>, position: Option<u32>,
+        &self,
+        asset_id: Option<u32>,
+        position: Option<u32>,
     ) -> Result<serde_json::Value, WalletError> {
         if asset_id == Some(0) || (position.is_some() && asset_id.is_none()) {
-            return Err(WalletError::InvalidState("recovery snapshot asset/position scope"));
+            return Err(WalletError::InvalidState(
+                "recovery snapshot asset/position scope",
+            ));
         }
         self.ensure_connected().await?;
         let client = self.client.read().await;
-        client.request("hegemon_assetRecoverySnapshot", rpc_params![asset_id, position])
-            .await.map_err(|error| WalletError::Rpc(format!("hegemon_assetRecoverySnapshot failed: {error}")))
+        client
+            .request(
+                "hegemon_assetRecoverySnapshot",
+                rpc_params![asset_id, position],
+            )
+            .await
+            .map_err(|error| {
+                WalletError::Rpc(format!("hegemon_assetRecoverySnapshot failed: {error}"))
+            })
     }
     pub async fn recovery_parameters(&self) -> Result<serde_json::Value, WalletError> {
         self.recovery_snapshot(None, None).await
     }
     pub async fn recovery_freeze_witness(
-        &self, asset_id: u32, position: u32,
+        &self,
+        asset_id: u32,
+        position: u32,
     ) -> Result<serde_json::Value, WalletError> {
         self.recovery_snapshot(Some(asset_id), Some(position)).await
     }
@@ -814,34 +867,53 @@ impl NodeRpcClient {
         token: &crate::private_spend_rpc::DevelopmentPrivateSpendAuthority,
         action_id: u16,
         body: &[u8],
-    ) -> Result<[u8;48], WalletError> {
+    ) -> Result<[u8; 48], WalletError> {
         if !token.recovery_enabled() || !matches!(action_id, 18 | 19) {
-            return Err(WalletError::InvalidState("recovery source/action not selected"));
+            return Err(WalletError::InvalidState(
+                "recovery source/action not selected",
+            ));
         }
         let metadata = self.get_chain_metadata().await?;
         let config = self.node_config().await?;
         let context = token.context();
-        let selected = serde_json::to_value(token.recovery_descriptor()
-            .ok_or(WalletError::InvalidState("recovery source absent"))?)
-            .map_err(|error| WalletError::Serialization(error.to_string()))?;
+        let selected = serde_json::to_value(
+            token
+                .recovery_descriptor()
+                .ok_or(WalletError::InvalidState("recovery source absent"))?,
+        )
+        .map_err(|error| WalletError::Serialization(error.to_string()))?;
         if metadata.genesis_hash != context.genesis_hash()
             || config["networkProfile"] != "development"
             || config["chainId"] != format!("0x{}", hex::encode(context.chain_id()))
-            || config["networkManifestDigest"] != format!("0x{}", hex::encode(context.manifest_digest()))
-            || config["networkManifest"]["development_candidate"]["recovery"] != selected {
-            return Err(WalletError::InvalidState("connected recovery source differs from selected authority"));
+            || config["networkManifestDigest"]
+                != format!("0x{}", hex::encode(context.manifest_digest()))
+            || config["networkManifest"]["development_candidate"]["recovery"] != selected
+        {
+            return Err(WalletError::InvalidState(
+                "connected recovery source differs from selected authority",
+            ));
         }
-        let height = metadata.block_number.checked_add(1)
-            .ok_or(WalletError::InvalidState("recovery inclusion height overflow"))?;
+        let height = metadata
+            .block_number
+            .checked_add(1)
+            .ok_or(WalletError::InvalidState(
+                "recovery inclusion height overflow",
+            ))?;
         let request = match action_id {
-            18 => crate::private_spend_rpc::prepare_recovery_spend_request_local_candidate(token, height, body)?,
-            19 => crate::private_spend_rpc::prepare_recovery_admin_request_local_candidate(token, height, body)?,
+            18 => crate::private_spend_rpc::prepare_recovery_spend_request_local_candidate(
+                token, height, body,
+            )?,
+            19 => crate::private_spend_rpc::prepare_recovery_admin_request_local_candidate(
+                token, height, body,
+            )?,
             _ => return Err(WalletError::InvalidState("unsupported recovery action")),
         };
         let encoded = serde_json::to_vec(&request)
             .map_err(|error| WalletError::Serialization(error.to_string()))?;
         if encoded.len() > MAX_NATIVE_RECOVERY_RPC_REQUEST_BYTES - 1024 {
-            return Err(WalletError::InvalidState("recovery request exceeds its exact transport budget"));
+            return Err(WalletError::InvalidState(
+                "recovery request exceeds its exact transport budget",
+            ));
         }
         drop(encoded);
         let cap = u32::try_from(MAX_NATIVE_RECOVERY_RPC_REQUEST_BYTES)
@@ -849,7 +921,11 @@ impl NodeRpcClient {
         // A dedicated bounded transport keeps generic methods at their previous
         // request limit. The node independently enforces the recovery grammar.
         let client = Self::build_client_for_endpoint_with_request_cap(
-            &self.config.endpoint, &self.config, Some(cap)).await?;
+            &self.config.endpoint,
+            &self.config,
+            Some(cap),
+        )
+        .await?;
         Self::send_native_asset_request(&client, request).await
     }
 
@@ -866,23 +942,30 @@ impl NodeRpcClient {
                 "native asset submit request must be a JSON object".to_owned(),
             ));
         }
-        if request["action_id"].as_u64().is_some_and(|id| matches!(id, 18 | 19)) {
-            return Err(WalletError::InvalidState("recovery submission requires its authenticated source token"));
+        if request["action_id"]
+            .as_u64()
+            .is_some_and(|id| matches!(id, 18 | 19))
+        {
+            return Err(WalletError::InvalidState(
+                "recovery submission requires its authenticated source token",
+            ));
         }
         self.submit_native_asset_request_inner(request).await
     }
 
     async fn submit_native_asset_request_inner(
-        &self, request: serde_json::Value,
-    ) -> Result<[u8;48], WalletError> {
+        &self,
+        request: serde_json::Value,
+    ) -> Result<[u8; 48], WalletError> {
         self.ensure_connected().await?;
         let client = self.client.read().await;
         Self::send_native_asset_request(&client, request).await
     }
 
     async fn send_native_asset_request(
-        client: &RpcTransport, request: serde_json::Value,
-    ) -> Result<[u8;48], WalletError> {
+        client: &RpcTransport,
+        request: serde_json::Value,
+    ) -> Result<[u8; 48], WalletError> {
         let response: SubmitActionResponse = client
             .request("hegemon_submitAction", rpc_params![request])
             .await
@@ -912,7 +995,7 @@ impl NodeRpcClient {
         self.ensure_connected().await?;
         let client = self.client.read().await;
         client
-            .request("hegemon_walletNotes", rpc_params![])
+            .sync_read("hegemon_walletNotes", rpc_params![])
             .await
             .map_err(|e| WalletError::Rpc(format!("hegemon_walletNotes failed: {}", e)))
     }
@@ -939,7 +1022,7 @@ impl NodeRpcClient {
         };
 
         let response: CommitmentResponse = client
-            .request("hegemon_walletCommitments", rpc_params![params])
+            .sync_read("hegemon_walletCommitments", rpc_params![params])
             .await
             .map_err(|e| WalletError::Rpc(format!("hegemon_walletCommitments failed: {}", e)))?;
         ensure_wallet_page_within_requested_limit(
@@ -988,7 +1071,7 @@ impl NodeRpcClient {
         };
 
         let response: CiphertextResponse = client
-            .request("hegemon_walletCiphertexts", rpc_params![params])
+            .sync_read("hegemon_walletCiphertexts", rpc_params![params])
             .await
             .map_err(|e| WalletError::Rpc(format!("hegemon_walletCiphertexts failed: {}", e)))?;
         ensure_wallet_page_within_requested_limit(
@@ -1026,7 +1109,7 @@ impl NodeRpcClient {
 
         let response: CiphertextResponse = state
             .client
-            .request("hegemon_walletCiphertexts", rpc_params![params])
+            .sync_read("hegemon_walletCiphertexts", rpc_params![params])
             .await
             .map_err(|e| WalletError::Rpc(format!("archive walletCiphertexts failed: {}", e)))?;
         ensure_wallet_page_within_requested_limit(
@@ -1051,7 +1134,7 @@ impl NodeRpcClient {
 
         loop {
             let response: NullifierResponse = client
-                .request(
+                .sync_read(
                     "hegemon_walletNullifiers",
                     rpc_params![PaginationParams {
                         start,
@@ -1135,7 +1218,7 @@ impl NodeRpcClient {
         self.ensure_connected().await?;
         let client = self.client.read().await;
         client
-            .request("hegemon_latestBlock", rpc_params![])
+            .sync_read("hegemon_latestBlock", rpc_params![])
             .await
             .map_err(|e| WalletError::Rpc(format!("hegemon_latestBlock failed: {}", e)))
     }
@@ -1148,7 +1231,7 @@ impl NodeRpcClient {
         let client = self.client.read().await;
 
         let response: Option<String> = client
-            .request("chain_getBlockHash", rpc_params![height])
+            .sync_read("chain_getBlockHash", rpc_params![height])
             .await
             .map_err(|e| WalletError::Rpc(format!("chain_getBlockHash({height}) failed: {e}")))?;
 
@@ -1172,11 +1255,19 @@ impl NodeRpcClient {
         let Some(hash) = self.block_hash(height).await? else {
             return Ok(None);
         };
+        self.canonical_block_by_hash(height, hash).await.map(Some)
+    }
+
+    async fn canonical_block_by_hash(
+        &self,
+        height: u64,
+        hash: [u8; 32],
+    ) -> Result<Poseidon2V8CanonicalBlock, WalletError> {
         self.ensure_connected().await?;
         let client = self.client.read().await;
         let request_hash = format!("0x{}", hex::encode(hash));
         let first: CanonicalActionBodyChunkResponse = client
-            .request(
+            .sync_read(
                 "chain_getBlockActionsChunk",
                 rpc_params![request_hash.clone(), 0u32],
             )
@@ -1192,7 +1283,7 @@ impl NodeRpcClient {
         body.extend_from_slice(&first_bytes);
         for chunk_index in 1..binding.chunk_count {
             let response: CanonicalActionBodyChunkResponse = client
-                .request(
+                .sync_read(
                     "chain_getBlockActionsChunk",
                     rpc_params![request_hash.clone(), chunk_index],
                 )
@@ -1223,12 +1314,12 @@ impl NodeRpcClient {
                 "canonical block changed during wallet fetch",
             ));
         }
-        Ok(Some(Poseidon2V8CanonicalBlock {
+        Ok(Poseidon2V8CanonicalBlock {
             height,
             hash,
             parent_hash: binding.parent_hash,
             action_bytes,
-        }))
+        })
     }
 
     /// Submit a shielded transaction to the network
@@ -1362,14 +1453,14 @@ impl NodeRpcClient {
 
         // Get genesis hash
         let genesis_hash: String = client
-            .request("chain_getBlockHash", rpc_params![0u32])
+            .sync_read("chain_getBlockHash", rpc_params![0u32])
             .await
             .map_err(|e| WalletError::Rpc(format!("chain_getBlockHash(0) failed: {}", e)))?;
         let genesis_hash = hex_to_array(&genesis_hash.trim_start_matches("0x"))?;
 
         // Get current block header
         let header: serde_json::Value = client
-            .request("chain_getHeader", rpc_params![])
+            .sync_read("chain_getHeader", rpc_params![])
             .await
             .map_err(|e| WalletError::Rpc(format!("chain_getHeader failed: {}", e)))?;
 
@@ -1381,14 +1472,14 @@ impl NodeRpcClient {
 
         // Get current block hash
         let block_hash: String = client
-            .request("chain_getBlockHash", rpc_params![])
+            .sync_read("chain_getBlockHash", rpc_params![])
             .await
             .map_err(|e| WalletError::Rpc(format!("chain_getBlockHash failed: {}", e)))?;
         let block_hash = hex_to_array(&block_hash.trim_start_matches("0x"))?;
 
         // Get runtime version
         let version: serde_json::Value = client
-            .request("state_getRuntimeVersion", rpc_params![])
+            .sync_read("state_getRuntimeVersion", rpc_params![])
             .await
             .map_err(|e| WalletError::Rpc(format!("state_getRuntimeVersion failed: {}", e)))?;
 

@@ -147,7 +147,70 @@ cannot widen that interval or install authority. Production capability registrie
 remain empty; the approved source integration still needs its affected compiler,
 policy and genuine unchanged-carrier lifecycle checks.
 
+### v0.12.3 maintenance distribution
+
+The maintenance decision is scoped to the unchanged native source and network
+of the governance refresh. Each of four platform reviews covers the canonical
+treasury allocation, maturity, fork replacement and replay. The treasury
+recipient stays fixed. Only disposable actors exercise backup restoration and
+spending. Official custody and withdrawal remain outside this claim. The full
+launch decision retains its original obligations. Neither permits public cutover.
+For maintenance, packaged genesis and payment behavior have distinct
+evidence. Each production package must match the production identity at
+height zero. An isolated Development history can demonstrate payment
+behavior when it uses the published public funding destination, the
+source proof relation and two separately built test processes. Its
+authority is confined to disposable stores. The production and
+Development network identities must differ.
+See [release evidence](docs/releases/SMZL_REVIEW.md).
+
 ### 0.3 Native node cutover posture
+
+For a single missing winning sibling delivered by sync, the v0.12.3 node
+can reuse the announcement importer and the verified parent checkpoint.
+Request binding and exact stored-record classification precede dispatch.
+Publication still checks the state generation and storage health. Missing
+checkpoints and longer competing branches retain full validation. A failed
+checkpoint or readback remains an error. The bounded import queue coalesces
+identical inline announcements or identical known locators separately.
+Each requested response retains its own request and completion state.
+Only the writer that publishes a new canonical block reports an import.
+A verified parent that drops out of the bounded cache during replay can
+still be used for that snapshot if the parent record matches exactly.
+An absent parent before replay selects full verification. A present but
+invalid checkpoint never selects this fallback.
+
+The [v0.12 SMZL identity](docs/releases/V0.12.md) binds the release target, timestamp, public treasury and proof route. H0 is the immutable ASERT anchor and the combined rules apply at H1. Ordinary launch requires explicit mainnet selection, the registered manifest and a listener. Omission keeps Legacy. The CPU identity is restricted to the historical test graph. The isolated launcher checks supplied pins before startup. Production and publication approval are separate and remain closed.
+
+The v0.12 production decision is separate from the build contract. The reviewed subject binds the native inputs, workflow, history, proof relation, verifier and platform product descriptors. A release containing the node or protocol changes requires a source-pinned independent evidence index. A separate read-only workflow qualifies reviewed wallet-only patches against an immutable baseline. That workflow cannot produce a node, change launch authority or publish a tag. A local package, its test receipts and a matching network identity carry no launch authority.
+
+New wallet-only releases use the `wallet-v` tag prefix after four-platform qualification and separate distribution approval. The release tag identifies the wallet source commit. The controller and publisher stay outside that source. The `v*` trigger and all gates for node and combined releases remain unchanged. See [wallet-only publication](METHODS.md#wallet-only-publication).
+
+For a known SMZL network, require the exact H1 mint and spend routes before opening any node store. An incompatible historical source must fail at startup. In CPU tests only, verify the original and current source digests against the same 40 program files and each respective lock. Use the original wire context and registry for the CPU chain and the current implementation to verify proofs. This test path grants no production authority.
+
+On fresh-chain restart, reconstruct up to 512 recent post-states from the
+canonical bodies. Stage them privately until forward V8 replay, exact state
+and index checks, pending validation, ASERT reconstruction and checkpoint
+checks succeed. Only then install the bounded tail in the process cache.
+Reorgs still require an exact verified ancestor. Durable checkpoint presence
+alone grants no trust.
+
+The selected v0.11 successor tuple is the exact circuit-12 PrivateSpend
+pre-mainnet identity in [the source configuration](config/v011-release-successor.json),
+with relation digest `b9d22c2f…`; earlier source-pinned qualification and G8
+receipts retain their predecessor identities. The current successor contract
+qualifies exact reviewed source, backend verification and isolated height-zero
+startup. It does not by itself establish current-network full lifecycle or
+mainnet deployment authority. [The security policy](SECURITY.md) records the
+conditional proof and implementation boundaries.
+
+The header/RPC `supply_digest` remains a checked gross coinbase counter.
+Historical per-block rules add subsidy plus included fees when coinbase exists.
+After a combined treasury activation, the counter instead adds the actual created
+coinbase-note values, including recycled fees; pending treasury entitlement stays
+separate. Recycled fees make this different from net issuance or circulating
+wealth; the 21M schedule cap is not a bound on this counter. See [native supply accounting](docs/NATIVE_SUPPLY_ACCOUNTING.md).
+This clarification changes neither the header nor its accepted arithmetic.
 
 **v0.11.1 restart correction.** Canonical startup reconstructs ordinary state
 and performs one independent forward V8 proof-verification pass before exposing
@@ -688,7 +751,40 @@ disabled. This is software support for stock Bitcoin work, not measured ASIC
 throughput or a hardware acceptance claim. The operator flow and coordinated
 testnet-reset boundary are in [Bitcoin ASIC mining](docs/mining/BITCOIN_ASIC_MINING.md).
 
-Native P2P uses authenticated TCP sessions plus bounded address coordination; configured seeds are bootstrap points, not permanent routing hubs. On connection, peers request and share capped dialable-address lists. A node bound to an unspecified interface may register `0.0.0.0:PORT` or `[::]:PORT` as a port hint: the receiver supplies only the transport-observed source IP and never reuses the inbound connection's ephemeral source port. Explicit self-registration addresses must use that same observed IP, preventing a peer from registering an unrelated third-party host. Learned endpoints pass admission before they are persisted or propagated: the learned pool retains at most 1,024 endpoints globally and four ports per IP. One-off dials rotate across that admitted pool with endpoint and shared-IP exponential retry backoff, one in-flight attempt per IP, bounded concurrency, and connect/handshake timeouts. A successful outbound admission clears stale retry history while the session is active; an inbound source port does not clear outbound retry state, and when a one-off session disconnects its endpoint and IP enter cooldown again so connect-then-close peers cannot rotate immediately through alternate ports. Startup applies learned admission in peer-store recency order, then reconnect selection admits at most one cached endpoint per IP and gives an approved seed precedence over stale cached ports on that IP; explicit imported peers and configured seed endpoints remain endpoint-addressed so legitimate same-host deployments continue to work. Long-lived nodes periodically query a rotating subset of their peers so nodes that joined later can enter the address cache. Automatic router port mapping is not enabled by the native launcher; accepting inbound peers still requires a public listener, firewall/NAT forwarding, or an explicitly configured caller of the network traversal API. Outbound-only nodes retain redundant routes through the approved seeds and learned public peers, but the current protocol is not a DHT and has no relay data plane.
+The CPU mining loop refreshes and checks synchronization readiness inside its
+blocking import worker after acquiring the shared import permit, immediately
+before importing solved work. A closed gate discards that solution and releases
+the permit. This prevents a solution queued before unresolved fork discovery
+from using a readiness decision made before the permit wait or worker dispatch.
+Readiness remains an operational mining policy; the unchanged import path still
+checks the parent, proof of work and all consensus admission rules. The check is
+not an atomic exclusion between a later gate transition and durable commit.
+
+Native sync control requests use nonblocking admission to the bounded outbound
+protocol queue. A local capacity failure moves only the exact admitted range
+request from `InFlight` to the existing nonauthorizing `Paced` state, preserving
+its age, target and recovery context; ordinary pacing and expiry still apply.
+An unsent body request returns its existing item to the waiting queue and
+releases only its matching, unprogressed reassembly reservation. Neither path
+consumes a network timeout retry or invalidates the peer for local pressure.
+The receive loop owns at most one blocking best-announcement preparation task
+and polls its completion alongside messages, import completions and timers.
+With `HEGEMON_IMMEDIATE_FORWARD=1`, a successful peer import that advances
+the canonical tip can also wake this task. Events arriving during preparation
+coalesce. The sender offers a small block inline or a large block by its
+existing exact locator. The two-second timer retains its usual inline or
+height/hash announcement and provides recovery after a missed send.
+Publication rechecks the exact current tip and observed catch-up gate without
+waiting for the canonical-state writer. Import ownership and byte reservations
+remain held until the actual import worker completes. Exact already-stored
+announcements check the stored-row decoder before canonical-state snapshot
+cloning, retaining the later lookup for concurrent insertion races.
+
+Native P2P uses authenticated TCP sessions and bounded address coordination. Public seeds introduce peers during startup and recovery. After establishing eight stable outbound routes on distinct non-seed IPs, a node releases its public seed sessions. It resumes bootstrap below four routes. Explicit imports, relay links and local rehearsal tunnels retain their configured roles. The node consults its saved contacts first and refreshes operator-configured DNS names independently of the ordinary dial loop. Neither a seed nor a DNS answer decides chain validity.
+
+A full listener has a separate allowance of 32 simultaneous authenticated discovery connections. Each can answer one small address request from recent outbound successes and then closes. These connections never occupy live peer slots and never dispatch ordinary node traffic. Ordinary and overflow referrals both require outbound authentication. Unverified suggestions stay local in a separate, short-lived pool. Successful contacts, continuous connection time, distinct IPs and subnet diversity inform selection. The existing handshake, message types and wire encoding are unchanged. Address exchange alone cannot prove continued reachability or independent ownership.
+
+A wildcard listener may register an unspecified address as a port hint. The receiver uses only the authenticated transport's source IP and the advertised listening port. It never substitutes the inbound ephemeral port. The reconnect pool holds at most 1,024 previously reached endpoints. The separate suggestion pool holds 256 entries with limits per peer, IP and subnet. A successful callback to a registered listener can prove reachability while preserving an existing inbound session. Learned attempts rotate across the pool, with endpoint and IP backoff and one in-flight attempt per IP. Public listeners still require a firewall rule or port forwarding. The native launcher does not configure routers, provide a DHT or relay application data. See METHODS for timing, filtering and reproduction.
 
 The compatibility contract is JSON-RPC, not legacy storage layout or third-party chain dashboard behavior. Walletd, Electron, smoke scripts, and mining scripts should keep using `hegemon_*`, `da_*`, `archive_*`, `block_*`, plus the narrow compatibility `chain_*`, `system_*`, `state_*`, and `author_pendingExtrinsics` calls. Native state starts from a fresh genesis; no legacy database migration is part of the design. The 0.10 native binary is launched by profile and environment, not by the deleted 0.9/Substrate JSON chain-spec files. Public testnet migration to 0.10 is therefore a planned genesis restart with a versioned release artifact under `config/testnet/`, while private devnets use `--dev` plus their own base path.
 
@@ -696,17 +792,67 @@ Native devnet launch difficulty is a bootstrap parameter, not a formal liveness 
 
 The release native node intentionally does not embed classical TLS stacks. Its HTTP/WebSocket RPC listeners are plaintext interfaces for loopback or an explicitly trusted operator control plane; deployments that need remote administrative access must put that access behind a separate PQ-safe transport or host-level control, not in-process rustls/OpenSSL code. The wallet and walletd release binaries follow the same PQ-only boundary: their native RPC client accepts `http://` and `ws://` endpoints and rejects `https://`/`wss://` so release artifacts do not link rustls, webpki, or ring. The PQ transport handshakes authenticate identity with ML-DSA but use signed per-session ML-KEM public keys for encapsulation, so a later compromise of a node's long-term KEM identity material does not retroactively decapsulate recorded transport handshakes; ML-KEM, ML-DSA, AEAD, KDF, parser/wire, and OS RNG quality remain explicit primitive/system assumptions.
 
+
+#### Public-submit RPC access (v0.11.3 candidate)
+
+The product release label advances to `0.11.3`, while internal Cargo package
+versions and Cargo.lock stay unchanged: the lock's exact bytes are a PrivateSpend
+`relation_digest` input. A package-version bump that changes that input is a
+proof-identity change, outside this RPC-policy release. Candidate preparation
+checks the frozen lock hash and internal versions explicitly.
+
+An operator may explicitly select `--rpc-methods=public-submit` and, separately,
+`--rpc-external`. This policy adds only `hegemon_submitAction` to the available
+safe catalog; capability and feature gates still constrain registered discovery
+and dispatch. Discovery omits disabled compatibility stubs while preserving
+their direct-call refusal payloads. The common PrivateSpend action (shielded family 1/action 15) is the
+public submission route. Its ordinary, HTLC, policy and treasury witness rules
+remain hidden inside the unchanged proof; all supported spending rules retain
+their existing checks. No unrelated explicit action family, DA staging upload,
+mining control or topology method becomes public. The existing default/auto,
+safe, local unsafe and pool policies remain distinct.
+
+Public service admission uses transport IP, with IPv4-mapped IPv6 normalization.
+All forwarding headers are ignored and loopback requests on this listener remain
+public. Finite client state expires when idle. Per-client request and submission
+windows, bounded public request workers, a small batch limit, response-byte cap
+and zero-wait submission capacity bound admitted work before expensive
+verification. The general rate charge occurs before parsing each HTTP attempt,
+including malformed/oversized/time-out bodies, and once per additional batch
+item; GET requests count too. Public proof workers own separate permits rather
+than taking the reserved local lane. A permit remains owned until blocking work
+completes even when its HTTP client disconnects. Public request reservations
+also cover response-body retention until consumption or drop, with 16 KiB frames;
+socket counts, OS buffers and remote acknowledgement remain outside that bound.
+There is no permit wait queue, but admitted work may await scheduling or locks. This bounds outstanding work; it is not a hard
+CPU-time or local-latency guarantee. Existing peer/local/mining protections,
+canonical proof checks, caches and mempool bounds remain in force.
+
+The wallet keeps keys, scanning, decryption, witnesses and proving local, and
+submits the existing self-contained inline action/proof bytes. Sidecar clients
+need an inline-compatible submission path. Exactly configured browser CORS
+controls browser access and is not authentication. An RPC operator can observe
+connection/submission metadata and supply untrusted chain information; this
+feature grants neither light-client integrity nor network anonymity. A lost
+response leaves the spend uncertain and never justifies automatically releasing
+its inputs or constructing a replacement. See [the public wallet guide](docs/PUBLIC_SUBMIT_WALLET_INTEGRATION.md)
+for limits and [the candidate checklist](docs/releases/v0.11.3.md) for qualification.
+
 The desktop app treats its managed local node as that trusted loopback control plane. A managed node that binds RPC only to `127.0.0.1` starts with `--rpc-methods unsafe` so wallet transaction submission can reach `hegemon_submitAction`; any externally exposed managed RPC listener is forced back to `--rpc-methods safe`. Direct non-loopback wallet RPC remains outside the app's trusted default path: desktop wallet operations accept localhost endpoints only, and remote network participation is reached by running a local P2P relay node that shares the approved seeds. The Console preserves expected remote socket closures as warning-level retry diagnostics, including compatibility classification for older node log wording, while unexpected transport and protocol failures remain error-level and contribute to the red error badge. The Electron shell is part of this boundary: production windows run with context isolation, no renderer Node integration, renderer sandboxing, no webviews/popups/navigation escapes, and no runtime permission grants. Privileged desktop actions such as clipboard writes are exposed only through typed preload IPC into the main process, not through browser permission-gated renderer APIs.
 
 The release PQ-binary audit gate is theorem-backed at the policy layer: Lean-generated vectors check that source, dependency, and linked-binary forbidden-primitive scan results accept only when all three are clean and reject with deterministic precedence otherwise. The live `scripts/security-audit.sh` scanner remains the evidence producer for the actual source tree, `Cargo.lock`, and release `hegemon-node`, `wallet`, and `walletd` artifacts, so scanner-pattern completeness stays an explicit review obligation. CI/release workflow wiring has a mechanized core plus concrete workflow checks: the generated Lean vectors cover the modeled dependency facts, while `scripts/check_ci_release_gate_policy.py` requires the PR/main `dependency-audit` job to run the explicit dependency-audit waiver gate; requires `release-build` to depend on dependency-audit, formal-core, formal-crypto isolation, complete formal-crypto, security-adversarial, and native-backend-security; requires the complete formal-crypto job to run the exact Lean-generated proof-wire regression against the production parser/active-artifact verifier; and requires `security-audit.sh --require-binary` across all release binaries. The checker also requires the app/no-SSH lane to run the app UI guard before the expensive no-SSH workflow, and requires tag-release platform builds to remain behind the security-gates job, app/no-SSH lane, full formal-crypto and parser-refinement gates, binary audit, native backend review-package verification, and native backend release-posture gate. Desktop macOS production releases additionally use the fail-closed `hegemon-app` production packaging path, which refuses to package without Apple notarization credentials instead of silently shipping an ad-hoc signed release.
 
+The sync/import scheduling repair has a separate exact source-successor binding. Its additive checker pins the unchanged v0.11 successor checker and specializes only the reviewed node postimages, added modules and source receipt scope. It inherits the complete predecessor inventory, Cargo/network identity checks, current-binary proof replay and final artifact checks. The old configuration and historical receipts retain their original attribution. The production body-request retry helper uses an ordinary file module under `node/src/native/service/`, so the unchanged formal module traversal binds its source directly. A separate formatting wrapper pins the old formatting policy and preserves its inherited debt while requiring clean new modules. These source and formatting bindings do not confer live deployment authority.
+
 The dependency audit waiver gate is theorem-backed at the policy layer too: Lean-generated vectors check that cargo-audit findings are accepted only when every waiver is well formed, unexpired, carries owner/tracking/reason/review/remediation metadata, matches advisory id, package, version, and finding kind exactly, and is used by a live cargo-audit finding. Accepted-waiver theorem projections expose each metadata flag plus a live finding witness with exact advisory/package/version/kind equality, and accepted-finding projections expose an explicit current reviewed waiver witness for every finding, so downstream release certificates consume concrete waiver accounting rather than a broad accepted bit. `scripts/dependency-audit-gate.sh` remains the evidence producer for the live cargo-audit JSON and additionally rejects waiver files missing concrete owner, review-date, remediation, or DEP-format tracking metadata, so advisory database completeness and upstream advisory quality stay external release assumptions.
+
+For v0.11.5, the four exact advisory exceptions for the proof-bound lock additionally require a fail-closed packaged dependency graph check. The guard resolves normal and build dependencies for all four supported target triples and the three exact package/feature selections in the packaging script, rejects every affected Quinn or Rustix crate, and authenticates the lock, packaging commands and relevant manifests. Failed resolution or source drift blocks acceptance. These expiring exceptions describe nonreachability in packaged binaries, not upstream remediation or development/test graph safety; every other finding retains the existing exact current waiver requirement.
 
 The release posture certificate composes the dependency-audit waiver gate, CI release gate, PQ-binary audit gate, and native backend review posture gate into one Lean release-review surface. Accepted-mode release now has a stricter production certificate that requires accepted native-backend preconditions while carrying explicit dependency-waiver metadata fields, current review/expiry facts, live waiver exactness, dependency-audit CI binding, and PQ-scan facts, so candidate-under-review posture cannot silently become production crypto. It is a policy proof over checked-in release artifacts and live scanner outputs, not a claim that advisory feeds, binary scanners, or the native lattice backend's cryptographic reduction are complete.
 
 The highest-standard formal-verification closure is represented by `Hegemon.Release.HighestStandardCompletionCertificate`. That certificate reaches 100% formal-surface coverage only by requiring the internal theorem bundle and the production release gate together with explicit external-assumption fields for primitive cryptography, proof-system soundness, zero-knowledge simulation, ciphertext confidentiality, external bridge proof soundness, parser/hash/storage/DA/native-node equivalence, release infrastructure, and performance preservation. Surface coverage is not assumption discharge: `config/highest-standard-formal-verification-matrix.json` separately reports mechanized assumption closure, currently `10 / 20` tracks (`50.0%`). The formal-core checker pins the exact 20-track denominator and all 26 theorem identities credited across the ten closed tracks, requires every credited theorem in the formal claims ledger, and makes the public active-goal command run a standalone trusted axiom auditor before it emits a passing result. That auditor imports compiled `Hegemon` constants at runtime without contributor plugins or environment extensions and calls Lean's `collectAxioms` API directly, so imported command elaborators cannot forge diagnostic text; compound native arithmetic tracks enumerate their complete reducer, bounded-preimage, entropy/composition, dimension, digit, and Euclidean theorem sets rather than one representative theorem. An independent Rust ratchet first runs `lake build Hegemon` under the pinned Lean toolchain, then asks that toolchain for every credited theorem's fully elaborated `pp.all` type and checks a domain-separated BLAKE3 digest of the toolchain, fixed query, and proposition report. The explicit build prerequisite makes the ratchet reproducible from a clean checkout instead of depending on pre-existing `.olean` files. Same-name proposition drift therefore fails even when a contributor renews editable metadata. A second Rust-held BLAKE3 ratchet rejects formal-tree symlinks and pins every `formal/lean/**/*.lean` path and byte, so changes to referenced model definitions or proof bodies also require a visible Rust policy update even when theorem types are unchanged. The active-goal ledger repeats that complete-source digest as checked release evidence. Source-text theorem matching and source-tree hashing remain provenance and drift controls rather than proof-system authorization. This is the design boundary: Hegemon's internal validity and production-binding surfaces are machine-checked, while external hardness and infrastructure assumptions are named prerequisites rather than hidden proof claims.
 
-The intended SmallWood semantic target is explicit in `Hegemon.Transaction.SmallWoodSemanticClosure`: exact active input and output note openings share one balance witness, output commitments use the canonical 18-field note preimage, materialized balance-slot assets bind to the public shape, and the combined facts imply `AcceptedTransactionRelation`. That target still uses a legacy `Nat`/mock-Merkle semantic model and is not definitionally the compiled Goldilocks/Poseidon2 V4 relation. `Hegemon.Transaction.SmallWoodProductionConstraintRefinement` proves exact generated-map evaluation implies named V4 AIR equation families over the 78-field public statement, but reaches the canonical target only under `ProductionSmallWoodCanonicalSemanticRefinementAssumption`, which carries the missing same-witness projection/refinement. Poseidon2 is likewise split into constraint-to-digest refinement and pair-local no-collision premises; universal hash injectivity is neither assumed nor claimed. The V4 prover, verifier, and formal map API enforce a compiled 16-mask runtime contract over their legacy relation. `HegemonCrypto.SmallWood.ProductionAcceptanceClosure` accepts a caller-supplied modeled-verifier evidence record, while `SmallWoodCmsQrom` proves an ideal logical-oracle failure bound. `HegemonCrypto.SmallWood.ProductionSupplyChain` composes block supply only after callers separately provide extraction success, semantic refinement, and Poseidon2 output security for every proof; no theorem maps arbitrary compiled-Rust acceptance or the deployed SHA-512 transcript into those premises. A type-indexed security-authority API has no deployed-end-to-end constructor, and the formal claim ledger therefore marks this chain conditional and not production-authorized. The retained verifier profile remains a generated cross-language V4 contract; it does not describe V6.
+The intended SmallWood semantic target is explicit in `Hegemon.Transaction.SmallWoodSemanticClosure`: exact active input and output note openings share one balance witness, output commitments use the canonical 18-field note preimage, materialized balance-slot assets bind to the public shape, and the combined facts imply `AcceptedTransactionRelation`. That target still uses a legacy `Nat`/mock-Merkle semantic model and is not definitionally the compiled Goldilocks/Poseidon2 V4 relation. `Hegemon.Transaction.SmallWoodProductionConstraintRefinement` proves exact generated-map evaluation implies named V4 AIR equation families over the 78-field public statement, but reaches the canonical target only under `ProductionSmallWoodCanonicalSemanticRefinementAssumption`, which carries the missing same-witness projection/refinement. The retained V4 output-security bundle assumes deployed constraint-to-digest refinement and universal accepted-output injectivity. The latter is not computational collision resistance, and the no-counterfeit wrappers that consume it are withdrawn from security credit. The replacement pair-specific output reduction produces value/asset agreement or an explicit hash-collision certificate, retaining digest correspondence as a premise. The V4 prover, verifier, and formal map API enforce a compiled 16-mask runtime contract over their legacy relation. `HegemonCrypto.SmallWood.ProductionAcceptanceClosure` accepts a caller-supplied modeled-verifier evidence record, while `SmallWoodCmsQrom` proves an ideal logical-oracle failure bound. `HegemonCrypto.SmallWood.ProductionSupplyChain` retains an archived block-supply implication under caller-supplied extraction success, semantic refinement and the old output-security bundle; it is not credited security evidence. No theorem maps arbitrary compiled-Rust acceptance or the deployed SHA-512 transcript into those premises. A type-indexed security-authority API has no deployed-end-to-end constructor, and the formal claim ledger therefore marks this chain conditional and not production-authorized. The retained verifier profile remains a generated cross-language V4 contract; it does not describe V6.
 
 The retained SmallWood wire rejects non-canonical Goldilocks words, malformed compact shapes, empty authentication paths, trailing bytes, and non-canonical transaction-proof wrappers. Prover field elements use rejection sampling rather than modular reduction, and the verifier enforces a unique first valid Fiat--Shamir nonce. Its native transaction-leaf checks bind the legacy statement, balance tag, anchor, and proof wrapper and remain useful regression evidence. They do not authorize V4/Gamma or implement the SWV6 grammar. `ReceiptRoot` has no production verifier registration and survives only in test/research code. Changing any historical authorization is a consensus change and requires an explicit coordinated release/checkpoint plan.
 
@@ -722,7 +868,7 @@ The native backend reference-vector gate is theorem-backed at the review-policy 
 
 `Hegemon.Native.NativeBackendAlgebra` now checks the active challenge reducer range, nonzero challenge-polynomial construction, exact `312`-bit tuple and `305`-bit composed arithmetic, ring/message dimensions, Euclidean bounds, Goldilocks coefficient canonicalization, bounded digit differences, and deterministic fold-data uniqueness. Lean-generated edge vectors compare those constants and operations with the production Rust backend. Finite-field irreducibility and the resulting low-degree-unit discharge, the collision-to-BK-MSIS reduction and coefficient flattening, random-oracle modeling, estimator validity, external cryptanalysis, and any CCS proof-of-knowledge claim remain explicit open work; the backend stays `candidate_under_review`.
 
-Native RPC admission is represented separately in Lean: generated vectors check `--rpc-methods` safe/unsafe/auto resolution, safe-policy rejection and method-list hiding for unsafe RPC methods, including bridge-witness export and topology/debug methods (`hegemon_exportBridgeWitness`, `system_peers`, `hegemon_peerList`, `hegemon_peerGraph`), timestamp range caps, raw and decoded base64/hex byte caps, and JSON-RPC batch-size caps against the production native RPC helpers and handler. Safe `hegemon_nodeConfig` is intentionally redacted to chain identity and method-policy fields; local paths, listen addresses, bootstrap nodes, PQ verbosity, and peer limits remain unsafe local/operator details. Blueprint bindings and regressions additionally cover selected implementation-equivalence wiring for block-row materialization, timestamp rows, wallet archive rows, and fail-closed start-mining thread parsing. The wallet ciphertext archive publication path now has its own Lean/vector boundary: native RPC rejects archive gaps and rows at or beyond the current commitment `leaf_count` before exposing observer-visible ciphertext metadata. Network resource admission now also has a peer-store capacity slice: Lean-generated vectors check that production peer retention stays bounded by `max_entries`, keeps the recency-prefix subset, and drops the overflow recency suffix; startup peer-store load now applies the same cap before P2P service imports loaded addresses. This proof does not prove RPC authentication, host firewall posture, plaintext control-plane safety, JSON parser correctness, full handler semantics, mining liveness, peer honesty, network liveness, sled value authenticity, or complete native-node equivalence.
+Native RPC admission is represented separately in Lean: generated vectors check `--rpc-methods` safe/pool/unsafe/public-submit and auto/default resolution, safe-policy rejection and method-list hiding for unsafe RPC methods, including bridge-witness export and topology/debug methods (`hegemon_exportBridgeWitness`, `system_peers`, `hegemon_peerList`, `hegemon_peerGraph`), timestamp range caps, raw and decoded base64/hex byte caps, and JSON-RPC batch-size caps against the production native RPC helpers and handler. Safe `hegemon_nodeConfig` is intentionally redacted to chain identity and method-policy fields; local paths, listen addresses, bootstrap nodes, PQ verbosity, and peer limits remain unsafe local/operator details. Blueprint bindings and regressions additionally cover selected implementation-equivalence wiring for block-row materialization, timestamp rows, wallet archive rows, and fail-closed start-mining thread parsing. The wallet ciphertext archive publication path now has its own Lean/vector boundary: native RPC rejects archive gaps and rows at or beyond the current commitment `leaf_count` before exposing observer-visible ciphertext metadata. Network resource admission now also has a peer-store capacity slice: Lean-generated vectors check that production peer retention stays bounded by `max_entries`, keeps the recency-prefix subset, and drops the overflow recency suffix; startup peer-store load now applies the same cap before P2P service imports loaded addresses. This proof does not prove RPC authentication, host firewall posture, plaintext control-plane safety, JSON parser correctness, full handler semantics, mining liveness, peer honesty, network liveness, sled value authenticity, or complete native-node equivalence.
 
 Bridge witness export is classified with the unsafe RPC family even though its backscan is bounded: it materializes bridge proof and topology-adjacent state and therefore belongs on the explicit local/operator method policy rather than the default safe list. The P2P address/punch coordination and native sync request-rate metadata maps are also bounded before insertion and pruned on disconnect/TTL. Lean-generated sync and network queue-resource vectors now include rate-limit-state cardinality cases checked against the same production cap helpers used by the runtime pruning code.
 
@@ -732,13 +878,27 @@ Native codec admission is represented separately in Lean and formal-core. In add
 
 The pre-heavy resource-bound surface composes native resource-budget, RPC admission, sidecar upload, mineable-action admission, action-request projection, transfer payload admission, candidate-artifact admission, bridge resource admission, tx-leaf parser/resource bounds, receipt-root schedule/resource bounds, and sync response-count/range/resource admission into one Lean certificate. This keeps the heavy proof, receipt-root, sync import, and block-template paths behind bounded cheap predicates without adding runtime work beyond the existing admission helpers. The inbound sync response import path has its own Lean/vector boundary for count-before-sort/import admission, sorted-height projection, bounded import progress, stop-on-first-error and stop-on-missing-parent behavior, distinct stored-noncanonical accounting, and progress-aware continuation decisions. A fully consumed response with no canonical import, including an all-known or newly stored side-branch response, cannot authorize an immediate unchanged request: when the local tip is no higher than the peer target, including equal-height fork discovery, follow-up requires a different well-formed recovery range or an explicit deferred backoff. Production binds this boundary through `admit_and_sort_native_sync_response_blocks`, `NativeSyncResponseImportProgress`, and the useful-recovery range filter. The materialized end-to-end review now also consumes the raw-ingress commitment/nullifier integrity certificate, so accepted materialized transfer publication carries replayed supply, commitment-root and leaf-cursor publication, exact canonical commitment/nullifier/bridge replay rows, append mutation counts, privacy, and admission safety on one proof surface. The materialized DA-blob refinement separately proves and gates that inbound bridge replay rows remain in replay projection while only materialized transfer ciphertexts feed consensus DA blob bytes and roots, including the mixed ordering where the inbound bridge replay row precedes the sidecar transfer row.
 
-Native fork recovery treats an announced block whose parent is absent as `MissingParent`, not `AlreadyKnown` and not canonical progress. Every nonempty response must be a contiguous prefix of the exact peer-bound outstanding request before import; suffix-only, gap, duplicate-height, wrong-parent, and unsolicited responses reject without reconstructing a chain. Every supplied record is then classified against its exact persisted bytes as known-exact, missing, or terminally mismatched. This permits a connected `known / missing / known` response to replay the complete supplied path and persist only the missing connector, while a same-hash metadata mismatch performs no write. Outbound request state distinguishes response-authorizing `InFlight` entries from non-authorizing cooldown fingerprints, so a late duplicate cannot consume the cooldown and re-enter import. A missing-parent recovery first widens and then pages adjacent protocol-capped windows backward, so ancestry search is not limited to one 256-block message. The peer-bound recovery cursor survives ordinary request expiry and monotone same-peer target growth; forward pages bind their first parent to the preceding verified response tip, and a page containing the advertised target height must carry the advertised target hash. Equal-height ancestor pages do not resolve the target or enter ordinary stale-tip suppression. Once a response connects to known storage, a response that stores only noncanonical blocks is tracked separately from canonical advancement and the next request walks forward from that verified side-branch tip. A connected nonwinning suffix is fully replayed on carried candidate state before persistence, then its missing block records are admitted by one count-parameterized `NoncanonicalBlockRecord` manifest, installed with one sled `Batch`, and followed by the explicit durability barrier before the import reports success. A contiguous canonical tip-extension chunk likewise replays each block on carried candidate state before one `TipExtensionBatchCommit` manifest-gated sled transaction; the durability barrier completes before the new canonical state is published. Empty, malformed, stale, busy-import, worker-failure, and import-error paths retain the exact completed request as a cooldown fingerprint; the node neither redownloads a truncated prefix nor indefinitely requests the same child-only range. The mining sync gate stays closed while the hash-anchored target remains unresolved. A compact `AnnounceTip` and a full `Announce` that stops at `MissingParent` remain peer-bound unverified hints: neither may open the gate. Supplied height, hash, or cumulative work is never sufficient to resolve a target. A nonwinning target clears only after the authorized response has been fully processed, its exact target row has been validated and durably loaded from local storage, and local fork choice confirms that stored row does not beat the canonical tip. Timeout, invalid/empty terminal response, or chunk-session expiry evicts only the still-matching unverified tuple, clears its request/cursor, and places the peer in a bounded 20-second cooldown; an immediate reannouncement from that peer is ignored while a lower honest target may become eligible. This is bounded per-peer anti-pinning behavior, not Sybil resistance, quorum evidence, or proof that another advertised target is valid. These production bindings do not prove sled batch/transaction atomicity, operating-system fsync semantics, hash-key uniqueness, arbitrary raw replay correctness, or convergence for every deep fork.
+Native fork recovery treats an announced block whose parent is absent as `MissingParent`, not `AlreadyKnown` and not canonical progress. Every nonempty response must be a contiguous prefix of the exact peer-bound outstanding request before import; suffix-only, gap, duplicate-height, wrong-parent, and unsolicited responses reject without reconstructing a chain. Every supplied record is then classified against its exact persisted bytes as known-exact, missing, or terminally mismatched. This permits a connected `known / missing / known` response to replay the complete supplied path and persist only the missing connector, while a same-hash metadata mismatch performs no write. Outbound request state distinguishes response-authorizing `InFlight` entries from non-authorizing cooldown fingerprints, so a late duplicate cannot consume the cooldown and re-enter import. A missing-parent recovery first widens and then pages adjacent protocol-capped windows backward, so ancestry search is not limited to one 256-block message. The peer-bound recovery cursor survives ordinary request expiry. While an exact anchored target has a fresh current-peer request or owns an in-flight import, a higher unverified hint from any peer, including the same peer, cannot replace it. Finish the admitted exact target before following a moving unauthenticated horizon; a newer hash supplies no ancestry proof for the current cursor. Once the request expires or the exact target resolves, the existing target-admission rules apply. Verified target evidence and fork choice are unchanged; The live compact-tip handler additionally defers compact hints while any import queue entry remains active and retains the current anchored target peer's pending body/import ownership through completion consumption. The queue remains authoritative after a worker clears the node import flag or resolves and clears its exact target, until the loop consumes its result. This includes a higher hint from another peer; once the queue releases the owner, ordinary hint admission resumes. This changes hint scheduling only; worker teardown, queue reservations and durable evidence checks are unchanged. forward pages bind their first parent to the preceding verified response tip, and a page containing the advertised target height must carry the advertised target hash. Equal-height ancestor pages, including the first bounded request before a recovery cursor exists, do not resolve the target or enter ordinary stale-tip suppression. Both immediate announcement scheduling and deferred periodic scheduling retain this recovery context, so a verified all-known prefix can advance to the next exact parent-bound page. Once a response connects to known storage, a response that stores only noncanonical blocks is tracked separately from canonical advancement and the next request walks forward from that verified side-branch tip. A connected nonwinning suffix is fully replayed on carried candidate state before persistence, then its missing block records are admitted by one count-parameterized `NoncanonicalBlockRecord` manifest, installed with one sled `Batch`, and followed by the explicit durability barrier before the import reports success. A contiguous canonical tip-extension chunk likewise replays each block on carried candidate state before one `TipExtensionBatchCommit` manifest-gated sled transaction; the durability barrier completes before the new canonical state is published. Empty, malformed, stale, busy-import, worker-failure, and import-error paths retain the exact completed request as a cooldown fingerprint; the node neither redownloads a truncated prefix nor indefinitely requests the same child-only range. The mining sync gate stays closed while the hash-anchored target remains unresolved. A compact `AnnounceTip` and a full `Announce` that stops at `MissingParent` remain peer-bound unverified hints: neither may open the gate. Supplied height, hash, or cumulative work is never sufficient to resolve a target. A nonwinning target clears only from its exact previously validated durable local row, with matching hash and height and a fresh local fork-choice comparison against the canonical tip. Compact announcements check that independent local evidence before scheduling redundant downloads; an unknown announcement still supplies no validity authority. For newly fetched evidence, the authorized response must be fully processed before the exact durable row may resolve the target. Resolution clears only the still-matching target and preserves unrelated or newer targets. The exact unverified-target eviction helper retains a closed gate, clears only the still-matching request/cursor tuple, and places the peer in a bounded 20-second cooldown. Terminal invalid or empty responses, failed chunk sessions and unanswered ordinary range requests use exact eviction. A recovery page retains its cursor across ordinary expiry. At an exact eviction boundary, an immediate reannouncement from that peer is ignored while a lower honest target may become eligible. This is bounded per-peer anti-pinning behavior, not Sybil resistance, quorum evidence, or proof that another advertised target is valid. These production bindings do not prove sled batch/transaction atomicity, operating-system fsync semantics, hash-key uniqueness, arbitrary raw replay correctness, or convergence for every deep fork.
+
+On a seeded restart, a large canonical block may be announced only by height and hash. An equal compact tip still needs no range request. It can prompt a local check of the head already verified by startup replay. The node requires an exact durable best pointer, canonical height index and complete stored record for that non-genesis head. Only the idle, unobserved initial target can record the verified local height. The ordinary mining gate then rechecks its coherent target snapshot. No peer claim supplies validity, clears recovery work or supersedes another target.
+
+Before admitting a compact peer tip as unverified, native sync reloads its exact durable local row and compares its height and fork-choice metadata with the current canonical tip. A previously validated non-winning tip is handled without publishing temporary mining unavailability. The preflight may resolve the still-selected exact losing tuple or a verified unanchored startup/resolved target at or below the local best; it preserves every unrelated anchored, unknown, or higher target and its recovery state. Missing rows, stored winners, height mismatches, and lookup failures follow ordinary unverified admission. Gate publication still uses a coherent target snapshot, so a concurrent unknown target remains closed. This scheduling change preserves the existing block validation, fork choice, work bytes, target, cached-job expiry, and stale-parent rules.
+
+Peer transport drives reads and writes concurrently after the existing encrypted handshake. Exactly one reader and writer share the original directional channel; synchronous encryption and decryption finish before socket waits. A canceled or failed frame poisons the session, and the driver drops both halves instead of reusing a consumed nonce or partial frame. A write or command-queue wait expires after 30 seconds; absence of a valid inbound frame expires the session after 90 seconds. A rejected duplicate never refreshes the admitted session's heartbeat, and an old disconnect cannot remove a replacement session.
+
+Directed protocol delivery retains at most 64 messages globally and eight per peer, including the active queue-admission future, with one active send per peer to preserve FIFO order. Both protocol and peer byte reservations remain owned until admission or rejection. Per-peer overflow is an explicit local rejection that releases reservations; the shared dispatcher continues handling independent peers. At the global cap it stops consuming component outbound messages until capacity returns while continuing commands, completions and heartbeat work. Full inbound protocol-handler queues also reject promptly. Queue admission is not a wire acknowledgment; native sync and pending-action rebroadcast retain responsibility for their existing retries. These scheduling bounds change no message bytes, cryptographic parameters, consensus rules or proof acceptance, and do not prove network convergence.
 
 Native sync preserves the legacy postcard enum bytes for ordinals 0 through 3. The active exact locator and action-body carrier occupies ordinals 4 through 7: `AnnounceLocator`, `ResponseLocators`, `BlockBodyRequest`, and `BlockBodyChunk`. The incompatible stored-metadata-record fallback variants `RequestBlockChunk` and `BlockChunk` occupy ordinals 8 and 9 but reject in the raw tag prefilter before postcard can allocate any length-bearing field. Ordinal 10 `AnnounceTip` is active only as a bounded, unverified height/hash hint: it may close the mining gate and schedule an ordinary request, but it cannot import a block, prove a tip, open or resolve the gate, or count as canonical progress. This is an append-only extension, not capability negotiation; large-block interoperability requires both peers to support the exact locator/action-body carrier.
 
 Large blocks are announced or returned as exact locators and their canonical action bodies are requested one at a time by block hash. The locator binds the active schema, chain, rules, height, block and parent identities, cumulative work, exact body length, body hash, and derived bounded chunk count. Every non-final `BlockBodyChunk` fills the fixed chunk cap and the final chunk equals the exact remainder; peer/global reassembly counts, bytes, idle lifetime, and absolute lifetime are capped before retention. Completion requires the exact accumulated length and body hash, bounded full-consumption decode, canonical re-encoding, and equality with the locator before the block reaches the existing authorized import path. The retired metadata-record chunk model remains useful conditional analysis, but ordinals 8 and 9 are deliberately unreachable and provide no production validity or availability path.
 
-A mixed-size response keeps the maximal contiguous small-block prefix that fits the existing body-byte and encrypted-frame limits. A later large body does not force that prefix through the rate-limited single-body carrier. When the first requested body is large, the response still contains exactly one locator. Body verification, request authorization and sender rate limits are unchanged.
+An unsolicited inline block announcement is capped at 256 KiB. A requested historical response takes the longest contiguous prefix that fits both the 8 MiB sum of canonical body sizes and the 8 MiB encrypted-frame budget, even when individual blocks exceed 256 KiB. When the first body alone exceeds either budget the sender returns exactly one locator. A later oversized body waits for the next request. This uses the existing wire messages, body verification, request authorization and sender rate limits.
+
+After full startup replay, the node seeds its in-memory ASERT difficulty cache from the validated canonical snapshot. It binds the most recent 256 eligible parents to the exact activation anchor and its parent. This covers the retained tip and the predecessor needed for direct announcements. A separate cache retains up to 4,096 completed entries at heights divisible by 128. A historical request within this coverage can follow at most 127 parent links to a cached hash or the activation anchor. Completed lookups maintain both caches as the chain grows. Stored-branch adoption compares the selected projections with the entire streaming replay input. After successful durable commit, readback and publication checks, the node replaces both caches and clears partial walks. A walk already in flight cannot write into the replacement cache. Each hit requires the exact parent projection and rereads both anchor rows. For stored rows visited during ASERT resolution the node recomputes the header hash and checks the seal. Canonical difficulty checks also verify the parent and anchor height indexes. An uncached branch walks its own ancestry in bounded steps. Restart discards the old caches and any partial walks.
+
+Historical action chunks sample storage health and canonical membership before validation and again after constructing the response. A separate publication lock protects each sample. Fork writers keep the existing block-store mutex through validation and replay but take the publication lock only for the write and durability barrier. Canonical writers hold it through commit, durability, readback and in-memory publication. If durability, post-commit readback or generation checks fail, they mark storage unhealthy before releasing the publication lock or either writer mutex. Each chunk sample waits up to one second for the lock. A timeout yields an error without data. The lock budget and ancestry budget leave disk I/O, scheduling and the cost of body validation outside their bounds.
+
+Periodic retries and repeated hints check for an unanswered ordinary range request before renewing a peer's unverified target. Only the exact peer, height and hash with an outstanding in-flight request older than its lease can expire this way. Pending body transfers, imports, recovery pages and locally deferred requests retain their existing ownership. Expiry keeps mining closed while the node awaits fresh sync evidence. The highest recently announced height is diagnostic only.
 
 A valid authorized locator response that arrives while the local peer body queue is busy, or while bounded queue capacity is exhausted, is deferred through the existing retry path. Locator identity, shape, order, count and advertised-tip validation still runs first. Local backpressure does not classify an honest peer as malformed or evict its unresolved target; malformed responses retain their terminal rejection behavior.
 
@@ -1119,11 +1279,6 @@ orphaned; release alone does not prove cross-chain swap safety. No HTLC claim
 upper deadline is added, so the existing claim/refund race after timeout remains.
 
 Source capability and registry checks require the exact qualified tuple.
-The wire digest identifies the relation accepted by nodes. The source digest
-records the actual proof sources and workspace lockfile. A dependency update
-can retain an existing wire identity only through an exact source fingerprint
-in the compatibility table, after verifying the dependency closure and
-qualifying the updated build. An unlisted fingerprint retains its own identity.
 Historical 77-word and v3/q58 descriptions, measured predecessor proof bytes
 and retained PR205/G1–G8 receipts keep their original identities. The compact
 v4 proof measurements above do not replace its changed mathematical/source
@@ -1159,6 +1314,15 @@ pending-state codec require the corresponding fresh launch identity/state;
 old roots and proof artifacts cannot be reinterpreted under it. See
 [external mining pool interfaces](docs/POOL_INTERFACES.md) for the contract,
 reorg/accounting boundary and separate single-key operator-tool scope.
+
+Solo miners can provision a height-indexed file of public payout addresses.
+The full wallet derives independent spending, viewing, encryption and diversifier
+keys from its existing secret material, the chain ID and the candidate block
+height. Each child uses address index zero. Mining nodes select the address
+while building a template. The wallet rediscovers it from the public reward
+opening at its original height and uses the same child for its nullifier and
+spend. The schedule is operator-private association data. Blocks use the
+existing reward format, maturity queue and spending proof.
 
 The width-16 candidate compressor uses the separate `COMPFF01` compression
 identity and returns `P(left || right || domain || COMPFF01)[i] + left[i]`
@@ -1223,6 +1387,21 @@ Stateful test verifiers keep the sequential default. Single-CPU hosts or pool
 initialization failure retain the legacy per-caller sequential fallback, not a
 claimed global worker bound. Proof bytes and verifier equations are unchanged.
 
+The v0.11.8 pre-mainnet launch verifier uses the same pool for windows of
+two to four private spends against one immutable set of canonical parent
+references. It joins the window before applying any result. Single leaves,
+mixed groups, assets and nested calls retain sequential verification. Only
+the digest of embedded HTLC relation sources is initialized once per process.
+Network identity, proof authority, reference checks and lifetimes are still
+evaluated for the selected chain and height.
+
+Native CPU mining records completed SHA-256d nonce trials once per batch.
+Workers share one elapsed clock while at least one worker is active. The
+current session keeps 60 one-second buckets. Stopping or replacing workers
+ends the session and advances a generation number. A late batch can still
+increase the process total, but it cannot enter a replacement session.
+Reading the mining RPC never starts a measurement or clears a bucket.
+
 RP05 CI now separates a source-only guard, bounded incremental theorem
 compilation/body audits, and scheduled/manual cold project replay. Supplemental
 roots preserve the four reviewed endpoint statements. The
@@ -1268,7 +1447,7 @@ the framed six-limb BLAKE2b ciphertext commitment.
 * The native admission cap for shielded transfer payloads is pegged to the exact live `tx_leaf` artifact envelope, while the inner embedded STARK proof remains separately capped at `512KiB`. Inline transfer ciphertexts now also pass a Lean/vector-bound resource projection before per-ciphertext hashing/materialization: route payload bytes, proof-plus-ciphertext decoded bytes, ciphertext count, max ciphertext bytes, aggregate ciphertext bytes, and work units are checked through the reusable bounded-request table at submit-action construction and transfer payload validation.
 * Native shielded-transfer state admission is Lean-conformance-checked after decoded payload validation: anchors must be known, nullifiers must not be zero/spent/duplicate/pending under the relevant mempool or block state, output commitments must be nonzero, and enabled stablecoin payloads must have the exact binding present in native authorization state. The compatibility sidecar table additionally requires staged ciphertext sizes to match action metadata, but active native V2 rejects the sidecar route before that table can authorize mempool or block use. The nullifier state summary is now also derived from concrete spent/pending/action nullifier rows in Lean-generated vectors for mempool staging and block import, so same-action, prior-pending, and prior-spent duplicate precedence is checked against the production helpers.
 * Native block-template action selection is Lean-conformance-checked before mining work is built: all candidate artifacts and all sidecar transfers are inactive under V2; only self-contained inline transfers can reach the template. The staged-sidecar eligibility table remains compatibility/research evidence and cannot override the V2 route gate.
-* Proof sidecars (`da_submitProofs`) remain optional off-chain proposer coordination only. They are not part of consensus validity on the product path. The DA staging RPC (`da_submitCiphertexts`, `da_submitProofs`) is unsafe-only and must stay on a trusted local/proposer control plane behind `--rpc-methods=unsafe`; it is not a public submission surface. Topology/debug RPCs (`system_peers`, `hegemon_peerList`, `hegemon_peerGraph`) follow the same unsafe-only operator-plane rule, and safe `hegemon_nodeConfig` redacts local paths, listen addresses, bootstrap nodes, PQ verbosity, and peer limits. Persisted staged ciphertexts are proposer-local cache entries, not consensus state: restart reload derives availability only from hash-bound raw ciphertext bytes and drops malformed, oversized, hash-mismatched, or over-capacity cache entries through a Lean-conformance-checked admission table, so wallets/provers must still be ready to restage. Persisted staged proofs are also proposer-local cache entries: restart reload restores only well-formed 64-byte binding-hash keys with nonempty, in-budget proof bytes and drops malformed, empty, oversized, over-count, or over-byte cache entries through a separate Lean-conformance-checked admission table. When a sidecar transfer embeds a staged proof into the pending action path, native submission rechecks that the staged bytes still match the validated proof bytes and removes the consumed proof sidecar in the same sled transaction that inserts the pending action. Native RPC admission is represented in Lean: generated vectors check safe/unsafe/auto method policy, unsafe-method gating and listing, timestamp ranges, byte parser caps, the 8 MiB HTTP body cap, the 8-request in-flight concurrency cap, and JSON-RPC batch caps against the production native RPC helpers and handler. Native pending-action and staged-proof byte budgets are represented in Lean: generated vectors check exact-limit acceptance, over-limit rejection, replacement of an existing staged proof, and saturating arithmetic edge cases against the production resource-budget helpers. Native sidecar upload admission is represented separately in Lean: generated vectors check ciphertext/proof request-count caps, strict DA upload request shape for representative raw JSON bytes, staged sidecar capacity with replacement semantics, proof binding-hash metadata, empty proof rejection, exact proof-cap acceptance, and oversized decoded proof rejection against the production DA staging helpers. The live staging RPCs preflight every item in a ciphertext/proof upload batch and persist accepted rows with one sled transaction before publishing the staged map after the durability barrier, so mixed valid/invalid batches cannot leave hidden storage rows. The pre-heavy-work resource-bound surface now composes accepted resource-budget, RPC admission, sidecar upload, mineable-action admission, action-request projection, transfer-payload admission, candidate-artifact admission, tx-leaf artifact parser/resource facts, and receipt-root schedule/resource facts into one Lean package, so pending-action/staged-proof byte caps, RPC row/batch/byte caps, strict submit-action JSON/kernel-envelope/route/nullifier/public-args/exact-payload predicates, strict DA upload request-shape predicates, sidecar proof preconditions, mineable-action preconditions, transfer proof/ciphertext caps, recursive artifact proof caps, tx-leaf byte-shape plus raw/decoded/item/proof/aggregate/work request bounds, and receipt-root nonzero-leaf, exact leaf/fold schedule, raw/decoded/item/max-item/aggregate/work request bounds are reviewed together before expensive proof, recursive verification, receipt-root folding, or block-template work. Candidate-artifact validation now also projects declared bytes, proof bytes, receipt bytes, recursive proof bytes, tx count, and DA chunks into the reusable bounded-request caps before accepting an artifact. The generic bounded-request table separately proves raw-byte, decoded-byte, item-count, per-item, aggregate-byte, and work-unit caps with deterministic rejection precedence; formal-core checks generated bounded-request vectors against production `evaluate_native_bounded_request_admission`, and native block-action decode, native sync response-count admission, tx-leaf artifact resource projection, receipt-root artifact resource projection, and candidate-artifact resource projection are concrete low-cost consumers of the table. Parser correctness, remaining per-family production bindings, and benchmark caps remain explicit theorem assumptions. Native staged-ciphertext reload is represented separately in Lean: generated vectors check key-shape, ciphertext byte-cap, ciphertext-hash equality, capacity, and drop precedence against the startup reload helper. Native staged-proof reload is represented separately in Lean: generated vectors check proof key-shape, nonempty proof bytes, proof byte-cap, staged proof count capacity, aggregate proof byte capacity, and drop precedence against the startup reload helper.
+* Proof sidecars (`da_submitProofs`) remain optional off-chain proposer coordination only. They are not part of consensus validity on the product path. The DA staging RPC (`da_submitCiphertexts`, `da_submitProofs`) is unsafe-only and must stay on a trusted local/proposer control plane behind `--rpc-methods=unsafe`; it is not a public submission surface. Topology/debug RPCs (`system_peers`, `hegemon_peerList`, `hegemon_peerGraph`) follow the same unsafe-only operator-plane rule, and safe `hegemon_nodeConfig` redacts local paths, listen addresses, bootstrap nodes, PQ verbosity, and peer limits. Persisted staged ciphertexts are proposer-local cache entries, not consensus state: restart reload derives availability only from hash-bound raw ciphertext bytes and drops malformed, oversized, hash-mismatched, or over-capacity cache entries through a Lean-conformance-checked admission table, so wallets/provers must still be ready to restage. Persisted staged proofs are also proposer-local cache entries: restart reload restores only well-formed 64-byte binding-hash keys with nonempty, in-budget proof bytes and drops malformed, empty, oversized, over-count, or over-byte cache entries through a separate Lean-conformance-checked admission table. When a sidecar transfer embeds a staged proof into the pending action path, native submission rechecks that the staged bytes still match the validated proof bytes and removes the consumed proof sidecar in the same sled transaction that inserts the pending action. Native RPC admission is represented in Lean: generated vectors check safe/pool/unsafe/public-submit and auto/default method policy, registered/capability-aware method gating and listing, timestamp ranges, byte parser caps, the 8 MiB normal HTTP body cap, existing 8-request listener cap, separate bounded public workers, and JSON-RPC batch caps against the production native RPC helpers and handler. Native pending-action and staged-proof byte budgets are represented in Lean: generated vectors check exact-limit acceptance, over-limit rejection, replacement of an existing staged proof, and saturating arithmetic edge cases against the production resource-budget helpers. Native sidecar upload admission is represented separately in Lean: generated vectors check ciphertext/proof request-count caps, strict DA upload request shape for representative raw JSON bytes, staged sidecar capacity with replacement semantics, proof binding-hash metadata, empty proof rejection, exact proof-cap acceptance, and oversized decoded proof rejection against the production DA staging helpers. The live staging RPCs preflight every item in a ciphertext/proof upload batch and persist accepted rows with one sled transaction before publishing the staged map after the durability barrier, so mixed valid/invalid batches cannot leave hidden storage rows. The pre-heavy-work resource-bound surface now composes accepted resource-budget, RPC admission, sidecar upload, mineable-action admission, action-request projection, transfer-payload admission, candidate-artifact admission, tx-leaf artifact parser/resource facts, and receipt-root schedule/resource facts into one Lean package, so pending-action/staged-proof byte caps, RPC row/batch/byte caps, strict submit-action JSON/kernel-envelope/route/nullifier/public-args/exact-payload predicates, strict DA upload request-shape predicates, sidecar proof preconditions, mineable-action preconditions, transfer proof/ciphertext caps, recursive artifact proof caps, tx-leaf byte-shape plus raw/decoded/item/proof/aggregate/work request bounds, and receipt-root nonzero-leaf, exact leaf/fold schedule, raw/decoded/item/max-item/aggregate/work request bounds are reviewed together before expensive proof, recursive verification, receipt-root folding, or block-template work. Candidate-artifact validation now also projects declared bytes, proof bytes, receipt bytes, recursive proof bytes, tx count, and DA chunks into the reusable bounded-request caps before accepting an artifact. The generic bounded-request table separately proves raw-byte, decoded-byte, item-count, per-item, aggregate-byte, and work-unit caps with deterministic rejection precedence; formal-core checks generated bounded-request vectors against production `evaluate_native_bounded_request_admission`, and native block-action decode, native sync response-count admission, tx-leaf artifact resource projection, receipt-root artifact resource projection, and candidate-artifact resource projection are concrete low-cost consumers of the table. Parser correctness, remaining per-family production bindings, and benchmark caps remain explicit theorem assumptions. Native staged-ciphertext reload is represented separately in Lean: generated vectors check key-shape, ciphertext byte-cap, ciphertext-hash equality, capacity, and drop precedence against the startup reload helper. Native staged-proof reload is represented separately in Lean: generated vectors check proof key-shape, nonempty proof bytes, proof byte-cap, staged proof count capacity, aggregate proof byte capacity, and drop precedence against the startup reload helper.
 
 The native node enforces the same proof contract at import. `node/src/native` rebuilds the consensus transaction stream from the ordered shielded actions, applies the next-height manifest policy before artifact decoding, verifies every authorized native `tx_leaf` artifact through `consensus::proof::ParallelProofVerifier`, checks the resulting DA and state transition, and rejects placeholder or malformed proof bytes before mutating sled state. The production manifest authorizes no historical recursive artifact; the retained compatibility verifier is reachable only under an explicit bounded manifest range. Native PoW fork choice is cumulative-work based: side branches are persisted by hash, and when a higher-work branch wins the node replays that branch from genesis to rebuild canonical height, commitment, nullifier, ciphertext, and mempool indexes. On startup, the node validates persisted canonical block indexes through a Lean-conformance-checked admission helper before trusting them: the `best` record must match the hash-addressed block record, the reconstructed canonical chain must start from the computed genesis, canonical heights/chain id/rules hash/work hash and height indexes must match exactly, malformed or extra height keys reject, and missing legacy genesis markers are repaired only after the chain/index binding succeeds. It then validates persisted canonical commitment/nullifier state through a separate Lean-conformance-checked helper before trusting it: malformed nullifier keys or markers reject, commitment keys/values and indexes must be exact, and loaded roots must match the persisted best header. Reorganization and startup canonical-index repair compute the full canonical index rebuild plan before installing replacement canonical sled indexes, and startup repair first replays the canonical chain and compares replayed best metadata, commitment tree, nullifier set, and bridge replay set against loaded state, so semantic rebuild failures do not erase the prior canonical height, commitment, nullifier, bridge-replay, or ciphertext indexes. Canonical reorg pending resurrection now rebuilds the pending set by semantically re-admitting existing pending actions first and then orphaned old-chain actions against the rebuilt canonical state, so duplicate orphaned nullifiers, unauthorized proof bindings, and resource-budget overflows are quarantined before the pending-action tree is persisted or the reorganized state is published. Successful canonical reorgs require every winning-suffix block record to be exact and durable before the canonical transaction. `CanonicalSuffixReorgCommit` then declares `block_record_writes = 0` and replaces only the height/canonical-state/pending indexes and best pointer before publishing the reorganized in-memory state; it never rewrites the pre-stored block records. Startup canonical-index repair removes stale canonical commitment/nullifier/bridge replay/ciphertext index/archive rows and installs the rebuilt rows in one sled transaction before open returns. Peer pending-action ingress rejects a truncated, inactive, or unknown route from the fixed 56-byte active-V3 SCALE prefix before any length-bearing vector decode, and only the inline-transfer route can reserve proof admission capacity. Persisted pending actions have a second startup admission layer after canonical state, bridge replay, staged ciphertext, and staged proof reload: the node rejects timestamp-bearing legacy rows and active-V3 semantic duplicates, then rebuilds the in-memory mempool by re-running proof-version, semantic route/payload/transfer-state, and resource checks against already accepted pending actions before `RwLock::new`, so inactive proof bindings, stale anchors, duplicate pending nullifiers, disabled inbound bridge receipts, missing sidecar ciphertexts, and resource-budget overflow are quarantined and removed from the pending-action tree before state publication; corrupt storage rows and hash mismatches still abort startup. Shielded coinbase is an explicit native action; if present, its amount must equal the block subsidy plus included transfer fees, and its commitment is appended to the same shielded tree as normal outputs. When local mining is configured with `HEGEMON_MINER_ADDRESS`, native work-template construction synthesizes that shielded coinbase before root preview, supply advancement, bridge-message extraction, or header preimage hashing; manually staged coinbase recipients are ignored on that local auto-reward path so they cannot redirect the configured miner reward. The executable subsidy schedule is Lean-conformance-checked against the release helper: `499429223` initial base units, `2102400`-block halving intervals under the current 60-second target, capped halving epoch, zero-height no-op, and permanent subsidy extinction after the capped shift. If a native block omits that action, no spendable supply is minted and `supply_digest` does not advance for the missing reward. Native block production, announced-block validation, and replay all use checked supply advancement and reject overflow instead of saturating the digest. Mining work-template construction also uses checked supply advancement: if pending actions would overflow the next supply digest, the template resets to an empty parent-root header before kernel-root, message-root, or pre-header construction. Native replay must turn failed expected-supply reconstruction into `SupplyDeltaInvalid` before block commitment admission, and generic PoW block application must compare checked expected supply against `block.header.supply_digest` before PoW admission, proof verification, or node insertion. Ordered action-stream planning is Lean-conformance-checked before memory replay, pending-action planning, or canonical-index rebuild can mutate state, so cross-action nullifier duplicates, inbound replay-key reuse, ciphertext/commitment count mismatches, and cumulative commitment-index overflow reject before roots or sled indexes are derived. The companion action-plan application gate is also Lean-conformance-checked: preview, memory apply, materialized planning, and canonical-index rebuild must reject missing or extra planned starts, planned-start drift from the current leaf cursor, and u64 commitment-index overflow before appending commitments, deriving roots, or deriving canonical index rows. Memory apply builds the next commitment tree on a clone and swaps it into live state only after the whole planned commitment batch appends successfully, so near-full-tree overflow cannot publish partial commitment-tree, nullifier, staged-marker, replay, or pending-action mutations. Decoded block-action validation is also Lean-conformance-checked as a composition layer: action hash/count admission, exact active-V3 decode and semantic duplicate rejection, route/scope admission, payload success, bridge replay duplicate checks, transfer ordering, and transfer state admission must accept in that order before decoded actions can be persisted or mutate state. Block-action decode now first applies a cheap byte budget for declared/payload action counts, per-action payload bytes, aggregate overflow, and aggregate action bytes, so malformed imported/replayed/synced blocks cannot reach action allocation or SCALE action decode over the configured caps. The composed replay order is Lean-conformance-checked as a block replay refinement, and the same production helper is called by mined-block import, announced-block import, and explicit-chain canonical branch replay. That helper, the memory planner, block artifact verification, and canonical-index rebuild now materialize inline/sidecar ciphertext bytes first; sidecar materialization checks presence, size cap, declared size, and ciphertext-hash binding before action-stream ciphertext counts, artifact tx construction, or canonical ciphertext rows are derived. The replay conformance vectors now include a Lean-generated transition trace, and Rust compares it against the production helper's traced stage sequence instead of checking only the final output. Lean also models a decoded-native-block projection surface that maps decoded carried supply, leaf cursor, nullifier state, bridge replay state, action rows, and commitment flags into the same projected replay theorem before inheriting supply equality, leaf-cursor equality, commitment-plan preconditions, nullifier uniqueness, and bridge replay-key uniqueness. The modeled raw ledger/tree projection now also maps decoded tree-transition inputs into accepted ledger/tree replay, inheriting commitment-root progression plus those same ledger replay facts. Lean now packages canonical publication as a separate refinement surface: accepted block-index reload, canonical-state reload, canonical reorg-chain admission, atomic commit-manifest admission, storage durability admission, and raw ledger/tree replay together imply the published canonical state carries replayed supply, leaf-cursor, commitment-root, nullifier, and bridge-replay uniqueness facts. The pending-action byte publication package composes accepted exact pending-action decode, accepted block-action decode, pending reload key/hash checks, action-hash admission, action wire-replay projection, and raw canonical publication, so the byte-admission surface carries exact parser, reload, action-hash, wire projection, replayed supply, leaf-cursor, commitment-root, nullifier, and bridge-replay facts together. Its tx-leaf theorem composes the same package with accepted native tx-leaf/canonical statement artifact facts, so byte admission, replay/publication, and statement/proof artifact binding are available as one Lean surface. The bridge and raw-ingress sidecar proof surfaces now compose accepted bridge amount/replay facts and accepted action-request/pending/staged sidecar predicates with that projected and raw-decoded projected replay theorem, so those packages inherit replayed supply equality, leaf-cursor equality, carried-state preconditions, canonical commitment-plan preconditions, final nullifier uniqueness, and final bridge replay-key uniqueness. The bridge mint/replay package now also carries accepted raw-ingress sidecar materialization, DA-root binding, semantic DA-root sourcing, wire-replay preconditions, and wire action-count equality; parser-internal arbitrary byte-decoder equivalence remains separate. Announced-block import now checks the decoded action root immediately after block-action decoding, then runs that replay/accounting/commitment gate before deeper payload and artifact validation so a forged body commitment cannot be masked by a malformed action payload; if the announced block wins fork choice, it enters the canonical branch through the atomic explicit-chain reorg commit instead of a separate pre-reorg block-record write. Nonwinning announced side branches persist through `persist_noncanonical_block_record`, and a reload regression checks that those block records remain hash-addressable after reopen without replacing canonical height indexes. Canonical branch replay now revalidates historical block metadata, checks decoded action roots before payload materialization, and re-runs native block-artifact verification before applying action effects, so durable historical side branches cannot be canonicalized as a proof cache. Mined-block import verifies final PoW metadata before the atomic mined-block sled commit, state publication, or broadcast, and commits the block record, height index, best pointer, canonical state/replay/ciphertext indexes, pending-action removals, and staged sidecar marker removals in one sled transaction before publishing the next in-memory state. The storage-durability admission slice adds an explicit `db.flush()` barrier after mined commits, winning reorg commits, startup canonical-index repair commits, nonwinning side-branch block-record writes, pending-action staging writes, DA sidecar staging writes, startup staged-sidecar cleanup and startup pending-action quarantine cleanup, and genesis bootstrap/marker-repair writes; Lean-generated vectors check the barrier's admission table, and blueprint bindings require those paths to propagate the barrier before publication, success, or open completion. The atomic commit-manifest admission slice separately checks that mined commits, winning reorg commits, startup canonical-index repair commits, and nonwinning side-branch block-record writes declare the expected row-family write, clear, and removal counts before record persistence or sled transaction execution. This prevents an invalid local seal, failed local mined-block commit, failed winning canonical reorg commit, failed nonwinning side-branch record persist, failed pending-action or sidecar stage, failed durability flush, failed historical replay artifact verification, failed ciphertext materialization, failed in-memory commitment batch application, or failed startup canonical-index repair plan from leaving partial in-memory commitment/nullifier/supply effects behind; sled transaction implementation correctness, operating-system fsync semantics, disk firmware behavior, and crash-consistency below sled remain separate assumptions. The formal-core blueprint gate now checks 223 declared implementation bindings across the critical no-counterfeiting, bridge witness, resource/sidecar, proof-admission, network, consensus-import, and native-node wiring paths, including generic PoW admission/miner-identity/supply-claim binding, consensus version-policy import gating, active P2P secure-channel key-schedule/frame protection, transaction statement-hash receipt derivation, transaction proof-wrapper admission, transaction proof-statement binding, pending-action key/hash reload plus startup/reorg semantic re-admission/quarantine and semantic duplicate rejection, live submit action-request projection/revalidation, staged-sidecar reload and cleanup, native codec admission, native bounded-request admission, native action-request projection admission, native sync canonical row body/action-root materialization, native sync bounded-request response-count admission, native bridge-message extraction, native action-state/stream effect planning, native action-plan application admission, native wire-replay projection admission, native supply advancement, coinbase, action-scope, block-action-ordering, payload, and transfer-state admission, block-action validation, block-artifact binding/replay verification, bridge witness backscan/export admission, RPC unsafe-method/timestamp/block-row/wallet-archive/mining-thread/sync/mineable-action admission with dead-filter and non-preserving-map rejection, resource-budget and sidecar-upload admission before mempool/DA staging mutations, bridge long-range proof-shape acceptance, proof-policy/native tx-leaf/receipt-root/recursive-block admission, consensus statement-anchor admission, and block-tree transition, block replay refinement, nonwinning side-branch persistence, mined-work/PoW mutation and atomic mined-block commit ordering, native storage-durability barrier propagation, native atomic commit manifest admission, canonical-index rebuild planning, atomic canonical reorg commit ordering, startup reload/publication propagation, startup canonical-index repair commit wiring, RISC Zero inbound verifier propagation, and inbound bridge receipt-output admission propagation, verified inbound bridge receipt mint/replay policy gating, commitment-tree append certificate replay, Lean-vector-checked commitment-tree append mutation, and accepted raw-ingress append-publication packaging through the executable action-plan row-start model. It also enforces 150 call-order constraints covering 367 edges, 173 result obligations, and 135 dominance constraints covering 334 dominance edges, including checked statement-hash derivation before tx receipt construction, exact native decode before sync/block-action semantic validation or mutation, materialized ciphertext planning before replay/memory effects, replay-before-payload/artifact/persistence/publication/reorg, consensus version policy before proof verification or fork/vote mutation, generic PoW admission/supply/miner checks before proof verification and node insertion, proof-policy-before-backend verification work, secure-channel derivation before active P2P encrypted frame use, resource/sidecar admission before mempool/DA tree writes and staged map publication, bridge-message extraction before message-root/witness/backscan work, bridge witness export admission before witness-output/proof construction, sync response count before block sorting, canonical sync block materialization and action-root verification before response rows, strict submit-action request projection before submit-action staging, RPC unsafe-method classification before submit-action staging, RPC mining-thread parsing before start-mining, timestamp metadata loading before timestamp rows, block-row materialization before chain RPC rows, wallet archive row decoding before wallet RPC rows, RPC byte parsing before DA staging, mineable selection and header-MMR history loading before work construction, old canonical chain loading before reorg replay/orphan recovery/commit/publication, reorg pending semantic re-admission before reorg persistence/publication, PoW-before-mined-commit/publication/broadcast, atomic commit-before-publication, storage flush-before-publication/success, rebuild-plan-before-reorg/repair commits, and reorg commit-before-publish. The ordered action stream must accept before supply advancement, and the resulting expected supply must match the block commitment admission before replay can be treated as valid. The consensus supply invariant is the replay rule itself: every accepted header claim must equal `parent_digest + minted + fees - burns` under checked 128-bit arithmetic, so forged supply claims are rejected before the block can extend the accepted PoW chain.
 * Import verifies every ordered native `tx_leaf` against the block’s canonical statement, state roots, kernel roots, `nullifier_root`, and `da_root` derived from the block body and parent state. New blocks reject `proven_batch`, `block_artifact`, and legacy commitment-proof payloads; historical recursive payloads are accepted only through compatibility replay.
@@ -1380,21 +1559,38 @@ The PoW fork mirrors conventional PoW mechanics so operators can reason about li
   body malleability. Exact legacy unsigned/signed V1 and unreleased identity-bearing V2 metadata grammars are decoded only far enough
   to return an actionable fresh-genesis rejection and are never upgraded into active metadata. Generic consensus/P2P identities remain
   separate from this native active-V2 rule.
-* Difficulty retargeting is deterministic: after the genesis-anchored launch window, every `RETARGET_WINDOW = 10` blocks the chain recomputes the target from the window's
-  timestamps, clamping swings to ×¼…×4 and aiming for a `TARGET_BLOCK_INTERVAL = 60 s` (1 minute). The first boundary inherits the launch bits instead of treating the fixed genesis timestamp as a mined timing sample. Honest nodes reject any block whose
-  `pow_bits` diverges from this schedule, which makes retarget spoofing impossible even across deep reorgs. Blocks between
-  retarget boundaries MUST inherit the parent’s `pow_bits` verbatim and the retarget math uses the clamped timespan so outlier
-  timestamps cannot skew difficulty even after a reorg. The retarget boundary schedule and compact re-encoding step are Lean-conformance-checked so retarget outputs cannot drift through skipped history, target truncation, or zero-target edge cases. The native verifier also requires the compact difficulty bits
-  embedded in a PoW seal to equal the locally computed schedule exactly and checks work against that schedule target, not an attacker-supplied near match. The native node treats `NATIVE_DEV_POW_BITS` as the calibrated launch/genesis difficulty only: work templates, locally mined imports, announced blocks, replay, and sync validation compute the expected child bits from stored parent history before accepting or extending a chain.
+* Difficulty is selected by a source-owned chain/height schedule. Release v0.11.4
+  schedules the live pre-mainnet upgrade at H18,660; historical and
+  unscheduled networks retain `RETARGET_WINDOW = 10`, the first-boundary launch
+  exception and the ×¼…×4 legacy adjustment. Once an activation height H is
+  reached for the existing pre-mainnet chain ID, native V2 headers use ASERT
+  every block with a 60-second interval and one-hour half-life. The fixed
+  reference target and height are those of H−1 on the relevant branch; its
+  parent's timestamp (H−2) is the time origin. The candidate block timestamp
+  does not determine its own target. Full nodes require exact expected bits and
+  height-specific header rules in mining, import, sync, restart and reorgs.
+  Genesis manifest, chain ID, wallet pins, transaction proofs and reward rules
+  stay unchanged. A bounded, process-local ancestry cache accelerates sequential
+  lookups without persisting a new trust anchor. Cold lookups advance at most
+  128 links per call and resume through bounded local scheduling state;
+  deferred announcements release their import slot and rejoin the fair queue.
+  This does not impose a consensus history cutoff. Standard ASERT does not ease
+  the target during a blockless gap. The `asert-rehearsal` build feature activates
+  only the legacy development identity at height 20 and never pre-mainnet.
+  See [the ASERT upgrade specification](docs/consensus/ASERT_UPGRADE.md) for exact
+  arithmetic, qualification commands and the separate activation decision.
 * A PoW block may carry one shielded coinbase action, and if present it must be the final action; omitting it deliberately forfeits
   subsidy and fees. Multiple, first, or middle coinbases reject before proof/DA work. The coinbase spells out how many native units
   were minted and how many fees were aggregated. Consensus enforces
-  `minted ≤ R(height)` where `R()` starts at the `TOKENOMICS_CALCULATION.md` initial subsidy and halves every 4-year epoch
-  (`2_102_400` one-minute blocks; height 0 mints nothing).
+  `minted ≤ R(height)` under the selected epoch-budget schedule in `consensus/src/reward.rs`.
+  The initial subsidy is 5 HGN, epochs contain 2,100,000 blocks, and integer prefix differences distribute each
+  epoch's remaining-budget allocation exactly; height 0 mints nothing. The 60-second target does not make epochs timestamp-selected.
   Shielded transfer `fee` values are interpreted as optional miner tips, so `fee = 0` remains valid and any provided tip is paid
   to the miner through the shielded coinbase note rather than a transparent balance credit. Nodes update the running
   `supply_digest = parent_digest + minted + fees − burns` inside a 128-bit little-endian counter that
-  rejects underflows/overflows and compare it against the header before accepting the block. The Lean supply-chain invariant
+  rejects underflows/overflows and compare it against the header before accepting the block. For current native HGN,
+  the counter adds subsidy plus recycled fees when coinbase is present and is unchanged without it; there is no
+  separate native burn action. It is gross accounting, not circulating supply or a value capped at 21M. The Lean supply-chain invariant
   models those accepted header claims as an ordered replay, proves counterfeit claimed supply cannot validate against the executable
   deltas, and now connects accepted native transaction-chain deltas and canonical no-theft/public-field boundary facts to claimed-supply steps under an explicit fee/native-delta binding. It exports examples checked against the production PoW supply transition helper. Coinbase metadata that omits the
   balance tag or references an out-of-bounds transaction index fails validation.
@@ -1420,7 +1616,7 @@ The PoW fork mirrors conventional PoW mechanics so operators can reason about li
 
 No transparent outputs; everything is in this one PQ pool from day 1.
 
-Native RPC endpoints expose that state machine so operators can monitor the same fields remotely. `/health`, `hegemon_consensusStatus`, and the compatibility `chain_*`/`system_*` methods report hash rate, mempool depth, stale share rate, best height, and compact difficulty values. Per `TOKENOMICS_CALCULATION.md`, the initial block reward is ~4.98 HEG (derived from the 60-second block time), and epochs last 4 years (~2.1M blocks). Blocks with an explicit shielded coinbase update the header’s `supply_digest`; empty/no-reward native blocks leave it unchanged. The quickstart playbook in [runbooks/miner_wallet_quickstart.md](runbooks/miner_wallet_quickstart.md) walks through querying those endpoints before wiring wallets to the node API. Proof verification is mandatory on production and development node imports; attempts to disable it are logged and ignored rather than changing block validity.
+Native RPC endpoints expose that state machine so operators can monitor the same fields remotely. `/health`, `hegemon_consensusStatus`, and the compatibility `chain_*`/`system_*` methods report hash rate, mempool depth, stale share rate, best height, and compact difficulty values. The current native schedule starts at 5 HGN per block and uses 2,100,000-block epoch budgets at the 60-second target; `TOKENOMICS_CALCULATION.md` distinguishes this implementation from the historical parameterized proposal. Blocks with an explicit shielded coinbase update the header’s `supply_digest`; empty/no-reward native blocks leave it unchanged. The quickstart playbook in [runbooks/miner_wallet_quickstart.md](runbooks/miner_wallet_quickstart.md) walks through querying those endpoints before wiring wallets to the node API. Proof verification is mandatory on production and development node imports; attempts to disable it are logged and ignored rather than changing block validity.
 
 ### 3.3 Shielded stablecoin issuance
 
@@ -1432,89 +1628,187 @@ Issuance and burn therefore stay shielded: the proof shows `inputs - outputs = i
 
 ## 4. Addresses and keys (PQ shielded-address model)
 
-We still want:
+A full wallet issues public destinations. A watch-only wallet can scan supported ciphertexts, but its viewing material cannot supply the seven spend-derived authorization words needed for a v5 address.
 
-* **Spending keys**
-* **Full viewing keys**
-* **Incoming-only viewing keys**
-* Public addresses derived from those.
+During PrivateSpend recovery, the full wallet derives trial decryption
+keys on first use within one live block or one source page. Workers
+share a bounded cache for the same immutable registry. Key reuse does
+not change the ordered selection of restore candidates. The root scanner
+retains up to 256 ML-KEM-1024 secret keys and their public recipient
+encodings. It still tries every remaining issued or restore index on
+a miss. A selected solo payout child uses a separate scanner for index
+zero. Both scanners zeroize retained keys when dropped, including on
+error. Nothing from this cache is saved or sent to a node. Each trial
+still uses ordinary decapsulation and authenticated decryption. Each
+match must pass the same recipient, authority and commitment checks.
 
 ### 4.1 Secret key hierarchy
 
 ```mermaid
 flowchart TD
-    ROOT[sk_root<br/>256-bit master secret]
-
-    ROOT -->|HKDF "spend"| SK_SPEND[sk_spend]
-    ROOT -->|HKDF "view"| SK_VIEW[sk_view]
-    ROOT -->|HKDF "enc"| SK_ENC[sk_enc]
-    ROOT -->|HKDF "derive"| SK_DERIVE[sk_derive]
-
-    VK_NF -->|H "nk"| NK[nk - Nullifier key]
-
-    subgraph Viewing Keys
-        IVK[Incoming VK<br/>sk_view + sk_enc]
-        FVK[Full VK<br/>IVK + vk_nf]
-    end
-
-    SK_VIEW --> IVK
-    SK_ENC --> IVK
-    SK_VIEW -->|H "view_nf"| VK_NF[vk_nf]
-    VK_NF --> FVK
-
-    SK_DERIVE --> ADDR[Diversified Addresses<br/>shca1...]
+    ROOT[256-bit wallet root] -->|spend| SPEND[Spend key]
+    ROOT -->|view| VIEW[View key]
+    ROOT -->|enc| ENC[Encryption seed]
+    ROOT -->|derive| DIV[Diversifier key]
+    VIEW --> IVK[Incoming viewing key]
+    ENC --> IVK
+    DIV --> IVK
+    IVK --> SCAN[Note scan keys]
+    SPEND --> AUTH[Full V8 authorization]
+    SPEND -->|Nullifier PRF output| FVK[Full viewing key]
+    IVK --> FVK
+    VIEW --> RECIP[Recipient words]
+    DIV -->|Indexed diversifier| RECIP
+    ENC --> KEM[ML-KEM-1024 public key]
+    DIV -->|Indexed diversifier| KEM
+    AUTH --> ADDR[Public v5 address]
+    RECIP --> ADDR
+    KEM --> ADDR
 ```
 
-Let's define base secret material:
-
-* `sk_root` – master secret for the wallet.
-* Derive sub-keys via KDFs:
-
-  * `sk_spend = H("spend" || sk_root)`
-  * `sk_view = H("view" || sk_root)`
-  * `sk_enc = H("enc" || sk_root)`
-
-From this we derive:
-
-* **Spending authorization material**:
-
-  * `sk_spend` remains in the wallet for authorization/signing and is never embedded in viewing keys.
-* **Nullifier key material**:
-
-  * `nk = H_f("nk" || sk_spend)` is derived in-circuit from spend key material.
-* **Viewing keys**:
-
-  * `vk_full`: includes enough to derive incoming/outgoing note info plus a spend-derived nullifier PRF output for spentness tracking.
-  * `vk_incoming`: only the KEM/AEAD decryption info and the ability to scan for your notes, not to reconstruct spends.
-
-Everything is done via hash-based PRFs / KDFs; no ECC.
+The wallet root yields four 32-byte subkeys using the SHA-256 counter expander with domain `wallet-hkdf` and labels `spend`, `view`, `enc` and `derive`. The spend key stays in the full wallet. An incoming viewing key contains the view key, encryption seed and diversifier key. A full viewing key adds metadata for supported spentness checks. Neither viewing key can authorize a spend or issue a payment address.
 
 ### 4.2 Address encoding
 
-A **shielded address** contains:
+The public codec accepts **v5 only**, with `CRYPTO_SUITE_ETA` (7) and full V8 authorization. The payload is 1,663 bytes in this order.
 
-* A version byte (for future evolution).
-* A **crypto suite** identifier (the note-encryption parameter set).
-* A **KEM public key** `pk_enc` (for ML-KEM).
-* An **address-id / diversifier** derived from `sk_view` via PRF.
+| Field | Bytes | Encoding |
+| --- | ---: | --- |
+| Version | 1 | 5 |
+| Crypto suite | 2 | 7, little-endian |
+| Diversifier index | 4 | Unsigned, little-endian |
+| `pk_recipient` | 32 | Four canonical field words |
+| `pk_auth` | 32 | First four authorization words |
+| `pk_auth_extension` | 24 | Final three authorization words |
+| `pk_enc` | 1,568 | ML-KEM-1024 public key |
 
-You can have multiple diversified addresses derived from the same underlying key material. Each address binds the crypto suite, ML-KEM public key, and recipient key derived from a diversifier index.
+The lowercase Bech32m encoding uses HRP `shca` and has exactly 2,672 characters including the separator and checksum. The decoder checks the entire string, version, suite, field encodings and ML-KEM key. The recipient and the four-word authorization prefix must each be nonzero. Older addresses cannot be upgraded by changing their prefix or padding their authorization data.
 
 ### 4.3 Wallet crate implementation
 
+The v0.12.3 wallet keeps one native inventory in the Rust store. The CLI
+and walletd share exact decimal JSON projections for amounts, note
+commitments and attempt status. The desktop keeps legacy spending separate
+and compares the wallet's native genesis and tip against the selected node
+before labeling a balance current. The local attempt ID, creation time,
+acknowledged transaction ID and canonical inclusion are distinct facts.
+
+The v0.12.3 native node's opt-in `--wallet-rpc` selects the existing
+public-submit policy with a loopback-only listener and no CORS. The local
+read budget is sized for catch-up. Submission quotas and proof admission
+remain bounded. Safe stays the default. There is no dynamic policy switch.
+
+The `private-spend send` command keeps one exclusive writer from unlock
+through acknowledgement and any requested inclusion wait. It checks
+discovery and network readiness before opening, selects ordinary HGN from
+the shared reservation-aware inventory and proves against one reference.
+A second sync precedes retention. Branch and expiry checks still apply to
+that original reference. The existing exposure transition precedes the
+only mutating RPC. Discovery, acknowledgement and canonical inclusion are
+separate observations. The wallet never retries the payment automatically.
+
+The encrypted V22 envelope leaves the positional V20/V21 payload intact.
+It records optional attempt times by matching ID, the original creation
+block for new keys, and a bounded interval to try during recovery. The
+persisted birthday alone grants no scan shortcut. A fresh
+creation handle can enter an exclusive first scan that omits historical
+key trials. The encrypted store remains at genesis until the linked
+history reaches the exact observed height and hash. Interruption leaves
+the genesis snapshot intact. A replacement branch discards the skipped
+prefix and restarts ownership checks. A regular handle always checks
+ownership, including after rollback or reopening. All
+blocks still pass through the same authenticated mirror, proof verification,
+commitment, nullifier and reward logic. Recovery trials never change the
+issuance cursor until an owned note passes verification. Explicit range
+registration reserves every requested address. On a second restore,
+trial indices below the saved cursor stay in the historical registry.
+The remaining trial suffix is combined with the new search window.
+Only indices in these bounded intervals are added.
+
+The v0.12.4 wallet can explicitly reuse a trusted encrypted single-key
+backup's local mirror through the creation block. The source authority,
+genesis, launch identity, relation, genesis roots and creation hash must
+agree with the backup and trusted node. The wallet rolls a private copy
+back to that height and checks for contradictory ownership. It resets
+the spending journals and keeps the commitment tree, canonical references,
+nullifiers, maturity queue and undo data. This reuses already verified
+local history under the same trust assumption as reopening the backup.
+It does not authenticate an external snapshot. The new store records the
+checkpoint as its ordinary synced tip. Recovery search bounds retain
+their V22 encoding. Default recovery rebuilds everything from genesis.
+
+The native source path prepares independent action proofs and private
+output trials in a bounded set of CPU workers. Preparation borrows the
+exact block bytes. Each worker uses the same source verifier as serial
+replay and checks the proof before attempting a private decryption.
+When the search interval is active, earlier discoveries can promote an
+address ahead of another candidate. Resolve those candidates in serial
+registry order between blocks. Apply parent and reference checks,
+commitments, nullifiers, reward maturity, ownership positions and journals
+in block order under one wallet lock. Each page takes one undo snapshot
+and publishes one encrypted file. The exclusive creation scan retains its
+original all-or-genesis publication rule. Issuance, reservations, signing
+and submission keep their existing durability boundaries.
+
+Every native open authenticates and decodes the encrypted file. Full
+validation recomputes every root from the commitments. For large trees
+the wallet builds final levels bottom-up, then distributes prefix roots
+across bounded CPU workers. Each path uses completed left siblings from
+those levels and the public empty-tree defaults on the right. Collapse
+only consecutive equal roots in the log. Check each block against the
+root at its exact leaf count. One worker uses serial append replay.
+
+On Unix a local validation checkpoint can replace only that reconstruction
+for a previously checked image. It uses a separate random 256-bit account
+key and a BLAKE2b-512 MAC over a versioned domain, release, canonical path
+digest, wallet encryption key, SHA-512 digest of the complete encrypted
+file, source chain, genesis, manifest and tip height and hash. Only the
+tag is saved per wallet. The local key and tags reside in an owner-only
+directory separate from the wallet. This assumes a trusted local account
+and cache directory. It does not establish freshness or prevent rollback
+of the wallet and cache together. Connected sync independently checks
+the canonical block at the saved height and its final target.
+
+Read-only backup sources, explicit full checks and cache misses require
+complete validation. Both paths check the journal, roots at block
+boundaries, reward maturity, owned notes, nullifiers and reservations.
+Source initialization checks authority, launch identity and genesis
+roots, and reconciles the journals. Under the store lock, verified
+source pages can extend a validated prefix. General mirror mutations
+and failed transactions clear eligibility. Rollback fully validates the
+retained history. Only a successfully synced, published image can earn a
+tag. Hash exactly the bytes opened or published under the lock. A cache
+write failure leaves wallet durability and recovery unchanged.
+
+A full wallet can opt in to one ordinary transfer recipient from its solo
+payout schedule. Matching requires the entire address at index zero of the
+child derived from the pinned chain and the chosen absolute schedule height.
+The historical scan uses the stored block references, verified source actions
+and exact canonical leaf positions. The creation height belongs to the
+inclusion block. The selected child supplies the spending key and nullifier.
+The encrypted V23 envelope retains the V22 metadata and records the schedule
+chain, height and child note positions. The recorded selection survives
+rollback, while the canonical position list follows the wallet journal.
+Old wallet encodings and reward selection are unchanged. Saving a verified
+snapshot preserves the full store and requires a fresh destination.
+
 The repository now contains a `wallet` crate that wires these ideas into code:
 
-* `wallet/src/keys.rs` defines `RootSecret`, `DerivedKeys`, and `AddressKeyMaterial`. A SHA-256-based counter expander (`wallet-hkdf`) produces `sk_spend`, `sk_view`, `sk_enc`, and `sk_derive`. The fresh-chain V3 profile derives the spend nullifier key, view nullifier key, and diversified recipient key through the centralized framed BLAKE2b-384 helper under three distinct registered domains, then explicitly takes 32 bytes for key material (a PQ128 preimage boundary, not a 384-bit collision-binding claim). Diversified addresses are computed deterministically from `(sk_view, sk_enc, sk_derive, index)`; the removed generic BLAKE3 helper is not a wallet or consensus API.
-* `wallet/src/address.rs` encodes addresses as Bech32m (`shca1…`) strings that bundle the version, crypto suite, diversifier index, ML-KEM public key, `pk_recipient`, and spend-auth key `pk_auth`. Decoding performs the inverse mapping so senders can rebuild the ML-KEM key and note metadata.
+* The encrypted PrivateSpend journal preserves the five historical status encodings. New byte handoffs and detached receipts record exposure. The app displays these as `SubmissionUncertain` and they are ineligible for historical Safe-refusal recovery. An explicitly attested expired legacy refusal can become permanently non-exportable under the same canonical and reservation checks as an abandoned candidate. A later detached receipt permanently holds retired inputs, even past another expiry. These journal markers require the V22 envelope or V23 for a scheduled wallet. The app displays retired records as `Abandoned`. Uncertainty alone never authorizes release.
+* `wallet/src/private_spend_journal.rs` retains expired local candidates when the owner explicitly abandons them. The first such transition writes V21 so older readers reject the new journal state. Wallets without abandonment or V22 metadata stay V20. An abandoned record can never be exported or submitted again. Its input reservation becomes active whenever the canonical tip is unknown or rolls back into or below the original reference window. A later attempt using those inputs must pass the live exclusivity check again before export or submission. The original action, its identifier and any subsequent receipt remain available for reconciliation.
+* `wallet/src/keys.rs` keeps the established key domains byte-for-byte, including `hegemon.wallet.spend-nullifier-key.v3`, `hegemon.wallet.view-nullifier-key.v3` and `hegemon.wallet.recipient-key.v3`. These immutable names identify inputs to the framed BLAKE2b-384 derivation, which takes the leading 32 bytes for each key. Changing a label changes derived material for the same root. The public address version is independent of those names.
+* `DerivedKeys::address(index)` delegates to `poseidon2_v8_address`. Ordinary single-key addresses combine the indexed recipient words and deterministic ML-KEM key with the complete authorization digest from the spend key.
+* `wallet/src/address.rs` validates the public `ShieldedAddress` separately from `RecoveredRecipient`, which preserves encrypted historical note metadata. Only a recipient passing the full current validation can be exposed as an address. Decryption by itself cannot supply missing authorization words.
+* `WalletStore::primary_address` uses the registered index zero. A writable full wallet records each additional private-spend index and advances its allocation cursor before returning the address. A failed write restores the previous registry and cursor. Watch-only status has no usable `primaryAddress` and must disable receiving and mining address selection.
 * Private predicate threshold notes reuse the hidden `pk_auth` note slot as a policy commitment key derived from the private `policy_root`, threshold, and policy commitment randomness. The Rust note API exposes `PredicateThresholdPolicyOpening` and `PredicateThresholdSpendWitness` so witness-selected policy data must match the consumed note opening before authorization can continue. This is intentionally not an address or action-layer field: public signer sets, public m/n values, approval counts, approval nullifiers, and public authorization payloads remain out of the transaction surface. The future predicate satisfaction circuit or DSL must prove the threshold policy itself against this already-bound private opening.
 * `wallet/src/multisig.rs` adds the wallet-side data model for stateful private accumulator multisig on the current proven SmallWood scope. Account creation stores the hidden threshold, hidden signer count, up to six hidden five-limb signer tags derived by the transaction circuit from each signer spend key, the `smallwood_policy_root_bytes(threshold, signer_count, padded_policy_signer_tags)` root, and policy commitment randomness inside the encrypted wallet; unsupported signer counts, zero thresholds, thresholds above signer count, duplicate tags, noncanonical tags, and active first-limb tag collisions fail closed. The circuit relation is fixed-size: active tags are sorted and padded to six private witness slots, and inactive slots are constrained to zero. Walletd exposes signer-tag limbs as fixed-width hex strings at the JSON boundary, while accepting legacy numeric limbs, so JavaScript clients cannot silently corrupt 64-bit policy material. `wallet/src/tx_builder.rs` exposes proof-backed value-lock, setup, approval, and final transaction builders for that shape. Value lock consumes a normal spendable native source note, pays an explicit fee, and creates a value note whose hidden `pk_auth` is derived from `(policy_root, final_intent_digest)`; the encrypted wallet stores the exact final plan beside that private opening so restarts do not strand locked value. Setup consumes a normal spendable native funding note, pays an explicit fee, creates the initial zero-value accumulator/control note for the same final intent digest, and returns native change when it fits the two-output transaction shape; approval consumes the current accumulator note plus a signer capability/value note, proves the signer note’s spend-derived tag is one active hidden policy tag, flips that hidden approved-slot bit, and creates the next accumulator note; final consumes only the value-locked note plus a threshold accumulator note for the same digest. Accumulator/control and value-lock note openings are stored locally because ordinary note decryption cannot recover arbitrary SmallWood `pk_auth` keys. Separate signer wallets exchange the private account descriptor and required local openings off-chain through explicit private import/export APIs; those payloads are not transaction fields. Sync reconciles such notes only against exact chain commitments already in the verified wallet commitment list and only when the stored opening recomputes that exact commitment. The older host opaque approval/final package APIs remain fail-closed. Public signer sets, thresholds, signer counts, signatures, policy roots, approval counts, approved slots, approval nullifiers, and authorization artifacts remain out of the transaction surface.
-* `wallet/src/notes.rs` handles ML-KEM encapsulation plus ChaCha20-Poly1305 AEAD wrapping for both the note payload and memo. The shared secret is expanded with a domain-separated label (`wallet-aead`) plus the crypto suite so note payloads and memos use independent nonces/keys under `note-aead` and `memo-aead`, and suite-confusion fails authentication. Runtime validation hard-cuts ciphertext header acceptance to the active version (`v3`); mismatches are rejected fail-closed. The crypto, chain, and DA note-ciphertext parsers exact-consume their byte streams, reject unsupported wallet ciphertext versions, reject truncated payloads without panicking, reject nonzero fixed-container padding, reject noncanonical compact KEM lengths, and reject trailing bytes; that wire grammar is represented in Lean and checked against the production parsers with generated vectors. Lean now also proves that any byte-bounded accepted chain ciphertext projects to fixed DA bytes that reparse with the same public summary and carries the public ciphertext-hash binding as an explicit predicate over those DA bytes. The wallet decrypt admission order is represented in Lean as well: version, crypto-suite, and diversifier mismatches reject before crypto; accepted decrypt plus projected DA hash binding is packaged with production-profile facts for 32-byte KEM randomness, 32-byte AEAD keys, 12-byte AEAD nonces, 7-byte metadata AAD, distinct payload labels, and explicit residual assumptions for ML-KEM IND-CCA security, AEAD ciphertext security, wallet KDF domain separation, and encryption RNG freshness. Wrong-recipient/wrong-key, direct crypto AAD tampering, note/memo payload-label separation, and malleated KEM/note/memo payload behavior are regression-tested against production and modeled as explicit crypto-authentication assumptions rather than in-repo proofs of ML-KEM or AEAD security.
+* `wallet/src/notes.rs` handles ML-KEM encapsulation plus ChaCha20-Poly1305 AEAD wrapping for both the note payload and memo. The shared secret is expanded with a domain-separated label (`wallet-aead`) plus the crypto suite so note payloads and memos use independent nonces/keys under `note-aead` and `memo-aead`, and suite-confusion fails authentication. Local note scanning checks the exact ciphertext version and suite. Historical ciphertext support does not enable an older public address or change consensus admission. The crypto, chain, and DA note-ciphertext parsers exact-consume their byte streams, reject unsupported wallet ciphertext versions, reject truncated payloads without panicking, reject nonzero fixed-container padding, reject noncanonical compact KEM lengths, and reject trailing bytes; that wire grammar is represented in Lean and checked against the production parsers with generated vectors. Lean now also proves that any byte-bounded accepted chain ciphertext projects to fixed DA bytes that reparse with the same public summary and carries the public ciphertext-hash binding as an explicit predicate over those DA bytes. The wallet decrypt admission order is represented in Lean as well: version, crypto-suite, and diversifier mismatches reject before crypto; accepted decrypt plus projected DA hash binding is packaged with production-profile facts for 32-byte KEM randomness, 32-byte AEAD keys, 12-byte AEAD nonces, 7-byte metadata AAD, distinct payload labels, and explicit residual assumptions for ML-KEM IND-CCA security, AEAD ciphertext security, wallet KDF domain separation, and encryption RNG freshness. Wrong-recipient/wrong-key, direct crypto AAD tampering, note/memo payload-label separation, and malleated KEM/note/memo payload behavior are regression-tested against production and modeled as explicit crypto-authentication assumptions rather than in-repo proofs of ML-KEM or AEAD security.
 * `wallet/src/tx_builder.rs` exposes the transfer and burn output-batch count helpers used by native, stablecoin, burn, and consolidation planning. `Hegemon.Privacy.WalletOutputBatch` proves the accepted output count and primary-address change-output diversifier policy are determined by public shape, ignore private witness and wallet-local metadata seeds, and stay within the two-output public bound; generated vectors check those helpers and the shared production `change_output_address` helper without adding padding, dummy outputs, or hot-path proof work. Wallet-generated change outputs now use that cursor-independent primary-address helper instead of reserving cursor-derived internal addresses, so address-cursor advancement is not copied into newly built change ciphertext public summaries.
 * `walletd/` is a sidecar daemon that opens a wallet store and exposes a versioned newline-delimited JSON protocol over stdin/stdout so GUI clients (like `hegemon-app`) can drive sync, send, and disclosure workflows without re-implementing cryptography. The protocol includes capability discovery plus structured error codes, and `walletd` enforces an exclusive lock file alongside the store to prevent concurrent access. For v0.9 strict operation, `walletd` defaults to self-contained unsigned submission (full proof/ciphertext bytes in the transfer extrinsic) so transactions remain portable across miners; DA/proof sidecar staging is opt-in (`HEGEMON_WALLET_DA_SIDECAR=1` / `HEGEMON_WALLET_PROOF_SIDECAR=1`) for deployments that explicitly coordinate sidecar availability.
-* `wallet/src/viewing.rs` exposes `IncomingViewingKey`, `OutgoingViewingKey`, and `FullViewingKey`. Incoming keys decrypt ciphertexts and rebuild `NoteData`/`InputNoteWitness` objects for the transaction circuit, outgoing keys let wallets audit their own sent notes, and full viewing keys add spend-derived nullifier PRF material needed for spentness tracking without carrying `sk_spend`.
+* `wallet/src/viewing.rs` derives a `NoteScanKey` from the incoming viewing key, ciphertext identity and index. The result supports decryption only. It cannot be encoded as a destination. Viewing-key exports remain sensitive.
 * `wallet/src/bin/wallet.rs` ships a CLI with the following flow:
-  * `wallet generate --count N` prints a JSON export containing the root secret (hex), the first `N` addresses, and serialized viewing keys.
-  * `wallet address --root <hex> --index <n>` derives additional diversified addresses on demand.
+  * `wallet generate --count N` exports a root secret, viewing keys and derived v5 addresses. Treat the entire export as secret.
+  * The offline `wallet address` helper derives a v5 string without updating a store. Before publishing an additional destination, use `private-spend --wallet PATH bootstrap-address --index N` to register it in the intended full wallet, then back up that wallet. Keep secrets out of command-line arguments.
   * `wallet tx-craft ...` reads JSON inputs/recipients, creates redacted `TransactionWitness` JSON (omits `sk_spend`), and emits ML-KEM note ciphertexts for the recipients.
   * `wallet scan --ivk <path> --ledger <path>` decrypts ledger ciphertexts with an incoming viewing key and returns per-asset balances plus recovered note summaries.
   * `wallet node-sync`, `wallet node-daemon`, and `wallet node-send` are the live native node RPC flows; one-shot commands accept the native node's plaintext `http://` JSON-RPC endpoint while daemon/subscription mode still requires plaintext `ws://`. `wallet node-send` wraps the proof-backed shielded transfer in a kernel action and submits it through `hegemon_submitAction`.
@@ -1565,7 +1859,7 @@ We can hard-bake in lessons from the whole “quantum-recoverability” ZIP saga
 2. **Algorithm agility** for KEM/signatures:
 
    * Address versioning encodes a `crypto_suite` identifier for note encryption.
-   * Wallets can rotate to, say, ML-KEM-v2 or a code-based KEM if lattices get scary; signatures continue to follow the protocol version bindings.
+   * Any future KEM change requires a separately approved format and migration plan. The current v5 codec accepts only suite 7. Signatures follow their protocol version bindings.
 3. **Escape hatch**:
 
    * If some PQ primitive looks shaky, nodes can:
@@ -1822,3 +2116,67 @@ disabled. Retained formal/protocol receipts keep their original identities;
 versioned final binaries require fresh artifact provenance and affected checks.
 See [the operator guide](config/testnet/0.11/README.md) and
 [release checklist](docs/releases/v0.11.md).
+
+### Combined software candidate qualification
+
+The timestamp/ASERT/mining/treasury candidate has a separate pending/frozen
+source gate. It preserves the existing pre-mainnet identity, all 41 current SMZL
+relation inputs and Cargo.lock; historical source/configuration and proof
+receipts remain attributable to their original tuple. A complete exact source
+inventory and reviewed delta bind the candidate, its independent scope review,
+and source-owned fresh qualification commands. Final artifacts must execute
+unchanged actual five-case proof/thirty-negative and isolated H0 checks plus
+fresh timestamp, ASERT, rolling, treasury, current SMZL HTLC and recovery suites.
+Passing technical software qualification grants no activation, deployment,
+mainnet, production cryptographic or physical-ASIC authority. A pending source
+preparation result cannot satisfy final artifact consumers.
+
+
+### Combined timestamp and reward migration
+
+Fresh mined work, direct announcements, missing canonical/noncanonical sync rows
+and newly adopted stored tips enforce the existing inclusive 90,000-millisecond
+future limit. The comparison uses the complete committed native timestamp. A
+shared typed rejection permits the identical bytes to be admitted once timely;
+it does not create a permanent invalid-hash cache. Startup, canonical duplicates
+and deterministic historical replay remain independent of the current clock.
+Historical authoring selects `max(now_ms, parent_ms + 1)` with checked addition
+and pauses when no legal next timestamp exists. Bitcoin80 nTime remains fixed
+before the v0.11.5 time-rolling activation. At
+H28,860 the additive profile permits exact whole-second timestamps strictly
+after the parent and at most 90 seconds beyond the admitting node clock.
+Only its mining prehash normalizes timestamp to zero; the final Bitcoin80
+header binds the submitted time. Historical prehashes, the original ASERT
+anchor and treasury cadence remain unchanged. See
+[bounded time rolling](docs/consensus/NTIME_ROLLING.md) for the exact contract.
+
+An issued ASIC solution can become temporarily future-dated after local clock
+rollback. The node retains only unexpired jobs matching the current tip; its
+structured work pause names their exact IDs without issuing future work. The
+adapter retains the same solution reservation, owner, payload, retry count and
+original monotonic deadline. A pause cannot extend the 120-second job lifetime;
+expiry, parent change and ordinary work withdrawal cancel retry eligibility.
+This is software behavior and supplies no physical firmware qualification.
+
+The combined profile fingerprint is
+`ec304529f49e7ddc777e0ca78b189acec753d4fb18aafe15761e686ea3596b7f`.
+Its exact source preimage binds the one-hour ASERT profile, 24-bit mining mask,
+version commitment normalization, tagged native metadata framing, exact
+60-block treasury entitlements and actual issued-note accounting. All three
+consensus changes share a source-owned multiple-of-60 pre-mainnet height; that
+production height is H18,660 in v0.11.4. The first production treasury batch is
+H18,660..H18,719, with first payout H18,719 and first spend inclusion H18,839.
+Disposable funded Development rehearsal separately
+selects H120, first batch H120..H179 and first spend inclusion H299. A fresh
+mainnet profile still requires explicit genesis/ASERT initialization and new
+identity-bound qualification; it does not inherit this migration schedule.
+
+
+Ordinary v0.11.4 release binaries carry the H18,660 pre-mainnet schedule. Upgrade lifecycle evidence
+comes from explicitly identified rehearsal builds of the same frozen source,
+whose Development activation remains H120 and whose features and executable hashes
+are recorded separately. Exact production-chain H18,659/H18,660/H18,661 tests
+exercise the configured transition independently of that process rehearsal. Each target still
+executes final ordinary-binary proof verification and isolated H0 checks. A pinned
+external public rehearsal transcript can supply source behavior evidence across
+targets; it does not say its rehearsal executable ran on those targets.

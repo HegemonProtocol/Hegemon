@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Small, fixed-version Stratum V1 bridge for Hegemon Bitcoin80 work.
+"""Bounded Stratum V1 bridge for Hegemon Bitcoin80 work.
 
 This is a local pool adapter, not a Bitcoin wallet or ledger. The native node
 owns block templates, consensus targets, and final block admission.
@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import argparse
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 import hashlib
@@ -35,12 +35,22 @@ MAX_RPC_RESPONSE = 65536
 MAX_SEEN_SHARES = 262144
 MAX_JOBS = 64
 MAX_NETWORK_SUCCESS = 4096
+MAX_BUSY_SUBMISSION_ATTEMPTS = 241
+BUSY_SUBMISSION_DELAY_SECONDS = 0.5
+BUSY_SUBMISSION_MESSAGE = "ASIC block import busy; retry solution"
+FUTURE_SUBMISSION_MESSAGE = "ASIC solution temporarily future-dated; retry solution"
+TEMPORARY_FUTURE_WORK_REASON = "timestamp is temporarily ahead of local clock"
 MAX_OUTBOUND_MESSAGES = 8
 DIFF1_TARGET = int("00000000ffff" + "00" * 26, 16)
 MAX_TARGET = (1 << 256) - 1
 MAX_POW_TARGET = 0x7FFFFF << 232  # canonical Bitcoin compact 0x207fffff
-EXTRANONCE1_BYTES = 24
-EXTRANONCE2_BYTES = 4
+EXTRANONCE_BYTES = 28
+EXTRANONCE1_BYTES = 20
+EXTRANONCE2_BYTES = 8
+VERSION_ROLLING_MASK = 0x1FFFFFE0
+MAX_NTIME = (1 << 32) - 1
+MAX_FUTURE_SKEW_SECONDS = 90
+ShareKey = tuple[str, bytes, str, str, str]
 
 
 def sha256d(data: bytes) -> bytes:
@@ -98,12 +108,44 @@ class Job:
     job_id: str
     parent_hash: str
     version: str
+    version_rolling_mask: int
     ntime: str
     nbits: str
     network_target: int
     coinbase_prefix: bytes
     coinbase_suffix: bytes
     expires_at: float
+    expires_monotonic: float
+    ntime_rolling: bool
+    ntime_activation_height: int | None
+    min_ntime: int
+    max_ntime: int
+    server_time: int
+    max_future_skew_seconds: int
+    time_observed_monotonic: float
+
+    def expired(self) -> bool:
+        return self.expires_monotonic <= time.monotonic()
+
+    def current_max_ntime(self) -> int:
+        if not self.ntime_rolling:
+            return self.max_ntime
+        # The node's clock snapshot, advanced by local elapsed time, is a
+        # best-effort precheck. Local wall-clock changes cannot widen it. The
+        # node checks its current clock again when admitting a solution.
+        elapsed = max(0, int(time.monotonic() - self.time_observed_monotonic))
+        return min(MAX_NTIME, self.max_ntime + elapsed)
+
+    def validate_ntime(self, ntime: str) -> None:
+        if not self.ntime_rolling:
+            if ntime != self.ntime:
+                raise ValueError("ntime rolling is disabled")
+            return
+        value = int(ntime, 16)
+        if value < self.min_ntime:
+            raise ValueError("ntime is below parent minimum")
+        if value > self.current_max_ntime():
+            raise ValueError("ntime exceeds node clock bound")
 
     @classmethod
     def from_rpc(cls, obj: Any, now: float) -> "Job | None":
@@ -132,7 +174,35 @@ class Job:
             raise ValueError("Bitcoin80 work requires 28 extranonce bytes")
         reference_header = fixed_hex(obj.get("header80"), 160, "header80")
         version = fixed_hex(obj.get("version"), 8, "version")
+        version_mask = int(fixed_hex(obj.get("version_rolling_mask", "00000000"),
+                                     8, "version_rolling_mask"), 16)
+        if version_mask & ~VERSION_ROLLING_MASK:
+            raise ValueError("unsupported version rolling bits")
         ntime = fixed_hex(obj.get("ntime"), 8, "ntime")
+        ntime_rolling = obj.get("ntime_rolling", False)
+        if type(ntime_rolling) is not bool:
+            raise ValueError("ntime_rolling must be boolean")
+        activation = obj.get("ntime_activation_height")
+        if activation is not None and (type(activation) is not int or activation < 0):
+            raise ValueError("invalid ntime_activation_height")
+        if "ntime_rolling" in obj:
+            min_ntime = int(fixed_hex(obj.get("min_ntime"), 8, "min_ntime"), 16)
+            max_ntime = int(fixed_hex(obj.get("max_ntime"), 8, "max_ntime"), 16)
+            server_time = int(fixed_hex(obj.get("server_time"), 8, "server_time"), 16)
+            skew = obj.get("max_future_skew_seconds")
+            if type(skew) is not int or skew != MAX_FUTURE_SKEW_SECONDS:
+                raise ValueError("unsupported max_future_skew_seconds")
+            if min_ntime > max_ntime or int(ntime, 16) < min_ntime:
+                raise ValueError("invalid ntime range")
+            if ntime_rolling:
+                if max_ntime != min(MAX_NTIME, server_time + skew):
+                    raise ValueError("ntime maximum does not match node clock bound")
+            elif min_ntime != int(ntime, 16) or max_ntime != min_ntime:
+                raise ValueError("fixed ntime range must equal job ntime")
+        else:
+            # Older nodes do not advertise mutable-time authority.
+            min_ntime = max_ntime = server_time = int(ntime, 16)
+            skew = MAX_FUTURE_SKEW_SECONDS
         nbits = fixed_hex(obj.get("nbits"), 8, "nbits")
         parent_hex = obj.get("parent_hash")
         if not isinstance(parent_hex, str):
@@ -149,8 +219,11 @@ class Job:
                 or not math.isfinite(expires) or expires <= 0):
             raise ValueError("invalid work expiry")
         # The RPC expiry is a TTL in seconds, capped locally to bound stale work.
-        job = cls(jid, parent, version, ntime, nbits, target, prefix_bytes,
-                  suffix_bytes, now + min(float(expires), 120.0))
+        observed = time.monotonic()
+        job = cls(jid, parent, version, version_mask, ntime, nbits, target, prefix_bytes,
+                  suffix_bytes, now + min(float(expires), 120.0),
+                  observed + min(float(expires), 120.0), ntime_rolling, activation,
+                  min_ntime, max_ntime, server_time, skew, observed)
         if job.header(bytes(28), "00000000").hex() != reference_header:
             raise ValueError("header80 does not match independent Bitcoin header")
         return job
@@ -160,17 +233,30 @@ class Job:
                 self.coinbase_prefix.hex(), self.coinbase_suffix.hex(), [],
                 self.version, self.nbits, self.ntime, clean_jobs]
 
-    def header(self, extranonce: bytes, nonce: str) -> bytes:
+    def header(self, extranonce: bytes, nonce: str, mining_version: str | None = None,
+               ntime: str | None = None) -> bytes:
         if len(extranonce) != 28:
             raise ValueError("extranonce must be 28 bytes")
         merkle_root = sha256d(self.coinbase_prefix + extranonce + self.coinbase_suffix)
-        header = (int(self.version, 16).to_bytes(4, "little")
+        version = self.version if mining_version is None else fixed_hex(mining_version, 8, "mining_version")
+        if (int(version, 16) ^ int(self.version, 16)) & ~self.version_rolling_mask:
+            raise ValueError("version changes bits outside job mask")
+        submitted_time = self.ntime if ntime is None else fixed_hex(ntime, 8, "ntime")
+        header = (int(version, 16).to_bytes(4, "little")
                   + bytes.fromhex(self.parent_hash)[::-1] + merkle_root
-                  + int(self.ntime, 16).to_bytes(4, "little")
+                  + int(submitted_time, 16).to_bytes(4, "little")
                   + int(self.nbits, 16).to_bytes(4, "little")
                   + int(nonce, 16).to_bytes(4, "little"))
         assert len(header) == 80
         return header
+
+
+class NodeRPCError(ValueError):
+    """An authoritative JSON-RPC rejection, distinct from transport ambiguity."""
+
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code, self.message = code, message
 
 
 class NodeRPC:
@@ -189,8 +275,14 @@ class NodeRPC:
         if len(raw) > MAX_RPC_RESPONSE:
             raise ValueError("node RPC response too large")
         message = json.loads(raw)
-        if not isinstance(message, dict) or message.get("error") is not None:
-            raise ValueError(f"node RPC error: {message.get('error') if isinstance(message, dict) else 'malformed'}")
+        if not isinstance(message, dict):
+            raise ValueError("malformed node RPC response")
+        error = message.get("error")
+        if error is not None:
+            if (isinstance(error, dict) and type(error.get("code")) is int
+                    and isinstance(error.get("message"), str)):
+                raise NodeRPCError(error["code"], error["message"])
+            raise ValueError("malformed node RPC error")
         return message.get("result")
 
 
@@ -204,6 +296,9 @@ class Client:
     extranonce1: bytes = field(default_factory=lambda: secrets.token_bytes(EXTRANONCE1_BYTES))
     subscribed: bool = False
     authorized: bool = False
+    version_rolling: bool = False
+    miner_version_mask: int = 0xFFFFFFFF
+    version_rolling_mask: int = 0
     job_ids: set[str] = field(default_factory=set)
 
     def start_writer(self) -> None:
@@ -249,21 +344,33 @@ class Client:
 
 class Pool:
     def __init__(self, rpc: Any, worker: str, password: str, difficulty: str,
-                 max_clients: int = 32) -> None:
+                 max_clients: int = 32, extranonce2_bytes: int = EXTRANONCE2_BYTES) -> None:
         if not worker or not password or max_clients < 1:
             raise ValueError("worker, password and positive max_clients are required")
+        if type(extranonce2_bytes) is not int or not 1 <= extranonce2_bytes < EXTRANONCE_BYTES:
+            raise ValueError("extranonce2-bytes must be between 1 and 27")
+        self.extranonce2_bytes = extranonce2_bytes
+        self.extranonce1_bytes = EXTRANONCE_BYTES - extranonce2_bytes
+        if max_clients > 1 << (8 * self.extranonce1_bytes):
+            raise ValueError("extranonce1 namespace is smaller than max-clients")
         self.rpc, self.worker, self.password = rpc, worker, password
         self.difficulty, self.target = difficulty, share_target(difficulty)
         self.difficulty_float = float(Decimal(difficulty))
         if not math.isfinite(self.difficulty_float) or self.difficulty_float <= 0:
             raise ValueError("share difficulty is not representable")
         self.lock = threading.RLock()
+        # Serialize the RPC snapshot, state publication and miner notifications.
+        # Retry handlers and the main poller must not publish reordered work.
+        self.poll_lock = threading.Lock()
         self.clients: set[Client] = set()
         self.jobs: dict[str, Job] = {}
         self.current: Job | None = None
-        self.seen: OrderedDict[tuple[str, bytes, str, str], None] = OrderedDict()
-        self.network_pending: set[tuple[str, bytes, str, str]] = set()
-        self.network_success: OrderedDict[tuple[str, bytes, str, str], None] = OrderedDict()
+        self.paused_parent: str | None = None
+        self.seen: OrderedDict[ShareKey, None] = OrderedDict()
+        self.network_pending: set[ShareKey] = set()
+        self.network_pending_tokens: dict[ShareKey, object] = {}
+        self.work_epoch = 0
+        self.network_success: OrderedDict[ShareKey, None] = OrderedDict()
         self.slots = threading.BoundedSemaphore(max_clients)
         self.max_clients = max_clients
 
@@ -272,52 +379,118 @@ class Pool:
             return self.difficulty_float
         return min(self.difficulty_float, DIFF1_TARGET / job.network_target)
 
-    def poll_once(self) -> None:
-        new = Job.from_rpc(self.rpc.call("hegemon_poolWork"), time.time())
+    def poll_once(self, deadline: float | None = None) -> bool:
+        if deadline is None:
+            self.poll_lock.acquire()
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self.poll_lock.acquire(timeout=remaining):
+                return False
+        try:
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+            self._poll_once()
+            return True
+        finally:
+            self.poll_lock.release()
+
+    def _poll_once(self) -> None:
+        raw = self.rpc.call("hegemon_poolWork")
+        # Only the node's explicit temporary-clock response can retain an
+        # existing same-parent epoch. Ordinary unavailability still withdraws
+        # authority immediately. No refresh extends any original job expiry.
+        if (isinstance(raw, dict) and raw.get("available") is False
+                and raw.get("reason") == TEMPORARY_FUTURE_WORK_REASON
+                and raw.get("reason_code") == "future_timestamp"):
+            raw_parent = raw.get("parent_hash")
+            if not isinstance(raw_parent, str):
+                raise ValueError("parent_hash must be hex")
+            parent = fixed_hex(raw_parent.removeprefix("0x"), 64, "parent_hash")
+            retained = raw.get("retained_job_ids")
+            if (not isinstance(retained, list) or len(retained) > MAX_JOBS
+                    or not all(isinstance(jid, str) and 1 <= len(jid) <= 128 for jid in retained)
+                    or len(set(retained)) != len(retained)):
+                raise ValueError("invalid retained_job_ids")
+            with self.lock:
+                prior_parent = self.current.parent_hash if self.current else self.paused_parent
+                eligible = {jid: job for jid, job in self.jobs.items()
+                            if jid in retained and job.parent_hash == parent and not job.expired()}
+                if prior_parent == parent and eligible:
+                    self.jobs = eligible
+                    self.current = None
+                    self.paused_parent = parent
+                    for key in tuple(self.network_pending):
+                        if key[0] not in eligible:
+                            self.network_pending.discard(key)
+                            self.network_pending_tokens.pop(key, None)
+                    for client in self.clients:
+                        client.job_ids.intersection_update(eligible.keys())
+                    return
+        new = Job.from_rpc(raw, time.time())
         with self.lock:
+            prior_parent = self.current.parent_hash if self.current else self.paused_parent
+            was_paused = self.paused_parent is not None
+            self.paused_parent = None
             if new is None:
                 self.current = None
                 self.jobs.clear()
                 self.seen.clear()
                 self.network_pending.clear()
+                self.network_pending_tokens.clear()
+                self.work_epoch += 1
                 self.network_success.clear()
                 for client in self.clients:
                     client.job_ids.clear()
                 return
             old = self.current
-            parent_changed = old is None or old.parent_hash != new.parent_hash
+            parent_changed = prior_parent != new.parent_hash
             if parent_changed:
                 self.jobs.clear()
                 self.seen.clear()
                 self.network_pending.clear()
+                self.network_pending_tokens.clear()
+                self.work_epoch += 1
                 self.network_success.clear()
                 for client in self.clients:
                     client.job_ids.clear()
             existing = self.jobs.get(new.job_id)
             if existing is not None and existing != new:
-                # Expiry changes as the node's remaining TTL counts down. All
-                # other bytes must stay immutable for a given job identifier.
-                if (existing.parent_hash, existing.version, existing.ntime,
-                    existing.nbits, existing.network_target, existing.coinbase_prefix,
-                    existing.coinbase_suffix) != (
-                    new.parent_hash, new.version, new.ntime, new.nbits,
-                    new.network_target, new.coinbase_prefix, new.coinbase_suffix):
+                # Time bounds and expiry are fresh node snapshots. The
+                # committed work and its time-rolling authority are immutable.
+                if self._work_bytes(existing) != self._work_bytes(new):
                     raise ValueError("job_id reused for different work")
-            changed = old is None or old.job_id != new.job_id or parent_changed
+            if existing is not None:
+                new = replace(new, expires_at=min(existing.expires_at, new.expires_at),
+                              expires_monotonic=min(existing.expires_monotonic, new.expires_monotonic))
+            changed = old is None or old.job_id != new.job_id or parent_changed or was_paused
             self.current = new
-            now = time.time()
             for jid, job in tuple(self.jobs.items()):
-                if job.expires_at <= now:
+                if job.expired():
                     del self.jobs[jid]
+                elif job.ntime_rolling and new.ntime_rolling:
+                    # A node clock rollback applies to retained older work as
+                    # well as the current template, without renewing its TTL.
+                    self.jobs[jid] = replace(job, max_ntime=new.max_ntime,
+                                             server_time=new.server_time,
+                                             time_observed_monotonic=new.time_observed_monotonic)
             self.jobs[new.job_id] = new
             while len(self.jobs) > MAX_JOBS:
                 self.jobs.pop(next(iter(self.jobs)))
             retained_ids = self.jobs.keys()
             for client in self.clients:
                 client.job_ids.intersection_update(retained_ids)
-            clients = tuple(c for c in self.clients if c.authorized) if changed else ()
+            clients = tuple(self.clients) if changed else ()
         for client in clients:
             try:
+                with self.lock:
+                    mask = new.version_rolling_mask & client.miner_version_mask
+                    changed_mask = client.version_rolling and mask != client.version_rolling_mask
+                    if changed_mask:
+                        client.version_rolling_mask = mask
+                if changed_mask:
+                    client.event("mining.set_version_mask", [f"{mask:08x}"])
+                if not client.authorized:
+                    continue
                 client.job_ids.add(new.job_id)
                 client.event("mining.set_difficulty", [self.announced_difficulty(new)])
                 client.event("mining.notify", new.notify(parent_changed))
@@ -326,11 +499,69 @@ class Pool:
                 client.close()
                 self.stop_client(client)
 
+    @staticmethod
+    def _work_bytes(job: Job) -> tuple[Any, ...]:
+        return (job.parent_hash, job.version, job.version_rolling_mask, job.ntime, job.nbits,
+                job.network_target, job.coinbase_prefix, job.coinbase_suffix,
+                job.ntime_rolling, job.ntime_activation_height, job.min_ntime,
+                job.max_future_skew_seconds)
+
+    def _submit_network_solution(self, key: ShareKey,
+                                 job: Job, token: object, epoch: int,
+                                 payload: dict[str, str]) -> tuple[bool, str | None]:
+        # A bounded client handler owns this retry and keeps its server slot
+        # even if an epoch change clears the reservation maps. No worker/timer
+        # is created. The first job expiry remains fixed across work refreshes.
+        # The deadline bounds retry admission; an in-flight RPC retains its
+        # existing socket timeout and may finish after that deadline.
+        deadline = min(job.expires_monotonic, time.monotonic() + 120.0)
+        for attempt in range(MAX_BUSY_SUBMISSION_ATTEMPTS):
+            with self.lock:
+                cached = self.jobs.get(job.job_id)
+                if (self.work_epoch != epoch
+                        or self.network_pending_tokens.get(key) is not token
+                        or cached is None
+                        or (self.current.parent_hash if self.current else self.paused_parent) != job.parent_hash
+                        or self._work_bytes(cached) != self._work_bytes(job)
+                        or cached.expired()
+                        or job.expired()
+                        or time.monotonic() >= deadline):
+                    return False, "stale job"
+            try:
+                result = self.rpc.call("hegemon_submitPoolShare", dict(payload))
+            except NodeRPCError as exc:
+                if (exc.code != -32602 or exc.message not in
+                        (BUSY_SUBMISSION_MESSAGE, FUTURE_SUBMISSION_MESSAGE)):
+                    return False, exc.message
+                if attempt + 1 == MAX_BUSY_SUBMISSION_ATTEMPTS:
+                    return False, "node import busy; retry budget exhausted"
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False, "stale job"
+                time.sleep(min(BUSY_SUBMISSION_DELAY_SECONDS, remaining))
+                # Refresh availability, parent and retained-job cache before
+                # every retry. Same-parent older snapshots remain eligible.
+                try:
+                    if time.monotonic() >= deadline or not self.poll_once(deadline):
+                        return False, "stale job"
+                except Exception as error:
+                    LOG.warning("solution retry work refresh failed: %s", error)
+                    return False, "node RPC unavailable"
+                continue
+            except Exception as exc:
+                LOG.warning("node rejected solution RPC: %s", exc)
+                return False, "node RPC unavailable"
+            if not isinstance(result, dict) or result.get("accepted") is not True:
+                reason = result.get("error") if isinstance(result, dict) else None
+                return False, str(reason or "node rejected solution")
+            return True, None
+        return False, "node import busy; retry budget exhausted"
+
     def start_client(self, client: Client) -> None:
         with self.lock:
             used = {active.extranonce1 for active in self.clients}
-            while client.extranonce1 in used:
-                client.extranonce1 = secrets.token_bytes(EXTRANONCE1_BYTES)
+            while len(client.extranonce1) != self.extranonce1_bytes or client.extranonce1 in used:
+                client.extranonce1 = secrets.token_bytes(self.extranonce1_bytes)
             client.start_writer()
             self.clients.add(client)
 
@@ -350,17 +581,41 @@ class Pool:
                     "error": [20, error, None] if error else None}
 
         if method == "mining.configure":
-            if not params or not isinstance(params[0], list):
+            if (len(params) != 2 or not isinstance(params[0], list)
+                    or not all(isinstance(code, str) and code for code in params[0])
+                    or not isinstance(params[1], dict)):
                 return reply(error="invalid configure request")
-            return reply({extension: ("00000000" if extension == "version-rolling.mask" else False)
-                          for extension in params[0] if isinstance(extension, str)}
-                         | ({"version-rolling.mask": "00000000"}
-                            if "version-rolling" in params[0] else {}))
+            result = {extension: False for extension in params[0]}
+            if "version-rolling" in params[0]:
+                try:
+                    requested = int(fixed_hex(params[1].get("version-rolling.mask", "ffffffff"),
+                                              8, "version-rolling.mask"), 16)
+                    minimum = params[1].get("version-rolling.min-bit-count")
+                    if type(minimum) is not int or minimum < 0:
+                        raise ValueError("version-rolling.min-bit-count must be a nonnegative integer")
+                except ValueError as exc:
+                    result["version-rolling"] = str(exc)
+                    return reply(result)
+                with self.lock:
+                    # A zero mask still negotiates the extension. An activation
+                    # or reorganization can update it with set_version_mask.
+                    server_mask = self.current.version_rolling_mask if self.current else 0
+                    mask = requested & server_mask
+                    client.version_rolling = True
+                    client.miner_version_mask = requested
+                    client.version_rolling_mask = mask
+                result.update({"version-rolling": True, "version-rolling.mask": f"{mask:08x}"})
+                if mask.bit_count() < minimum:
+                    # BIP310 treats the minimum as diagnostic; the miner may
+                    # choose degraded operation and remains connected.
+                    LOG.info("miner requests %d version bits; available intersection has %d",
+                             minimum, mask.bit_count())
+            return reply(result)
         if method == "mining.subscribe":
             client.subscribed = True
             return reply([[ ["mining.set_difficulty", "hegemon"],
                             ["mining.notify", "hegemon"] ],
-                          client.extranonce1.hex(), EXTRANONCE2_BYTES])
+                          client.extranonce1.hex(), self.extranonce2_bytes])
         if method == "mining.authorize":
             ok = (client.subscribed and len(params) == 2
                   and isinstance(params[0], str) and isinstance(params[1], str)
@@ -371,13 +626,14 @@ class Pool:
         if method == "mining.submit":
             if not client.authorized:
                 return reply(False, "unauthorized")
-            if len(params) != 5 or params[0] != self.worker:
+            if len(params) != (6 if client.version_rolling else 5) or params[0] != self.worker:
                 return reply(False, "invalid submit parameters")
             try:
                 job_id = params[1]
-                ex2 = fixed_hex(params[2], 8, "extranonce2")
+                ex2 = fixed_hex(params[2], self.extranonce2_bytes * 2, "extranonce2")
                 ntime = fixed_hex(params[3], 8, "ntime")
                 nonce = fixed_hex(params[4], 8, "nonce")
+                bits = int(fixed_hex(params[5], 8, "version_bits"), 16) if client.version_rolling else 0
             except ValueError as exc:
                 return reply(False, str(exc))
             if not isinstance(job_id, str):
@@ -385,13 +641,22 @@ class Pool:
             with self.lock:
                 job = self.jobs.get(job_id)
                 if (job is None or job_id != job.job_id or job_id not in client.job_ids
-                        or job.expires_at <= time.time()):
+                        or job.expired()):
                     return reply(False, "stale job")
-                if ntime != job.ntime:
-                    return reply(False, "ntime rolling is disabled")
+                try:
+                    job.validate_ntime(ntime)
+                except ValueError as exc:
+                    return reply(False, str(exc))
+                if bits & ~client.version_rolling_mask:
+                    return reply(False, "version bits exceed negotiated mask")
+                mask = client.version_rolling_mask if client.version_rolling else 0
+                mining_version = f"{(int(job.version, 16) & ~mask) | bits:08x}"
                 extranonce = client.extranonce1 + bytes.fromhex(ex2)
-                key = (job_id, extranonce, ntime, nonce)
-                header = job.header(extranonce, nonce)
+                key = (job_id, extranonce, ntime, nonce, mining_version)
+                try:
+                    header = job.header(extranonce, nonce, mining_version, ntime)
+                except ValueError as exc:
+                    return reply(False, str(exc))
                 value = int.from_bytes(sha256d(header), "little")
                 is_network_solution = value <= job.network_target
                 if (key in self.seen or key in self.network_pending
@@ -403,35 +668,34 @@ class Pool:
                     if len(self.network_pending) >= self.max_clients:
                         return reply(False, "network submission capacity reached")
                     self.network_pending.add(key)
+                    token, epoch = object(), self.work_epoch
+                    self.network_pending_tokens[key] = token
                 else:
                     self.seen[key] = None
                     if len(self.seen) > MAX_SEEN_SHARES:
                         self.seen.popitem(last=False)
             if is_network_solution:
-                try:
-                    result = self.rpc.call("hegemon_submitPoolShare", {
-                        "job_id": job_id, "nonce": nonce, "extranonce": extranonce.hex(),
-                        "ntime": ntime,
-                    })
-                except Exception as exc:
-                    LOG.warning("node rejected solution RPC: %s", exc)
-                    with self.lock:
-                        self.network_pending.discard(key)
-                    return reply(False, "node RPC unavailable")
-                if not isinstance(result, dict) or result.get("accepted") is not True:
-                    reason = result.get("error") if isinstance(result, dict) else None
-                    with self.lock:
-                        self.network_pending.discard(key)
-                    return reply(False, str(reason or "node rejected solution"))
+                accepted, reason = self._submit_network_solution(key, job, token, epoch, {
+                    "job_id": job_id, "nonce": nonce, "extranonce": extranonce.hex(),
+                    "ntime": ntime, "mining_version": mining_version,
+                })
                 with self.lock:
-                    self.network_pending.discard(key)
-                    self.network_success[key] = None
-                    if len(self.network_success) > MAX_NETWORK_SUCCESS:
-                        self.network_success.popitem(last=False)
+                    # A parent/unavailable transition may have cleared the old
+                    # reservation during RPC. Never populate the new epoch.
+                    if self.network_pending_tokens.get(key) is token:
+                        self.network_pending_tokens.pop(key)
+                        self.network_pending.discard(key)
+                        if accepted and self.work_epoch == epoch:
+                            self.network_success[key] = None
+                            if len(self.network_success) > MAX_NETWORK_SUCCESS:
+                                self.network_success.popitem(last=False)
+                if not accepted:
+                    return reply(False, reason)
             return reply(True)
         if method == "mining.extranonce.subscribe":
-            # extranonce1 stays fixed for the connection. Some rental
-            # proxies disconnect before authorization if this is refused.
+            # extranonce1 never changes for a connection, so the subscription
+            # is satisfied without ever sending mining.set_extranonce. Some
+            # rental proxies drop the session when this is refused.
             return reply(True)
         if method == "mining.suggest_difficulty":
             return reply(False)
@@ -483,16 +747,26 @@ class _Handler(socketserver.StreamRequestHandler):
                     client.send({"id": None, "result": None,
                                  "error": [20, "invalid JSON", None]})
                     continue
-                response = self.server.pool.handle(client, request)
+                if isinstance(request, dict) and request.get("method") == "mining.configure":
+                    # Keep a negotiated mask's response ordered with poller
+                    # mask updates. Solution handlers must not hold this lock:
+                    # their bounded import-busy retries refresh work themselves.
+                    with self.server.pool.poll_lock:
+                        response = self.server.pool.handle(client, request)
+                        if response is not None:
+                            client.send(response)
+                else:
+                    response = self.server.pool.handle(client, request)
+                    if response is not None:
+                        client.send(response)
                 if response is not None:
-                    client.send(response)
                     if (isinstance(request, dict) and request.get("method") == "mining.authorize"
                             and response.get("result") is True):
                         with self.server.pool.lock:
                             job = self.server.pool.current
                         client.event("mining.set_difficulty",
                                      [self.server.pool.announced_difficulty(job)])
-                        if job is not None and job.expires_at > time.time():
+                        if job is not None and not job.expired():
                             client.job_ids.add(job.job_id)
                             client.event("mining.notify", job.notify())
         except (TimeoutError, OSError, BrokenPipeError):
@@ -515,6 +789,8 @@ def main() -> None:
     parser.add_argument("--share-difficulty", default="0.001")
     parser.add_argument("--poll-seconds", type=float, default=2.0)
     parser.add_argument("--max-clients", type=int, default=32)
+    parser.add_argument("--extranonce2-bytes", type=int, default=EXTRANONCE2_BYTES,
+                        help="miner extranonce bytes (default 8; use 4 for 24+4 compatibility; total stays 28)")
     args = parser.parse_args()
     if not ipaddress.ip_address(args.bind).is_loopback and not args.allow_public_bind:
         parser.error("non-loopback bind requires --allow-public-bind")
@@ -525,7 +801,8 @@ def main() -> None:
         parser.error(f"set nonempty {args.password_env}")
     try:
         pool = Pool(NodeRPC(args.rpc_url, os.environ.get(args.rpc_token_env)),
-                    args.worker, password, args.share_difficulty, args.max_clients)
+                    args.worker, password, args.share_difficulty, args.max_clients,
+                    args.extranonce2_bytes)
     except ValueError as exc:
         parser.error(str(exc))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")

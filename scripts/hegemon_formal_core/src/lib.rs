@@ -174,16 +174,29 @@ const REQUIRED_MECHANIZED_ASSUMPTION_TRACKS: &[(&str, &[&str])] = &[
 const EXPECTED_MECHANIZED_ASSUMPTION_PROPOSITION_BLAKE3: &str =
     "51512c473f20c40c3a88b9f2a1ba0d2e81b9a25a6591c025967b306121801657";
 const EXPECTED_FORMAL_SOURCE_TREE_BLAKE3: &str =
-    "7db8137812a35929fd2df93ad0ff780c485f212f48a333720f6cbe855cc2eb92";
+    "62db69e3769104b36481282e5e487c8682e2e94c24db87ca67d8a8544debb033";
 const PROGRESS_PERCENT_EPSILON: f64 = 0.0001;
 const CLAIMS_SCHEMA_VERSION: u32 = 2;
 const BLUEPRINT_SCHEMA_VERSION: u32 = 2;
 const ACTIVE_GOAL_SCHEMA_VERSION: u32 = 2;
-const CLAIM_BASELINE_ID: &str = "hegemon-formal-security-claims-2026-08-17-v1";
+const CLAIM_BASELINE_ID: &str = "hegemon-formal-security-claims-2026-11-08-treasury-candidate-v2";
 const EXPECTED_CLAIM_BASELINE_BLAKE3: &str =
-    "c27b47f4d9e82a86ad82b1a0b0d116586a35b7af47ea5755d98fd9e440d4841d";
+    "2f1dd53c1fa6adc2737fe7fab661b05b48569ad49346d06bd96aee8a0b97ec0f";
 const CONDITIONAL_SMALLWOOD_CLAIM_ID: &str =
     "formal.deployed-smallwood-no-counterfeit-critical-path";
+// These source-compatible historical implications use absolute injectivity,
+// not computational collision resistance. Never restore their security credit
+// by moving them to another claim; use explicit collision-certificate reductions.
+const RETIRED_INJECTIVITY_SECURITY_ROOTS: &[&str] = &[
+    "Hegemon.Transaction.SmallWoodProductionConstraintRefinement.production_hash_collision_resistance_binds_canonical_output_value_and_asset",
+    "Hegemon.Transaction.SmallWoodProductionConstraintRefinement.production_poseidon2_no_collision_binds_accepted_output_value_and_asset",
+    "Hegemon.Transaction.SmallWoodProductionConstraintRefinement.production_output_row_hash_binding_rejects_opening_substitution",
+    "Hegemon.Transaction.SmallWoodProductionConstraintRefinement.production_output_row_hash_binding_preserves_canonical_value_and_asset",
+    "Hegemon.Transaction.SmallWoodProductionConstraintRefinement.production_output_opening_bindings_are_unique",
+    "Hegemon.Consensus.AcceptedSmallWoodBlockComposition.accepted_deployed_smallwood_block_of_assumed_transaction_relations_and_poseidon_boundaries_yields_no_counterfeit_critical_path",
+    "Hegemon.Consensus.AcceptedSmallWoodBlockComposition.accepted_deployed_smallwood_block_under_explicit_semantic_and_poseidon_boundaries_yields_no_counterfeit_critical_path",
+    "HegemonCrypto.SmallWood.ProductionSupplyChain.accepted_block_given_caller_extraction_semantic_refinement_and_output_security_yields_no_counterfeit",
+];
 const REQUIRED_GOVERNANCE_GATE_ID: &str = "formal-governance-focused-tests";
 const REQUIRED_GOVERNANCE_GATE_COMMAND: &str =
     "cargo test --quiet --manifest-path scripts/hegemon_formal_core/Cargo.toml governance_";
@@ -2166,6 +2179,9 @@ pub fn check_formal_inventory(root: &Path) -> Result<InventoryReport> {
         "formal/lean/Hegemon/Consensus/StatementAnchorAdmission.lean",
         "formal/lean/Hegemon/Consensus/GenerateStatementAnchorAdmissionVectors.lean",
         "formal/lean/Hegemon/Consensus/Supply.lean",
+        "formal/lean/Hegemon/Consensus/TreasuryBatchSupply.lean",
+        "formal/lean/Hegemon/Consensus/GenerateTreasuryBatchSupplyVectors.lean",
+        "formal/core/treasury_batch_supply_vectors.json",
         "formal/lean/Hegemon/Consensus/GenerateSupplyVectors.lean",
         "formal/lean/Hegemon/Consensus/SupplyInvariant.lean",
         "formal/lean/Hegemon/Consensus/GenerateSupplyInvariantVectors.lean",
@@ -2571,6 +2587,14 @@ fn validate_conditional_smallwood_claim(claim: &SecurityClaim) -> Result<()> {
 }
 
 fn validate_lean_theorem_evidence(root: &Path, claim: &SecurityClaim) -> Result<BTreeSet<String>> {
+    for theorem in &claim.lean_theorems {
+        ensure!(
+            !RETIRED_INJECTIVITY_SECURITY_ROOTS.contains(&theorem.as_str()),
+            "{} lists retired absolute-injectivity root {}; use a pair-specific collision reduction",
+            claim.id,
+            theorem
+        );
+    }
     if claim.claim_class != "lean_theorem" {
         ensure!(
             claim.lean_theorems.is_empty(),
@@ -5778,6 +5802,30 @@ fn validate_rust_implementation_binding(
                 rust_body_has_use_shadow(body, &binding.callee),
                 rust_body_has_closure_parameter_shadow(body, &binding.callee),
             );
+            if result_obligation == ResultObligation::MustReturnRpcAdmissionError {
+                ensure!(
+                    !rust_function_parameter_binds_callee(&sanitized, function, "rpc_error")
+                        && !rust_body_has_local_shadow_of_callee(body, "rpc_error"),
+                    "{} RPC admission error mapper is locally shadowed in {}",
+                    claim_id,
+                    caller
+                );
+            }
+            if result_obligation == ResultObligation::MustGuardPublicSubmissionRoute {
+                ensure!(
+                    binding.callee == "public_submit_action_route_allowed"
+                        && rust_public_submission_permit_parameter_is_bound(&sanitized, function)
+                        && !rust_body_has_local_shadow_of_callee(body, "public_permit")
+                        && find_rust_token(body, "use", 0).is_none()
+                        && find_rust_token(body, "mod", 0).is_none()
+                        && find_rust_token(body, "macro_rules", 0).is_none()
+                        && !rust_function_parameter_binds_callee(&sanitized, function, "Err")
+                        && !rust_body_has_local_shadow_of_callee(body, "Err"),
+                    "{} public submission route guard lacks its exact unshadowed permit/error binding in {}",
+                    claim_id,
+                    caller
+                );
+            }
             let call_sites = rust_bound_callee_call_sites(
                 body,
                 &binding.callee,
@@ -5897,9 +5945,11 @@ fn validate_rust_implementation_order(
         )
         .into_iter()
         .filter(|call| {
-            if constraint_result_obligation
-                == ResultObligation::MustPropagateSharedSledTransactionResult
-            {
+            if matches!(
+                constraint_result_obligation,
+                ResultObligation::MustPropagateSharedSledTransactionResult
+                    | ResultObligation::MustGuardPublicSubmissionRoute
+            ) {
                 rust_call_is_direct_binding_evidence(
                     body,
                     raw_body,
@@ -6016,6 +6066,10 @@ fn validate_rust_implementation_order(
 enum ResultObligation {
     None,
     MustPropagateResult,
+    MustReturnResultIsOk,
+    MustReturnMatchErrPayload,
+    MustReturnRpcAdmissionError,
+    MustGuardPublicSubmissionRoute,
     MustPropagateSharedSledTransactionResult,
     MustCheckResultFailClosed,
     MustReturnSubmitActionRejection,
@@ -6027,6 +6081,9 @@ enum ResultObligation {
     MustGuardFalseFailClosed,
     MustMatchSomeOrReturnSupplyDeltaInvalid,
     MustMatchSomeAndCompareSupplyClaim,
+    MustDispatchInactiveTreasuryToLegacy,
+    MustDispatchMissingIssuanceToLegacy,
+    MustPreserveInactiveLegacyOverride,
 }
 
 fn parse_result_obligation(
@@ -6037,6 +6094,14 @@ fn parse_result_obligation(
     match raw {
         None => Ok(ResultObligation::None),
         Some("must_propagate_result") => Ok(ResultObligation::MustPropagateResult),
+        Some("must_return_result_is_ok") => Ok(ResultObligation::MustReturnResultIsOk),
+        Some("must_return_match_err_payload") => Ok(ResultObligation::MustReturnMatchErrPayload),
+        Some("must_return_rpc_admission_error") => {
+            Ok(ResultObligation::MustReturnRpcAdmissionError)
+        }
+        Some("must_guard_public_submission_route") => {
+            Ok(ResultObligation::MustGuardPublicSubmissionRoute)
+        }
         Some("must_propagate_shared_sled_transaction_result") => {
             Ok(ResultObligation::MustPropagateSharedSledTransactionResult)
         }
@@ -6059,6 +6124,15 @@ fn parse_result_obligation(
         Some("must_match_some_or_return_supply_delta_invalid") => {
             Ok(ResultObligation::MustMatchSomeOrReturnSupplyDeltaInvalid)
         }
+        Some("must_preserve_inactive_legacy_override") => {
+            Ok(ResultObligation::MustPreserveInactiveLegacyOverride)
+        }
+        Some("must_dispatch_missing_issuance_to_legacy") => {
+            Ok(ResultObligation::MustDispatchMissingIssuanceToLegacy)
+        }
+        Some("must_dispatch_inactive_treasury_to_legacy") => {
+            Ok(ResultObligation::MustDispatchInactiveTreasuryToLegacy)
+        }
         Some("must_match_some_and_compare_supply_claim") => {
             Ok(ResultObligation::MustMatchSomeAndCompareSupplyClaim)
         }
@@ -6075,6 +6149,12 @@ fn result_obligation_error_suffix(obligation: ResultObligation) -> &'static str 
     match obligation {
         ResultObligation::None => "",
         ResultObligation::MustPropagateResult => " with propagated result",
+        ResultObligation::MustReturnResultIsOk => " with exactly returned Result::is_ok predicate",
+        ResultObligation::MustReturnMatchErrPayload => " with exactly returned Err match payload",
+        ResultObligation::MustReturnRpcAdmissionError => " with exact RPC admission error dataflow",
+        ResultObligation::MustGuardPublicSubmissionRoute => {
+            " with exact conditional public submission route rejection"
+        }
         ResultObligation::MustPropagateSharedSledTransactionResult => {
             " with propagated shared sled transaction result"
         }
@@ -6092,6 +6172,15 @@ fn result_obligation_error_suffix(obligation: ResultObligation) -> &'static str 
         ResultObligation::MustReturnTupleResultComponent => " with returned tuple result component",
         ResultObligation::MustResetWorkTemplateOnErr => " with empty work-template fallback",
         ResultObligation::MustGuardFalseFailClosed => " with fail-closed false guard handling",
+        ResultObligation::MustPreserveInactiveLegacyOverride => {
+            " with inactive replay override explicitly None"
+        }
+        ResultObligation::MustDispatchMissingIssuanceToLegacy => {
+            " with exact actual-issued/legacy replay dispatch"
+        }
+        ResultObligation::MustDispatchInactiveTreasuryToLegacy => {
+            " with exact inactive treasury legacy dispatch"
+        }
         ResultObligation::MustMatchSomeOrReturnSupplyDeltaInvalid => {
             " with supply-delta invalid match handling"
         }
@@ -7027,9 +7116,143 @@ fn rust_bound_callee_call_sites(
             },
         ));
     }
+    if rust_public_admission_receiver_is_bound(
+        body,
+        ident,
+        caller,
+        full_source,
+        test_module_spans,
+        functions,
+    ) {
+        calls.extend(rust_qualified_call_sites(
+            body,
+            &RustCallSelector {
+                segments: vec![
+                    "node".to_owned(),
+                    "public_rpc_admission".to_owned(),
+                    ident.to_owned(),
+                ],
+                separators: vec![
+                    RustCallSelectorSeparator::Member,
+                    RustCallSelectorSeparator::Member,
+                ],
+            },
+        ));
+    }
     calls.sort_by_key(|call| (call.start, call.close_paren));
     calls.dedup_by_key(|call| (call.start, call.close_paren));
     calls
+}
+
+/// Resolve only the concrete production public-admission field chain. A method
+/// with the same name on an arbitrary parameter or rebound local is not evidence.
+fn rust_public_admission_receiver_is_bound(
+    body: &str,
+    ident: &str,
+    caller: &RustFunctionSpan,
+    source: &str,
+    test_module_spans: &[(usize, usize)],
+    functions: &[RustFunctionSpan],
+) -> bool {
+    if !matches!(
+        ident,
+        "try_request" | "try_submit" | "charge_request" | "charge_submission"
+    ) || rust_body_has_local_shadow_of_callee(body, "node")
+        || !functions.iter().any(|f| {
+            f.name == ident
+                && f.impl_type.as_deref() == Some("PublicRpcAdmission")
+                && !f.is_test_only(source, test_module_spans)
+        })
+    {
+        return false;
+    }
+    let params = &source[caller.parameters_start..caller.parameters_end];
+    let Ok(signature) = syn::parse_str::<syn::ItemFn>(&format!("fn receiver({params}) {{}}"))
+    else {
+        return false;
+    };
+    let parameter_matches = signature.sig.inputs.iter().any(|arg| {
+        let syn::FnArg::Typed(arg) = arg else {
+            return false;
+        };
+        if !arg.attrs.is_empty() || !syn_plain_pat_ident_is(&arg.pat, "node") {
+            return false;
+        }
+        let syn::Type::Reference(reference) = arg.ty.as_ref() else {
+            return false;
+        };
+        if reference.mutability.is_some() {
+            return false;
+        }
+        let syn::Type::Path(ty) = reference.elem.as_ref() else {
+            return false;
+        };
+        if ty.qself.is_some() || ty.path.leading_colon.is_some() || ty.path.segments.len() != 1 {
+            return false;
+        }
+        let segment = &ty.path.segments[0];
+        if segment.ident == "NativeNode" && matches!(segment.arguments, syn::PathArguments::None) {
+            return true;
+        }
+        let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
+            return false;
+        };
+        segment.ident == "Arc"
+            && args.colon2_token.is_none()
+            && args.args.len() == 1
+            && matches!(&args.args[0], syn::GenericArgument::Type(syn::Type::Path(inner))
+                if inner.qself.is_none() && inner.path.is_ident("NativeNode"))
+    });
+    if !parameter_matches {
+        return false;
+    }
+    let mut cursor = 0;
+    let mut matches = 0;
+    while let Some(start) = find_rust_token(source, "struct", cursor) {
+        cursor = start + "struct".len();
+        let name = skip_ascii_whitespace(source, cursor);
+        let Some(after_name) = rust_token_at(source, "NativeNode", name) else {
+            continue;
+        };
+        if test_module_spans
+            .iter()
+            .any(|(from, to)| *from <= start && start < *to)
+            || preceding_rust_attrs_contain_non_production_cfg(source, start)
+            || rust_position_is_inside_spans(start, &rust_macro_body_spans(source))
+        {
+            continue;
+        }
+        let open = skip_ascii_whitespace(source, after_name);
+        if source.as_bytes().get(open) != Some(&b'{') {
+            return false;
+        }
+        let Ok(close) = match_rust_brace(source, open) else {
+            return false;
+        };
+        let Ok(node) = syn::parse_str::<syn::ItemStruct>(&source[start..=close]) else {
+            return false;
+        };
+        let fields = node
+            .fields
+            .iter()
+            .filter(|field| {
+                field
+                    .ident
+                    .as_ref()
+                    .is_some_and(|id| id == "public_rpc_admission")
+            })
+            .collect::<Vec<_>>();
+        if fields.len() != 1
+            || !fields[0].attrs.is_empty()
+            || !matches!(&fields[0].ty, syn::Type::Path(ty)
+                if ty.qself.is_none() && ty.path.is_ident("PublicRpcAdmission"))
+        {
+            return false;
+        }
+        matches += 1;
+        cursor = close + 1;
+    }
+    matches == 1
 }
 
 fn rust_same_impl_method_exists(
@@ -7268,6 +7491,16 @@ fn call_satisfies_result_obligation(
     match obligation {
         ResultObligation::None => true,
         ResultObligation::MustPropagateResult => call_result_is_propagated(source, call),
+        ResultObligation::MustReturnResultIsOk => call_result_is_exact_returned_is_ok(source, call),
+        ResultObligation::MustReturnMatchErrPayload => {
+            call_result_match_returns_exact_err_payload(source, call)
+        }
+        ResultObligation::MustReturnRpcAdmissionError => {
+            call_result_returns_rpc_admission_error(source, raw_source, call)
+        }
+        ResultObligation::MustGuardPublicSubmissionRoute => {
+            call_bool_guards_public_submission_route(source, raw_source, call)
+        }
         ResultObligation::MustPropagateSharedSledTransactionResult => {
             call_result_is_propagated(source, call)
         }
@@ -7293,6 +7526,15 @@ fn call_satisfies_result_obligation(
         ResultObligation::MustGuardFalseFailClosed => {
             call_bool_false_guard_is_fail_closed(source, call)
         }
+        ResultObligation::MustPreserveInactiveLegacyOverride => {
+            call_preserves_inactive_legacy_override(source, call)
+        }
+        ResultObligation::MustDispatchMissingIssuanceToLegacy => {
+            call_dispatches_missing_issuance_to_legacy(source, call)
+        }
+        ResultObligation::MustDispatchInactiveTreasuryToLegacy => {
+            call_dispatches_inactive_treasury_to_legacy(source, call)
+        }
         ResultObligation::MustMatchSomeOrReturnSupplyDeltaInvalid => {
             call_option_matches_some_or_returns_supply_delta_invalid(source, call)
         }
@@ -7300,6 +7542,490 @@ fn call_satisfies_result_obligation(
             call_option_matches_some_and_compares_supply_claim(source, call)
         }
     }
+}
+
+/// Pin the sole override assignment and its inactive None branch before replay.
+/// This bounded syntactic guard does not prove the active note-value projection.
+fn call_preserves_inactive_legacy_override(source: &str, call: &RustCallSite) -> bool {
+    // Result obligations receive an already-delimited function body, with call
+    // offsets relative to that slice; there is no `fn` declaration to parse.
+    let context = rust_statement_context(source, call.start);
+    let Some(outer) = context.block_path.first().copied() else {
+        return false;
+    };
+    let Ok(outer_end) = match_rust_brace(source, outer) else {
+        return false;
+    };
+    let body = &source[outer + 1..outer_end];
+    let compact = body.split_whitespace().collect::<String>();
+    if !compact.starts_with("input.issued_coinbase_amount=ifpolicy.active_at(input.height){")
+        || compact.matches("input.issued_coinbase_amount").count() != 1
+    {
+        return false;
+    }
+    let Some(relative_open) = body.find('{') else {
+        return false;
+    };
+    let Ok(then_end) = match_rust_brace(source, outer + 1 + relative_open) else {
+        return false;
+    };
+    let suffix = &source[then_end + 1..call.start];
+    let suffix_compact = suffix.split_whitespace().collect::<String>();
+    if !suffix_compact.starts_with("else{None};") {
+        return false;
+    }
+    source[skip_ascii_whitespace(
+        source,
+        call.start + "evaluate_native_block_replay_refinement".len(),
+    ) + 1..call.close_paren]
+        .trim_start()
+        .starts_with("input,")
+}
+
+/// Pin the whole small replay supply selector, including actual checked-add
+/// and the legacy None branch. Admission of the supplied amount remains separate.
+fn call_dispatches_missing_issuance_to_legacy(source: &str, call: &RustCallSite) -> bool {
+    let context = rust_statement_context(source, call.start);
+    let Some(outer) = context.block_path.first().copied() else {
+        return false;
+    };
+    let Ok(outer_end) = match_rust_brace(source, outer) else {
+        return false;
+    };
+    let compact = source[outer + 1..outer_end]
+        .split_whitespace()
+        .collect::<String>()
+        .replace(",)", ")")
+        .replace(",}", "}");
+    compact == "matchinput.issued_coinbase_amount{Some(amount)=>input.parent_supply.checked_add(u128::from(amount)),None=>expected_native_supply_from_parts(input.parent_supply,input.height,input.fee_total,input.has_coinbase)}"
+}
+
+/// The inactive branch must be the first statement and return the bound legacy
+/// result unchanged. This is deliberately a bounded source guard, not a proof
+/// that the active branch refines the historical monetary model.
+fn call_dispatches_inactive_treasury_to_legacy(source: &str, call: &RustCallSite) -> bool {
+    let context = rust_statement_context(source, call.start);
+    if context.block_path.len() != 2 {
+        return false;
+    }
+    let outer = context.block_path[0];
+    let guard = context.block_path[1];
+    let condition = source[outer + 1..guard]
+        .split_whitespace()
+        .collect::<String>();
+    if condition != "if!policy.active_at(height)" {
+        return false;
+    }
+    let expression_start = rust_call_expression_start(source, call.start);
+    if source[guard + 1..expression_start].trim() != "return" {
+        return false;
+    }
+    let Ok(end) = match_rust_brace(source, guard) else {
+        return false;
+    };
+    matches!(source[call.close_paren + 1..end].trim(), ";" | "")
+}
+
+/// Deliberately narrow: the entire caller body must return exactly the direct
+/// bound Result call's is_ok() value. No rebinding, boolean operators, method
+/// adapters, early returns, or unrelated statements receive this obligation.
+fn call_result_is_exact_returned_is_ok(source: &str, call: &RustCallSite) -> bool {
+    let context = rust_statement_context(source, call.start);
+    if context.block_path.len() != 1 {
+        return false;
+    }
+    let Some(block_start) = context.block_path.first().copied() else {
+        return false;
+    };
+    let expression_start = rust_call_expression_start(source, call.start);
+    let prefix = source[block_start + 1..expression_start].trim();
+    if !matches!(prefix, "" | "return") {
+        return false;
+    }
+    let dot = skip_ascii_whitespace(source, call.close_paren + 1);
+    if source.as_bytes().get(dot) != Some(&b'.') {
+        return false;
+    }
+    let method = skip_ascii_whitespace(source, dot + 1);
+    let Some(method_end) = rust_token_at(source, "is_ok", method) else {
+        return false;
+    };
+    let open = skip_ascii_whitespace(source, method_end);
+    if source.as_bytes().get(open) != Some(&b'(') {
+        return false;
+    }
+    let Ok(close) = match_rust_paren(source, open) else {
+        return false;
+    };
+    if !source[open + 1..close].trim().is_empty() {
+        return false;
+    }
+    let Ok(block_end) = match_rust_brace(source, block_start) else {
+        return false;
+    };
+    let suffix = source[close + 1..block_end].trim();
+    if prefix == "return" {
+        matches!(suffix, "" | ";")
+    } else {
+        suffix.is_empty()
+    }
+}
+
+/// Returning the exact payload of the bound Result's Err arm is distinct from
+/// inventing a fail-closed literal. This supports HTTP denial-response handoff
+/// without accepting arbitrary returned values as evidence of rejection.
+fn call_result_match_returns_exact_err_payload(source: &str, call: &RustCallSite) -> bool {
+    let context = rust_statement_context(source, call.start);
+    let expression_start = rust_call_expression_start(source, call.start);
+    let prefix = source[context.current_statement_start()..expression_start].trim();
+    if prefix != "match" && !prefix.ends_with("= match") {
+        return false;
+    }
+    let open = skip_ascii_whitespace(source, call.close_paren + 1);
+    if source.as_bytes().get(open) != Some(&b'{') {
+        return false;
+    }
+    let Ok(close) = match_rust_brace(source, open) else {
+        return false;
+    };
+    let Ok(matched) =
+        syn::parse_str::<syn::ExprMatch>(&format!("match bound_result {}", &source[open..=close]))
+    else {
+        return false;
+    };
+    let mut error_arms = 0;
+    for arm in &matched.arms {
+        if !arm.attrs.is_empty() || arm.guard.is_some() {
+            return false;
+        }
+        let syn::Pat::TupleStruct(pattern) = &arm.pat else {
+            return false;
+        };
+        if !pattern.attrs.is_empty()
+            || pattern.qself.is_some()
+            || pattern.path.leading_colon.is_some()
+            || pattern.path.segments.len() != 1
+            || pattern.elems.len() != 1
+        {
+            return false;
+        }
+        let segment = &pattern.path.segments[0];
+        if !matches!(segment.arguments, syn::PathArguments::None) {
+            return false;
+        }
+        if segment.ident == "Ok" {
+            continue;
+        }
+        if segment.ident != "Err" {
+            return false;
+        }
+        error_arms += 1;
+        let syn::Pat::Ident(payload) = &pattern.elems[0] else {
+            return false;
+        };
+        if !payload.attrs.is_empty()
+            || payload.by_ref.is_some()
+            || payload.mutability.is_some()
+            || payload.subpat.is_some()
+        {
+            return false;
+        }
+        let returned = match arm.body.as_ref() {
+            syn::Expr::Return(returned) => returned,
+            syn::Expr::Block(block)
+                if block.attrs.is_empty()
+                    && block.label.is_none()
+                    && block.block.stmts.len() == 1 =>
+            {
+                let syn::Stmt::Expr(syn::Expr::Return(returned), _) = &block.block.stmts[0] else {
+                    return false;
+                };
+                returned
+            }
+            _ => return false,
+        };
+        if !returned.attrs.is_empty()
+            || !returned
+                .expr
+                .as_deref()
+                .is_some_and(|value| syn_plain_path_is(value, &payload.ident.to_string()))
+        {
+            return false;
+        }
+    }
+    error_arms == 1
+}
+
+fn syn_single_plain_identifier(pattern: &syn::Pat) -> Option<String> {
+    let syn::Pat::Ident(ident) = pattern else {
+        return None;
+    };
+    (ident.attrs.is_empty()
+        && ident.by_ref.is_none()
+        && ident.mutability.is_none()
+        && ident.subpat.is_none())
+    .then(|| ident.ident.to_string())
+}
+
+fn syn_exact_rpc_error_return(expression: &syn::Expr, payload: &str) -> bool {
+    let returned = match expression {
+        syn::Expr::Return(returned) => returned,
+        syn::Expr::Block(block)
+            if block.attrs.is_empty() && block.label.is_none() && block.block.stmts.len() == 1 =>
+        {
+            let syn::Stmt::Expr(syn::Expr::Return(returned), _) = &block.block.stmts[0] else {
+                return false;
+            };
+            returned
+        }
+        _ => return false,
+    };
+    if !returned.attrs.is_empty() {
+        return false;
+    }
+    let Some(value) = returned.expr.as_deref() else {
+        return false;
+    };
+    let Some(error) = syn_call_path_is(value, &["rpc_error"]) else {
+        return false;
+    };
+    if !error.attrs.is_empty() || error.args.len() != 3 || !syn_plain_path_is(&error.args[0], "id")
+    {
+        return false;
+    }
+    [(&error.args[1], "code"), (&error.args[2], "message")]
+        .iter()
+        .all(|(value, method)| {
+            matches!(value, syn::Expr::MethodCall(call) if call.attrs.is_empty()
+            && call.method == *method && call.turbofish.is_none() && call.args.is_empty()
+            && syn_plain_path_is(&call.receiver, payload))
+        })
+}
+
+fn syn_exact_result_err_pattern(pattern: &syn::Pat) -> Option<String> {
+    let syn::Pat::TupleStruct(pattern) = pattern else {
+        return None;
+    };
+    if !pattern.attrs.is_empty()
+        || pattern.qself.is_some()
+        || !pattern.path.is_ident("Err")
+        || pattern.elems.len() != 1
+    {
+        return None;
+    }
+    syn_single_plain_identifier(&pattern.elems[0])
+}
+
+fn syn_exact_rpc_error_match(matched: &syn::ExprMatch) -> bool {
+    if !matched.attrs.is_empty() {
+        return false;
+    }
+    let mut errors = 0;
+    for arm in &matched.arms {
+        if !arm.attrs.is_empty() || arm.guard.is_some() {
+            return false;
+        }
+        if let Some(payload) = syn_exact_result_err_pattern(&arm.pat) {
+            errors += 1;
+            if !syn_exact_rpc_error_return(&arm.body, &payload) {
+                return false;
+            }
+        } else if !matches!(&arm.pat, syn::Pat::TupleStruct(pattern)
+            if pattern.attrs.is_empty() && pattern.qself.is_none()
+                && pattern.path.is_ident("Ok") && pattern.elems.len() == 1)
+        {
+            return false;
+        }
+    }
+    errors == 1
+}
+
+fn syn_exact_rpc_error_if_let(expression: &syn::Expr) -> Option<String> {
+    let syn::Expr::If(guard) = expression else {
+        return None;
+    };
+    if !guard.attrs.is_empty() || guard.else_branch.is_some() || guard.then_branch.stmts.len() != 1
+    {
+        return None;
+    }
+    let syn::Expr::Let(condition) = guard.cond.as_ref() else {
+        return None;
+    };
+    if !condition.attrs.is_empty() {
+        return None;
+    }
+    let payload = syn_exact_result_err_pattern(&condition.pat)?;
+    let syn::Expr::Path(result) = condition.expr.as_ref() else {
+        return None;
+    };
+    if !result.attrs.is_empty()
+        || result.qself.is_some()
+        || result.path.segments.len() != 1
+        || result.path.leading_colon.is_some()
+    {
+        return None;
+    }
+    let segment = &result.path.segments[0];
+    if !matches!(segment.arguments, syn::PathArguments::None) {
+        return None;
+    }
+    let syn::Stmt::Expr(returned, _) = &guard.then_branch.stmts[0] else {
+        return None;
+    };
+    syn_exact_rpc_error_return(returned, &payload).then(|| segment.ident.to_string())
+}
+
+/// Only the existing optional per-item accounting shape is accepted. Its else
+/// branch is literal Ok(()); its then branch is exactly one admission call.
+fn syn_conditional_rpc_charge(local: &syn::Local) -> Option<(String, &syn::Expr)> {
+    if !local.attrs.is_empty() {
+        return None;
+    }
+    let name = syn_single_plain_identifier(&local.pat)?;
+    let init = local.init.as_ref()?;
+    if init.diverge.is_some() {
+        return None;
+    }
+    let syn::Expr::If(branch) = init.expr.as_ref() else {
+        return None;
+    };
+    if !branch.attrs.is_empty()
+        || branch.then_branch.stmts.len() != 1
+        || !(syn_plain_path_is(&branch.cond, "submission")
+            || syn_plain_path_is(&branch.cond, "charge_additional_request"))
+    {
+        return None;
+    }
+    let syn::Stmt::Expr(charged, None) = &branch.then_branch.stmts[0] else {
+        return None;
+    };
+    let syn::Expr::MethodCall(call) = charged else {
+        return None;
+    };
+    if !call.attrs.is_empty()
+        || call.turbofish.is_some()
+        || call.args.len() != 1
+        || !syn_plain_path_is(&call.args[0], "peer")
+        || !matches!(
+            call.method.to_string().as_str(),
+            "charge_request" | "charge_submission"
+        )
+        || call.receiver.to_token_stream().to_string() != "node . public_rpc_admission"
+    {
+        return None;
+    }
+    let expected_condition = match call.method.to_string().as_str() {
+        "charge_request" => "charge_additional_request",
+        "charge_submission" => "submission",
+        _ => return None,
+    };
+    if !syn_plain_path_is(&branch.cond, expected_condition) {
+        return None;
+    }
+    let (_, otherwise) = branch.else_branch.as_ref()?;
+    let syn::Expr::Block(otherwise) = otherwise.as_ref() else {
+        return None;
+    };
+    if !otherwise.attrs.is_empty() || otherwise.label.is_some() || otherwise.block.stmts.len() != 1
+    {
+        return None;
+    }
+    let syn::Stmt::Expr(ok, None) = &otherwise.block.stmts[0] else {
+        return None;
+    };
+    let ok = syn_call_path_is(ok, &["Ok"])?;
+    if !ok.attrs.is_empty()
+        || ok.args.len() != 1
+        || !matches!(&ok.args[0], syn::Expr::Tuple(unit) if unit.attrs.is_empty() && unit.elems.is_empty())
+    {
+        return None;
+    }
+    Some((name, charged))
+}
+
+/// Exact production RPC denial dataflow. A direct match must return rpc_error
+/// with the bound error's code/message; optional accounting may interleave only
+/// the other bounded charge and exact error guards before checking its result.
+fn call_result_returns_rpc_admission_error(
+    source: &str,
+    raw_source: &str,
+    call: &RustCallSite,
+) -> bool {
+    let context = rust_statement_context(source, call.start);
+    let (Some(&outer_start), Some(&block_start)) =
+        (context.statement_starts.first(), context.block_path.first())
+    else {
+        return false;
+    };
+    let Ok(block_end) = match_rust_brace(source, block_start) else {
+        return false;
+    };
+    let Some((statement_end, true)) = top_level_statement_end_after(source, outer_start, block_end)
+    else {
+        return false;
+    };
+    if call.close_paren >= statement_end {
+        return false;
+    }
+    let Ok(syn::Stmt::Local(local)) =
+        syn::parse_str::<syn::Stmt>(&raw_source[outer_start..=statement_end])
+    else {
+        return false;
+    };
+    if !local.attrs.is_empty() || syn_single_plain_identifier(&local.pat).is_none() {
+        return false;
+    }
+    let Some(init) = &local.init else {
+        return false;
+    };
+    if init.diverge.is_some() {
+        return false;
+    }
+    let expression_start = rust_call_expression_start(source, call.start);
+    let Ok(bound_call) =
+        syn::parse_str::<syn::Expr>(&raw_source[expression_start..=call.close_paren])
+    else {
+        return false;
+    };
+    let bound_tokens = bound_call.to_token_stream().to_string();
+    if let syn::Expr::Match(matched) = init.expr.as_ref() {
+        return matched.expr.to_token_stream().to_string() == bound_tokens
+            && syn_exact_rpc_error_match(matched);
+    }
+    let Some((result_name, charged)) = syn_conditional_rpc_charge(&local) else {
+        return false;
+    };
+    if charged.to_token_stream().to_string() != bound_tokens {
+        return false;
+    }
+    let Ok(remaining) = syn::parse_str::<syn::Block>(&format!(
+        "{{ {} }}",
+        &raw_source[statement_end + 1..block_end]
+    )) else {
+        return false;
+    };
+    for statement in &remaining.stmts {
+        match statement {
+            syn::Stmt::Local(other) => {
+                let Some((other_name, _)) = syn_conditional_rpc_charge(other) else {
+                    return false;
+                };
+                if other_name == result_name {
+                    return false;
+                }
+            }
+            syn::Stmt::Expr(expression, _) => {
+                let Some(checked_name) = syn_exact_rpc_error_if_let(expression) else {
+                    return false;
+                };
+                if checked_name == result_name {
+                    return true;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn call_result_is_propagated(source: &str, call: &RustCallSite) -> bool {
@@ -7469,6 +8195,86 @@ fn call_bool_false_guard_is_fail_closed(source: &str, call: &RustCallSite) -> bo
         return false;
     }
     fail_closed_branch_after(source, call.close_paren + 1)
+}
+
+fn rust_public_submission_permit_parameter_is_bound(
+    source: &str,
+    function: &RustFunctionSpan,
+) -> bool {
+    let params = &source[function.parameters_start..function.parameters_end];
+    let Ok(signature) = syn::parse_str::<syn::ItemFn>(&format!("fn guard({params}) {{}}")) else {
+        return false;
+    };
+    signature.sig.inputs.iter().any(|argument| {
+        matches!(argument, syn::FnArg::Typed(argument)
+            if argument.attrs.is_empty()
+                && syn_single_plain_identifier(&argument.pat).as_deref() == Some("public_permit")
+                && argument.ty.to_token_stream().to_string()
+                    == "Option < & PublicSubmissionPermit >")
+    })
+}
+
+/// This obligation is restricted to the production public-permit gate. The
+/// bound predicate must be the negated right operand of the exact permit test,
+/// and denial must directly return Err before later route/decoding operations.
+fn call_bool_guards_public_submission_route(
+    source: &str,
+    raw_source: &str,
+    call: &RustCallSite,
+) -> bool {
+    let context = rust_statement_context(source, call.start);
+    if context.block_path.len() != 1 {
+        return false;
+    }
+    let start = context.current_statement_start();
+    let open = skip_ascii_whitespace(source, call.close_paren + 1);
+    let Ok(end) = match_rust_brace(source, open) else {
+        return false;
+    };
+    let after = skip_ascii_whitespace(source, end + 1);
+    if rust_token_at(source, "else", after).is_some() {
+        return false;
+    }
+    let Ok(guard) = syn::parse_str::<syn::ExprIf>(&raw_source[start..=end]) else {
+        return false;
+    };
+    if !guard.attrs.is_empty()
+        || guard.else_branch.is_some()
+        || guard.then_branch.stmts.len() != 1
+        || guard.cond.to_token_stream().to_string()
+            != "public_permit . is_some () && ! public_submit_action_route_allowed (request . family_id , request . action_id)"
+    {
+        return false;
+    }
+    let syn::Stmt::Expr(returned, _) = &guard.then_branch.stmts[0] else {
+        return false;
+    };
+    let syn::Expr::Return(returned) = returned else {
+        return false;
+    };
+    let Some(err) = returned
+        .expr
+        .as_deref()
+        .and_then(|expression| syn_call_path_is(expression, &["Err"]))
+    else {
+        return false;
+    };
+    if !returned.attrs.is_empty() || !err.attrs.is_empty() || err.args.len() != 1 {
+        return false;
+    }
+    // The error payload itself must not execute a nested return, break, call,
+    // or unchecked macro. Production uses only anyhow!("literal"); the inert
+    // unit payload is also admitted for the checker's Result<(), ()> fixtures.
+    match &err.args[0] {
+        syn::Expr::Tuple(unit) => unit.attrs.is_empty() && unit.elems.is_empty(),
+        syn::Expr::Macro(error) => {
+            error.attrs.is_empty()
+                && error.mac.path.is_ident("anyhow")
+                && matches!(error.mac.delimiter, syn::MacroDelimiter::Paren(_))
+                && syn::parse2::<syn::LitStr>(error.mac.tokens.clone()).is_ok()
+        }
+        _ => false,
+    }
 }
 
 fn call_result_is_err_branch_return(source: &str, call: &RustCallSite) -> bool {
@@ -11135,6 +11941,75 @@ mod tests {
     }
 
     #[test]
+    fn additive_claim_baseline_preserves_historical_ids_and_classification() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let raw = fs::read_to_string(root.join("config/formal-security-claims.json")).unwrap();
+        let ledger: Value = serde_json::from_str(&raw).unwrap();
+        let candidate = "consensus.treasury-batch-actual-issued";
+        let claims = ledger["claims"].as_array().unwrap();
+        let added = claims.iter().find(|c| c["id"] == candidate).unwrap();
+        assert_eq!(added["status"], "research_only");
+        assert_eq!(added["production_eligible"], false);
+        assert!(added.get("authority").is_none_or(Value::is_null));
+        let mut ids = claims
+            .iter()
+            .map(|c| c["id"].as_str().unwrap())
+            .collect::<BTreeSet<_>>();
+        for tombstone in ledger["claim_baseline"]["tombstones"].as_array().unwrap() {
+            ids.insert(tombstone["claim_id"].as_str().unwrap());
+        }
+        assert_eq!(ids.len(), 123);
+        assert_eq!(
+            claim_id_set_blake3(ids.iter().copied()),
+            EXPECTED_CLAIM_BASELINE_BLAKE3
+        );
+        ids.remove(candidate);
+        assert_eq!(ids.len(), 122);
+        assert_eq!(
+            claim_id_set_blake3(ids.iter().copied()),
+            "c27b47f4d9e82a86ad82b1a0b0d116586a35b7af47ea5755d98fd9e440d4841d"
+        );
+        let mut historical = claims
+            .iter()
+            .filter(|c| c["id"] != candidate)
+            .map(|c| {
+                let mut fields = serde_json::Map::new();
+                for field in [
+                    "id",
+                    "claim_class",
+                    "status",
+                    "production_eligible",
+                    "authority",
+                    "proof_model",
+                ] {
+                    fields.insert(
+                        field.to_owned(),
+                        c.get(field).cloned().unwrap_or(Value::Null),
+                    );
+                }
+                Value::Object(fields)
+            })
+            .collect::<Vec<_>>();
+        historical.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        let digest = |values: &[Value]| {
+            blake3::hash(&serde_json::to_vec(values).unwrap())
+                .to_hex()
+                .to_string()
+        };
+        let expected = "c08e898084e48007f8b74eeb6e85136464edad4a6b82a51ca4e69f8572291961";
+        assert_eq!(
+            digest(&historical),
+            expected,
+            "historical classification/status/authority/proof-model changed"
+        );
+        let mut removed = historical.clone();
+        removed.pop();
+        assert_ne!(digest(&removed), expected);
+        historical[0]["status"] = json!("reclassified-negative-control");
+        assert_ne!(digest(&historical), expected);
+    }
+
+    #[test]
     fn governance_claims_reject_coordinated_deletion_without_tombstone() {
         let root = test_root("governance-claim-deletion");
         write_repo_file(&root, "evidence/support.txt", "support");
@@ -14741,6 +15616,590 @@ mod tests {
         }
     }
 
+    fn check_exact_rpc_error_fixture(
+        name: &str,
+        body: &str,
+        callee: &str,
+    ) -> Result<BlueprintReport> {
+        check_exact_rpc_error_fixture_rewrite(name, body, callee, None)
+    }
+
+    fn check_exact_rpc_error_fixture_rewrite(
+        name: &str,
+        body: &str,
+        callee: &str,
+        rewrite: Option<(&str, &str)>,
+    ) -> Result<BlueprintReport> {
+        let root = test_root(&format!("exact-rpc-error-{name}"));
+        write_repo_file(&root, "evidence/support.txt", "support");
+        write_repo_file(&root, "evidence/target.txt", "target");
+        let declarations = r#"
+            struct PublicRpcAdmission;
+            struct AdmissionError;
+            struct NativeNode { public_rpc_admission: PublicRpcAdmission }
+            impl PublicRpcAdmission {
+                fn charge_submission(&self, peer: u8) -> Result<(), AdmissionError> { Ok(()) }
+                fn charge_request(&self, peer: u8) -> Result<(), AdmissionError> { Ok(()) }
+                fn try_submit(&self) -> Result<(), AdmissionError> { Ok(()) }
+            }
+            impl AdmissionError {
+                fn code(&self) -> i64 { -32070 }
+                fn message(&self) -> &'static str { "denied" }
+            }
+            fn rpc_error(id: usize, code: i64, message: &str) -> usize { id }
+            fn mutate() {}
+        "#;
+        let mut source = format!(
+            "{declarations}\nfn check(node: &NativeNode, peer: u8, submission: bool, charge_additional_request: bool, id: usize) -> usize {{ {body} }}\n");
+        if let Some((old, new)) = rewrite {
+            source = source.replace(old, new);
+        }
+        write_repo_file(&root, "src/native.rs", &source);
+        let claims_path = root.join("claims.json");
+        let blueprint_path = root.join("blueprint.json");
+        write_json(&claims_path, claims_fixture());
+        write_json(
+            &blueprint_path,
+            blueprint_fixture_with_result_binding(
+                callee,
+                &["check"],
+                "must_return_rpc_admission_error",
+            ),
+        );
+        check_blueprint_file(&blueprint_path, &claims_path)
+    }
+
+    #[test]
+    fn blueprint_exact_rpc_error_accepts_production_admission_shapes() {
+        for (name, body, callee) in [
+            ("direct", "let permit = match node.public_rpc_admission.try_submit() { Ok(permit) => permit, Err(err) => return rpc_error(id, err.code(), err.message()) }; 0", "try_submit"),
+            ("conditional", "let submission_admission = if submission { node.public_rpc_admission.charge_submission(peer) } else { Ok(()) }; if let Err(err) = submission_admission { return rpc_error(id, err.code(), err.message()); } 0", "charge_submission"),
+            ("interleaved-submission", "let request_admission = if charge_additional_request { node.public_rpc_admission.charge_request(peer) } else { Ok(()) }; let submission_admission = if submission { node.public_rpc_admission.charge_submission(peer) } else { Ok(()) }; if let Err(err) = request_admission { return rpc_error(id, err.code(), err.message()); } if let Err(err) = submission_admission { return rpc_error(id, err.code(), err.message()); } 0", "charge_submission"),
+            ("interleaved-request", "let request_admission = if charge_additional_request { node.public_rpc_admission.charge_request(peer) } else { Ok(()) }; let submission_admission = if submission { node.public_rpc_admission.charge_submission(peer) } else { Ok(()) }; if let Err(err) = request_admission { return rpc_error(id, err.code(), err.message()); } if let Err(err) = submission_admission { return rpc_error(id, err.code(), err.message()); } 0", "charge_request"),
+        ] {
+            check_exact_rpc_error_fixture(name, body, callee).unwrap_or_else(|err|
+                panic!("{name}: {err:#}"));
+        }
+    }
+
+    #[test]
+    fn blueprint_exact_rpc_error_rejects_denial_dataflow_mutations() {
+        let direct = "let permit = match node.public_rpc_admission.try_submit() { Ok(permit) => permit, Err(err) => return rpc_error(id, err.code(), err.message()) }; 0";
+        for (name, old, new) in [
+            ("fixed-code", "err.code()", "0"),
+            ("wrong-error-code", "err.code()", "other.code()"),
+            ("fixed-message", "err.message()", "\"accepted\""),
+            ("wrong-error-message", "err.message()", "other.message()"),
+            ("wrong-id", "rpc_error(id,", "rpc_error(0,"),
+            ("wrong-constructor", "rpc_error(id,", "rpc_success(id,"),
+            (
+                "swallowed",
+                "return rpc_error(id, err.code(), err.message())",
+                "()",
+            ),
+            (
+                "rebound-error",
+                "return rpc_error(id, err.code(), err.message())",
+                "{ let err = other; return rpc_error(id, err.code(), err.message()); }",
+            ),
+            ("guarded-error", "Err(err) =>", "Err(err) if false =>"),
+            ("catch-all", "Err(err) =>", "_ =>"),
+            ("transformed-code", "err.code()", "err.code() + 1"),
+            ("unreturned", "return rpc_error", "rpc_error"),
+        ] {
+            let body = direct.replace(old, new);
+            assert!(
+                check_exact_rpc_error_fixture(name, &body, "try_submit").is_err(),
+                "{name}"
+            );
+        }
+        let charged = "let submission_admission = if submission { node.public_rpc_admission.charge_submission(peer) } else { Ok(()) }; if let Err(err) = submission_admission { return rpc_error(id, err.code(), err.message()); } 0";
+        for (name, old, new) in [
+            (
+                "wrong-result",
+                "Err(err) = submission_admission",
+                "Err(err) = other_result",
+            ),
+            (
+                "rebound-result",
+                "if let Err(err)",
+                "let submission_admission = Ok(()); if let Err(err)",
+            ),
+            (
+                "assignment-before-check",
+                "if let Err(err)",
+                "submission_admission = Ok(()); if let Err(err)",
+            ),
+            (
+                "mutation-before-check",
+                "if let Err(err)",
+                "mutate(); if let Err(err)",
+            ),
+            (
+                "discarded-then",
+                "charge_submission(peer) }",
+                "charge_submission(peer); Ok(()) }",
+            ),
+            (
+                "adapter",
+                "charge_submission(peer) }",
+                "charge_submission(peer).or(Ok(())) }",
+            ),
+            ("wrong-condition", "if submission {", "if false {"),
+            (
+                "request-condition-used-for-submission",
+                "if submission {",
+                "if charge_additional_request {",
+            ),
+            ("wrong-else", "else { Ok(()) }", "else { mutate(); Ok(()) }"),
+            (
+                "guard-swallowed",
+                "return rpc_error(id, err.code(), err.message());",
+                "let _ = rpc_error(id, err.code(), err.message());",
+            ),
+            (
+                "mapper-shadow",
+                "let submission_admission",
+                "let rpc_error = |id, code, message| 0; let submission_admission",
+            ),
+        ] {
+            let body = charged.replace(old, new);
+            assert!(
+                check_exact_rpc_error_fixture(name, &body, "charge_submission").is_err(),
+                "{name}"
+            );
+        }
+        let unchecked_duplicate =
+            format!("let ignored = node.public_rpc_admission.try_submit(); {direct}");
+        assert!(check_exact_rpc_error_fixture(
+            "unchecked-duplicate",
+            &unchecked_duplicate,
+            "try_submit"
+        )
+        .is_err());
+        let wrongly_conditioned_request =
+            charged.replace("charge_submission(peer)", "charge_request(peer)");
+        assert!(check_exact_rpc_error_fixture(
+            "submission-condition-used-for-request",
+            &wrongly_conditioned_request,
+            "charge_request"
+        )
+        .is_err());
+    }
+
+    fn check_public_route_guard_fixture(
+        name: &str,
+        body: &str,
+        permit_parameter: &str,
+    ) -> Result<BlueprintReport> {
+        check_public_route_guard_fixture_with_dominance(name, body, permit_parameter, false)
+    }
+
+    fn check_public_route_guard_fixture_with_dominance(
+        name: &str,
+        body: &str,
+        permit_parameter: &str,
+        must_dominate_successors: bool,
+    ) -> Result<BlueprintReport> {
+        let root = test_root(&format!("public-route-guard-{name}"));
+        write_repo_file(&root, "evidence/support.txt", "support");
+        write_repo_file(&root, "evidence/target.txt", "target");
+        write_repo_file(
+            &root,
+            "src/native.rs",
+            &format!(
+                "struct PublicSubmissionPermit; struct Request {{ family_id: u16, action_id: u16 }}\n\
+                 fn public_submit_action_route_allowed(family: u16, action: u16) -> bool {{ true }}\n\
+                 fn admit_after_route() {{}}\n\
+                 fn check(request: Request, {permit_parameter}) -> Result<(), ()> {{ {body} admit_after_route(); Ok(()) }}\n"
+            ),
+        );
+        let claims_path = root.join("claims.json");
+        let blueprint_path = root.join("blueprint.json");
+        write_json(&claims_path, claims_fixture());
+        let mut blueprint = blueprint_fixture_with_ordered_binding(
+            "public_submit_action_route_allowed",
+            &["check"],
+            "check",
+            &["admit_after_route"],
+        );
+        blueprint["nodes"][1]["implementation_bindings"][0]["result_obligation"] =
+            json!("must_guard_public_submission_route");
+        blueprint["nodes"][1]["implementation_bindings"][0]["call_order_constraints"][0]
+            ["must_dominate_successors"] = json!(must_dominate_successors);
+        write_json(&blueprint_path, blueprint);
+        check_blueprint_file(&blueprint_path, &claims_path)
+    }
+
+    #[test]
+    fn blueprint_public_route_guard_accepts_exact_production_shape() {
+        check_public_route_guard_fixture(
+            "production",
+            "if public_permit.is_some() && !public_submit_action_route_allowed(request.family_id, request.action_id) { return Err(anyhow!(\"route refused\")); }",
+            "public_permit: Option<&PublicSubmissionPermit>",
+        ).expect("exact typed public route guard");
+        check_public_route_guard_fixture(
+            "comments",
+            "if public_permit.is_some() /* selected transport */ &&\n !public_submit_action_route_allowed(request.family_id, request.action_id) { return Err(()); }",
+            "public_permit: Option<&PublicSubmissionPermit>",
+        ).expect("comments do not change the exact guard");
+    }
+
+    #[test]
+    fn blueprint_public_route_guard_does_not_claim_unconditional_dominance() {
+        assert!(check_public_route_guard_fixture_with_dominance(
+            "conditional-is-not-unconditional-dominance",
+            "if public_permit.is_some() && !public_submit_action_route_allowed(request.family_id, request.action_id) { return Err(()); }",
+            "public_permit: Option<&PublicSubmissionPermit>",
+            true,
+        ).is_err());
+    }
+
+    #[test]
+    fn blueprint_public_route_guard_rejects_predicate_permit_and_return_mutations() {
+        let body = "if public_permit.is_some() && !public_submit_action_route_allowed(request.family_id, request.action_id) { return Err(()); }";
+        let parameter = "public_permit: Option<&PublicSubmissionPermit>";
+        assert!(check_public_route_guard_fixture(
+            "discarded-predicate",
+            "let _ = public_submit_action_route_allowed(request.family_id, request.action_id);",
+            parameter,
+        )
+        .is_err());
+        for (name, old, new) in [
+            ("inverted-permit", "is_some()", "is_none()"),
+            ("or-condition", "&&", "||"),
+            (
+                "positive-route",
+                "!public_submit_action_route_allowed",
+                "public_submit_action_route_allowed",
+            ),
+            (
+                "extra-condition",
+                "public_permit.is_some()",
+                "false && public_permit.is_some()",
+            ),
+            (
+                "swapped-fields",
+                "request.family_id, request.action_id",
+                "request.action_id, request.family_id",
+            ),
+            (
+                "constant-fields",
+                "request.family_id, request.action_id",
+                "1, 15",
+            ),
+            ("other-request", "request.family_id", "other.family_id"),
+            ("success-return", "return Err(())", "return Ok(())"),
+            (
+                "nested-success-return",
+                "return Err(())",
+                "return Err({ return Ok(()); () })",
+            ),
+            (
+                "call-in-error-payload",
+                "return Err(())",
+                "return Err(forged_error())",
+            ),
+            (
+                "expression-in-error-macro",
+                "return Err(())",
+                "return Err(anyhow!(forged_error()))",
+            ),
+            (
+                "format-argument-in-error-macro",
+                "return Err(())",
+                "return Err(anyhow!(\"{}\", { return Ok(()); \"forged\" }))",
+            ),
+            ("discarded-return", "return Err(())", "let _ = Err(())"),
+            (
+                "extra-branch-work",
+                "return Err(())",
+                "mutate(); return Err(())",
+            ),
+            (
+                "else-branch",
+                "return Err(()); }",
+                "return Err(()); } else { mutate(); }",
+            ),
+        ] {
+            assert!(
+                check_public_route_guard_fixture(name, &body.replace(old, new), parameter).is_err(),
+                "{name}"
+            );
+        }
+        for (name, prefix) in [
+            ("successor-before-route", "admit_after_route();"),
+            ("permit-shadow", "let public_permit = None;"),
+            ("err-shadow", "let Err = |value| Ok(value);"),
+            ("macro-shadow", "macro_rules! anyhow { ($($tt:tt)*) => { return Ok(()) }; }"),
+            ("function-import", "use forged::public_submit_action_route_allowed;"),
+            ("local-module", "mod public_admission { fn public_submit_action_route_allowed(f: u16, a: u16) -> bool { true } }"),
+        ] {
+            assert!(check_public_route_guard_fixture(name, &format!("{prefix} {body}"), parameter).is_err(), "{name}");
+        }
+        for (name, wrapped) in [
+            ("nested-condition", format!("if false {{ {body} }}")),
+            ("closure", format!("let deferred = || {{ {body} }};")),
+            ("async", format!("let deferred = async {{ {body} }};")),
+            (
+                "cfg",
+                format!("#[cfg(feature = \"development-candidate\")] {body}"),
+            ),
+        ] {
+            assert!(
+                check_public_route_guard_fixture(name, &wrapped, parameter).is_err(),
+                "{name}"
+            );
+        }
+        for (name, mutated_parameter) in [
+            ("wrong-type", "public_permit: ForgedPermit"),
+            (
+                "mutable-parameter",
+                "mut public_permit: Option<&PublicSubmissionPermit>",
+            ),
+            (
+                "mutable-reference",
+                "public_permit: Option<&mut PublicSubmissionPermit>",
+            ),
+            (
+                "renamed-parameter",
+                "other: Option<&PublicSubmissionPermit>",
+            ),
+        ] {
+            assert!(
+                check_public_route_guard_fixture(name, body, mutated_parameter).is_err(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn blueprint_exact_rpc_error_resolves_only_the_production_receiver() {
+        let direct = "let permit = match node.public_rpc_admission.try_submit() { Ok(permit) => permit, Err(err) => return rpc_error(id, err.code(), err.message()) }; 0";
+        check_exact_rpc_error_fixture_rewrite(
+            "arc-node",
+            direct,
+            "try_submit",
+            Some(("node: &NativeNode", "node: &Arc<NativeNode>")),
+        )
+        .unwrap();
+        for (name, old, new) in [
+            ("wrong-parameter", "node: &NativeNode", "node: &OtherNode"),
+            ("wrong-field-type", "public_rpc_admission: PublicRpcAdmission", "public_rpc_admission: OtherAdmission"),
+            ("wrong-owner", "impl PublicRpcAdmission", "impl OtherAdmission"),
+            ("conditional-node", "struct NativeNode", "#[cfg(test)] struct NativeNode"),
+            ("conditional-field", "public_rpc_admission: PublicRpcAdmission", "#[cfg(test)] public_rpc_admission: PublicRpcAdmission"),
+            ("macro-node", "struct NativeNode { public_rpc_admission: PublicRpcAdmission }", "macro_rules! fake { () => { struct NativeNode { public_rpc_admission: PublicRpcAdmission } } }"),
+        ] {
+            assert!(check_exact_rpc_error_fixture_rewrite(name, direct, "try_submit",
+                Some((old, new))).is_err(), "{name}");
+        }
+        let rebound = format!("let node = impostor; {direct}");
+        assert!(check_exact_rpc_error_fixture("rebound-receiver", &rebound, "try_submit").is_err());
+    }
+
+    #[test]
+    fn blueprint_exact_result_is_ok_accepts_direct_returns() {
+        for (name, body) in [
+            ("tail", "verified_helper().is_ok()"),
+            ("return", "return verified_helper().is_ok();"),
+            ("spacing", "verified_helper ( ) . is_ok ( )"),
+        ] {
+            let root = test_root(&format!("exact-result-is-ok-{name}"));
+            write_repo_file(&root, "evidence/support.txt", "support");
+            write_repo_file(&root, "evidence/target.txt", "target");
+            write_repo_file(&root, "src/native.rs", &format!(
+                "fn verified_helper() -> Result<(), ()> {{ Ok(()) }}\nfn check() -> bool {{ {body} }}\n"));
+            let claims_path = root.join("claims.json");
+            let blueprint_path = root.join("blueprint.json");
+            write_json(&claims_path, claims_fixture());
+            write_json(
+                &blueprint_path,
+                blueprint_fixture_with_result_binding(
+                    "verified_helper",
+                    &["check"],
+                    "must_return_result_is_ok",
+                ),
+            );
+            check_blueprint_file(&blueprint_path, &claims_path)
+                .unwrap_or_else(|err| panic!("{name}: {err:#}"));
+        }
+    }
+
+    #[test]
+    fn blueprint_exact_result_is_ok_rejects_mutations() {
+        for (name, body) in [
+            ("discarded", "let _ = verified_helper().is_ok(); true"),
+            ("negated", "!verified_helper().is_ok()"),
+            ("unrelated-true", "verified_helper().is_ok(); true"),
+            (
+                "rebound",
+                "let allowed = verified_helper().is_ok(); allowed",
+            ),
+            (
+                "reassigned",
+                "let mut allowed = verified_helper().is_ok(); allowed = true; allowed",
+            ),
+            ("or-true", "verified_helper().is_ok() || true"),
+            ("comparison", "verified_helper().is_ok() == false"),
+            ("adapter", "verified_helper().map(|_| ()).is_ok()"),
+            ("wrong-predicate", "verified_helper().is_err()"),
+            (
+                "early-return",
+                "if true { return true; } verified_helper().is_ok()",
+            ),
+            ("closure", "let unused = || verified_helper().is_ok(); true"),
+            (
+                "return-block",
+                "return { verified_helper().is_ok(); true };",
+            ),
+        ] {
+            let root = test_root(&format!("exact-result-is-ok-mutation-{name}"));
+            write_repo_file(&root, "evidence/support.txt", "support");
+            write_repo_file(&root, "evidence/target.txt", "target");
+            write_repo_file(&root, "src/native.rs", &format!(
+                "fn verified_helper() -> Result<(), ()> {{ Ok(()) }}\nfn check() -> bool {{ {body} }}\n"));
+            let claims_path = root.join("claims.json");
+            let blueprint_path = root.join("blueprint.json");
+            write_json(&claims_path, claims_fixture());
+            write_json(
+                &blueprint_path,
+                blueprint_fixture_with_result_binding(
+                    "verified_helper",
+                    &["check"],
+                    "must_return_result_is_ok",
+                ),
+            );
+            let err = check_blueprint_file(&blueprint_path, &claims_path)
+                .expect_err("transformed/discarded predicate must not satisfy exact return");
+            assert!(
+                err.to_string()
+                    .contains("exactly returned Result::is_ok predicate"),
+                "{name}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn blueprint_exact_err_payload_accepts_direct_denial_handoff() {
+        for (name, arms) in [
+            (
+                "direct",
+                "Ok(value) => value, Err(response) => return response",
+            ),
+            (
+                "block",
+                "Ok(value) => value, Err(response) => { return response; }",
+            ),
+            (
+                "nested-ok",
+                "Ok(Some(value)) => value, Ok(None) => 0, Err(response) => return response",
+            ),
+        ] {
+            let root = test_root(&format!("exact-err-payload-{name}"));
+            write_repo_file(&root, "evidence/support.txt", "support");
+            write_repo_file(&root, "evidence/target.txt", "target");
+            write_repo_file(&root, "src/native.rs", &format!(
+                "fn verified_helper() {{}}\nfn check() {{ let value = match verified_helper() {{ {arms} }}; value }}\n"));
+            let claims_path = root.join("claims.json");
+            let blueprint_path = root.join("blueprint.json");
+            write_json(&claims_path, claims_fixture());
+            write_json(
+                &blueprint_path,
+                blueprint_fixture_with_result_binding(
+                    "verified_helper",
+                    &["check"],
+                    "must_return_match_err_payload",
+                ),
+            );
+            check_blueprint_file(&blueprint_path, &claims_path)
+                .unwrap_or_else(|err| panic!("{name}: {err:#}"));
+        }
+    }
+
+    #[test]
+    fn blueprint_exact_err_payload_rejects_mutations_and_preserves_old_fail_closed_contract() {
+        for (name, arms) in [
+            (
+                "other-value",
+                "Ok(value) => value, Err(response) => return 0",
+            ),
+            (
+                "transformed",
+                "Ok(value) => value, Err(response) => return response + 1",
+            ),
+            (
+                "rebound",
+                "Ok(value) => value, Err(response) => { let response = 0; return response; }",
+            ),
+            (
+                "guarded",
+                "Ok(value) => value, Err(response) if true => return response",
+            ),
+            (
+                "catch-all",
+                "_ => return 0, Err(response) => return response",
+            ),
+            ("swallowed", "Ok(value) => value, Err(response) => 0"),
+            (
+                "converted",
+                "Ok(value) => value, Err(response) => return response.into()",
+            ),
+            (
+                "wrapped",
+                "Ok(value) => value, Err(response) => return Err(response)",
+            ),
+            (
+                "ref-pattern",
+                "Ok(value) => value, Err(ref response) => return response",
+            ),
+            (
+                "two-err-arms",
+                "Ok(value) => value, Err(response) => return response, Err(other) => return other",
+            ),
+        ] {
+            let root = test_root(&format!("exact-err-payload-mutation-{name}"));
+            write_repo_file(&root, "evidence/support.txt", "support");
+            write_repo_file(&root, "evidence/target.txt", "target");
+            write_repo_file(&root, "src/native.rs", &format!(
+                "fn verified_helper() {{}}\nfn check() {{ let value = match verified_helper() {{ {arms} }}; value }}\n"));
+            let claims_path = root.join("claims.json");
+            let blueprint_path = root.join("blueprint.json");
+            write_json(&claims_path, claims_fixture());
+            write_json(
+                &blueprint_path,
+                blueprint_fixture_with_result_binding(
+                    "verified_helper",
+                    &["check"],
+                    "must_return_match_err_payload",
+                ),
+            );
+            let err = check_blueprint_file(&blueprint_path, &claims_path)
+                .expect_err("denial payload transformation must reject");
+            assert!(
+                err.to_string()
+                    .contains("exactly returned Err match payload"),
+                "{name}: {err:#}"
+            );
+        }
+        let source =
+            "{ match verified_helper() { Ok(()) => (), Err(response) => return response } }";
+        let calls = rust_call_sites(source, "verified_helper");
+        assert_eq!(calls.len(), 1);
+        assert!(!call_satisfies_result_obligation(
+            source,
+            source,
+            &calls[0],
+            ResultObligation::MustCheckResultFailClosed
+        ));
+        assert!(call_satisfies_result_obligation(
+            source,
+            source,
+            &calls[0],
+            ResultObligation::MustReturnMatchErrPayload
+        ));
+    }
+
     #[test]
     fn blueprint_accepts_tail_returned_result_implementation_call() {
         let root = test_root("tail-returned-result-implementation-call");
@@ -17192,6 +18651,123 @@ mod tests {
     }
 
     #[test]
+    fn blueprint_checks_inactive_replay_override() {
+        let exact = "input.issued_coinbase_amount = if policy.active_at(input.height) { Some(checked_actual()?) } else { None }; evaluate_native_block_replay_refinement(input, steps)";
+        for (name, body, valid) in [
+            ("exact", exact.to_owned(), true),
+            ("inverted", exact.replace("if policy", "if !policy"), false),
+            (
+                "inactive-zero",
+                exact.replace("else { None }", "else { Some(0) }"),
+                false,
+            ),
+            (
+                "rewritten",
+                exact.replace(
+                    "; evaluate_",
+                    "; input.issued_coinbase_amount = Some(7); evaluate_",
+                ),
+                false,
+            ),
+        ] {
+            let root = test_root(&format!("inactive-replay-override-{name}"));
+            write_repo_file(&root, "evidence/support.txt", "support");
+            write_repo_file(&root, "evidence/target.txt", "target");
+            write_repo_file(
+                &root,
+                "src/native.rs",
+                &format!(
+                "fn evaluate_native_block_replay_refinement() {{}}\nfn wrapper() {{ {body} }}\n"),
+            );
+            let claims_path = root.join("claims.json");
+            let blueprint_path = root.join("blueprint.json");
+            write_json(&claims_path, claims_fixture());
+            write_json(
+                &blueprint_path,
+                blueprint_fixture_with_result_binding(
+                    "evaluate_native_block_replay_refinement",
+                    &["wrapper"],
+                    "must_preserve_inactive_legacy_override",
+                ),
+            );
+            assert_eq!(
+                check_blueprint_file(&blueprint_path, &claims_path).is_ok(),
+                valid,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn blueprint_checks_actual_issued_replay_selector() {
+        let exact = "match input.issued_coinbase_amount { Some(amount) => input.parent_supply.checked_add(u128::from(amount)), None => expected_native_supply_from_parts(input.parent_supply, input.height, input.fee_total, input.has_coinbase), }";
+        for (name, body, valid) in [
+            ("exact", exact.to_owned(), true),
+            (
+                "saturating",
+                exact.replace("checked_add", "saturating_add"),
+                false,
+            ),
+            ("wrong-height", exact.replace("input.height", "0"), false),
+            (
+                "wrong-actual",
+                exact.replace("u128::from(amount)", "0"),
+                false,
+            ),
+        ] {
+            let root = test_root(&format!("actual-issued-selector-{name}"));
+            write_repo_file(&root, "evidence/support.txt", "support");
+            write_repo_file(&root, "evidence/target.txt", "target");
+            write_repo_file(
+                &root,
+                "src/native.rs",
+                &format!(
+                    "fn expected_native_supply_from_parts() {{}}\nfn selector() {{ {body} }}\n"
+                ),
+            );
+            let claims_path = root.join("claims.json");
+            let blueprint_path = root.join("blueprint.json");
+            write_json(&claims_path, claims_fixture());
+            write_json(
+                &blueprint_path,
+                blueprint_fixture_with_result_binding(
+                    "expected_native_supply_from_parts",
+                    &["selector"],
+                    "must_dispatch_missing_issuance_to_legacy",
+                ),
+            );
+            assert_eq!(
+                check_blueprint_file(&blueprint_path, &claims_path).is_ok(),
+                valid,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn blueprint_checks_inactive_treasury_legacy_dispatch() {
+        for (name, body, valid) in [
+            ("exact", "if !policy.active_at(height) { return legacy(actions, height); } active()", true),
+            ("inverted", "if policy.active_at(height) { return legacy(actions, height); } active()", false),
+            ("discarded", "if !policy.active_at(height) { legacy(actions, height); return Ok(()); } active()", false),
+            ("late", "mutate(); if !policy.active_at(height) { return legacy(actions, height); } active()", false),
+            ("changed-result", "if !policy.active_at(height) { return legacy(actions, height).or(Ok(())); } active()", false),
+        ] {
+            let root = test_root(&format!("inactive-treasury-{name}"));
+            write_repo_file(&root, "evidence/support.txt", "support");
+            write_repo_file(&root, "evidence/target.txt", "target");
+            write_repo_file(&root, "src/native.rs", &format!(
+                "fn legacy() {{}}\nfn wrapper() {{ {body} }}\n"));
+            let claims_path = root.join("claims.json");
+            let blueprint_path = root.join("blueprint.json");
+            write_json(&claims_path, claims_fixture());
+            write_json(&blueprint_path, blueprint_fixture_with_result_binding(
+                "legacy", &["wrapper"], "must_dispatch_inactive_treasury_to_legacy"));
+            assert_eq!(check_blueprint_file(&blueprint_path, &claims_path).is_ok(), valid, "{name}");
+        }
+    }
+
+    #[test]
     fn blueprint_accepts_expected_native_supply_delta_invalid_match() {
         let root = test_root("expected-native-supply-delta-invalid-match");
         write_repo_file(&root, "evidence/support.txt", "support");
@@ -18482,6 +20058,23 @@ mod tests {
         assert!(err
             .to_string()
             .contains("caller import_mined_block is missing from non-test Rust code"));
+    }
+
+    #[test]
+    fn claims_reject_retired_injectivity_roots_in_any_claim() {
+        for theorem in RETIRED_INJECTIVITY_SECURITY_ROOTS {
+            let fixture = lean_claims_fixture(
+                &["formal/lean/Hegemon/Transaction/Balance.lean"],
+                &[*theorem],
+            );
+            let mut claim: SecurityClaim =
+                serde_json::from_value(fixture["claims"][0].clone()).expect("fixture claim");
+            for claim_id in [CONDITIONAL_SMALLWOOD_CLAIM_ID, "unrelated.claim"] {
+                claim.id = claim_id.to_owned();
+                let err = validate_lean_theorem_evidence(Path::new("."), &claim).unwrap_err();
+                assert!(format!("{err:#}").contains("retired absolute-injectivity root"));
+            }
+        }
     }
 
     #[test]

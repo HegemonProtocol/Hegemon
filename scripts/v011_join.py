@@ -11,14 +11,69 @@ import platform
 import re
 import stat
 import sys
+from urllib.parse import urlsplit
 
 SEEDS = ("hegemon.pauli.group:30333", "devnet.hegemonprotocol.com:30333")
 NETWORK_SHA256 = "386f21b8d9b474fce096c0691ec7d625f292e9aadf0cd5f06fb4088442ec6754"
 MAX_FILE = 1024 * 1024 * 1024
+SOFTWARE_VERSIONS = {
+    "v0.11": "0.11.0", "v0.11.1": "0.11.1", "v0.11.2": "0.11.2",
+    "v0.11.3": "0.11.3", "v0.11.4": "0.11.4", "v0.11.5": "0.11.5", "v0.11.6": "0.11.6",
+    "v0.11.7": "0.11.7", "v0.11.8": "0.11.8",
+}
+PUBLIC_SUBMIT_RELEASES = ("v0.11.3", "v0.11.4", "v0.11.5", "v0.11.6", "v0.11.7", "v0.11.8")
 
 
 def fail(message: str) -> None:
     raise ValueError(message)
+
+
+def require_v5_address(address: str) -> None:
+    """Check the fixed public payout before exec. This file ships alone as start.py."""
+    # wallet/src/address.rs: v5, suite 7, index, 4 recipient and 7 auth limbs,
+    # then a 1568-byte ML-KEM-1024 encapsulation key. Accept only encode() form.
+    prefix = "shca1"
+    payload_bytes = 7 + 11 * 8 + 1568
+    if (not isinstance(address, str) or not address.startswith(prefix)
+            or len(address) != len(prefix) + (payload_bytes * 8 + 4) // 5 + 6):
+        fail("mining requires the full lowercase public shca1 v5 address")
+    alphabet = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+    try:
+        values = [alphabet.index(char) for char in address[len(prefix):]]
+    except ValueError:
+        fail("invalid lowercase shca1 v5 address alphabet")
+    generators = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
+    hrp = prefix[:-1]
+    checksum = 1
+    for value in [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp] + values:
+        high = checksum >> 25
+        checksum = ((checksum & 0x1FFFFFF) << 5) ^ value
+        for bit, generator in enumerate(generators):
+            if high & (1 << bit):
+                checksum ^= generator
+    if checksum != 0x2BC830A3:
+        fail("invalid shca1 v5 Bech32m checksum")
+    payload = bytearray()
+    bits = accumulator = 0
+    for value in values[:-6]:
+        accumulator = (accumulator << 5) | value
+        bits += 5
+        if bits >= 8:
+            bits -= 8
+            payload.append(accumulator >> bits)
+            accumulator &= (1 << bits) - 1
+    if bits >= 5 or accumulator or len(payload) != payload_bytes or payload[:3] != b"\x05\x07\x00":
+        fail("canonical v5 suite 7 mining address required")
+    modulus = (1 << 64) - (1 << 32) + 1
+    if (not any(payload[7:39]) or not any(payload[39:71]) or
+            any(int.from_bytes(payload[i:i + 8], "little") >= modulus for i in range(7, 95, 8))):
+        fail("invalid v5 recipient or authorization key")
+    # crypto/src/ml_kem.rs uses ml-kem 0.3.2 EncapsulationKey::new.
+    # Two little-endian 12-bit coefficients per triple, then 32 opaque seed bytes.
+    for i in range(95, len(payload) - 32, 3):
+        pair = int.from_bytes(payload[i:i + 3], "little")
+        if (pair & 0xFFF) >= 3329 or (pair >> 12) >= 3329:
+            fail("invalid v5 ML-KEM public key")
 
 
 def unique_object(pairs):
@@ -129,7 +184,7 @@ def verify_bundle(root: Path, *, check_host: bool = True):
         fail("release record is not ready for public v0.11 joining")
     software_release = bundle.get("software_release", "v0.11")
     software_version = bundle.get("software_version", "0.11.0")
-    if {"v0.11": "0.11.0", "v0.11.1": "0.11.1", "v0.11.2": "0.11.2"}.get(software_release) != software_version or release.get("software_release", "v0.11") != software_release or release.get("software_version", "0.11.0") != software_version:
+    if software_release not in SOFTWARE_VERSIONS or SOFTWARE_VERSIONS[software_release] != software_version or release.get("software_release", "v0.11") != software_release or release.get("software_version", "0.11.0") != software_version:
         fail("bundle and release software identities disagree")
     if release.get("network_manifest_sha256") != NETWORK_SHA256 or digest_file(root, manifest_name) != NETWORK_SHA256 or release.get("seeds") != list(SEEDS):
         fail("frozen network identity/approved seeds mismatch")
@@ -152,13 +207,30 @@ def port_number(value):
     return number
 
 
+def browser_origin(value):
+    parsed = urlsplit(value)
+    if (not value or value.strip() != value or any(ord(c) <= 32 or ord(c) == 127 or c in "*," for c in value)
+            or parsed.scheme not in ("http", "https", "chrome-extension", "moz-extension")
+            or not parsed.hostname or parsed.username is not None or parsed.password is not None
+            or parsed.path or parsed.query or parsed.fragment):
+        fail("public-submit CORS requires one exact browser Origin without wildcard, path, credentials, query or fragment")
+    # Accessing .port rejects malformed ports before printing a launch command.
+    if parsed.port is not None and not 1 <= parsed.port <= 65535:
+        fail("public-submit CORS origin has an invalid port")
+    return value
+
+
 def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mine", action="store_true", help="explicitly enable mining; requires a full public reward address")
-    parser.add_argument("--miner-address", help="public recipient only; never a key or seed")
+    parser.add_argument("--mine", action="store_true", help="enable mining with a public reward address or solo payout schedule")
+    parser.add_argument("--miner-address", help="full lowercase public shca1 v5 address (suite 7). Never supply a key or seed")
+    parser.add_argument("--solo-payout-schedule", metavar="PATH", help="public v5 schedule exported by the wallet for this chain and checked by the node")
     parser.add_argument("--wallet-rpc", action="store_true", help="enable submission RPC on loopback only for your local native wallet")
+    parser.add_argument("--public-submit-rpc", action="store_true", help="opt in to bounded public PrivateSpend submission (v0.11.3 through v0.11.8 bundles); loopback unless --rpc-external is explicit")
+    parser.add_argument("--rpc-external", action="store_true", help="bind public-submit RPC on all interfaces; requires --public-submit-rpc")
+    parser.add_argument("--rpc-cors", help="one exact browser Origin for public-submit; omitted means closed browser access; no wildcard")
     parser.add_argument("--data-dir", help="deliberately selected v0.11 node database; never an old-chain directory")
-    parser.add_argument("--rpc-port", type=port_number, default=9944, help="loopback RPC port, 1..65535 (default: 9944)")
+    parser.add_argument("--rpc-port", type=port_number, default=9944, help="RPC port, 1..65535 (default: 9944)")
     parser.add_argument("--p2p-port", type=port_number, default=30333, help="peer listener port, 1..65535 (default: 30333)")
     parser.add_argument("--check-only", action="store_true", help="verify bundle and print public launch arguments without starting a node")
     return parser.parse_args(argv)
@@ -166,6 +238,19 @@ def arguments(argv=None):
 
 def launch_command(root: Path, args, environment):
     binary = verify_bundle(root)
+    if args.wallet_rpc and args.public_submit_rpc:
+        fail("--wallet-rpc and --public-submit-rpc are incompatible")
+    if args.rpc_external and not args.public_submit_rpc:
+        fail("--rpc-external requires --public-submit-rpc; local wallet RPC stays loopback")
+    if args.rpc_cors is not None and not args.public_submit_rpc:
+        fail("--rpc-cors requires --public-submit-rpc")
+    if args.public_submit_rpc:
+        bundle = read_json(root, "bundle.json")
+        software_release = bundle.get("software_release")
+        if software_release not in PUBLIC_SUBMIT_RELEASES or bundle.get("software_version") != SOFTWARE_VERSIONS[software_release]:
+            fail("public-submit requires an exact v0.11.3 through v0.11.8 bundle; other binaries cannot be relabeled")
+        if args.rpc_cors is not None:
+            browser_origin(args.rpc_cors)
     env = dict(environment)
     seeds = ",".join(SEEDS)
     if "HEGEMON_SEEDS" in env and env["HEGEMON_SEEDS"] != seeds:
@@ -176,20 +261,37 @@ def launch_command(root: Path, args, environment):
     if mine_value not in ("0", "1"):
         fail("HEGEMON_MINE must be exactly 0 or 1")
     mining = args.mine or mine_value == "1"
-    recipient = args.miner_address or env.get("HEGEMON_MINER_ADDRESS", "")
-    if mining and not re.fullmatch(r"shca1[023456789acdefghjklmnpqrstuvwxyz]{100,4096}", recipient):
-        fail("mining requires a full public shca1 recipient; the node checks its checksum and network")
-    if recipient and not mining:
-        fail("a reward address requires explicit --mine or HEGEMON_MINE=1")
+    recipient = env.get("HEGEMON_MINER_ADDRESS", "")
+    if args.miner_address is not None:
+        if not args.miner_address or (recipient and recipient != args.miner_address):
+            fail("--miner-address must be nonempty and agree with HEGEMON_MINER_ADDRESS")
+        recipient = args.miner_address
+    schedule = args.solo_payout_schedule if args.solo_payout_schedule is not None else env.get("HEGEMON_SOLO_PAYOUT_SCHEDULE", "")
+    if (args.solo_payout_schedule is not None or schedule) and not schedule.strip():
+        fail("solo payout schedule path must be nonblank")
+    if mining and bool(recipient) == bool(schedule):
+        fail("mining requires exactly one public reward address or solo payout schedule")
+    if (recipient or schedule) and not mining:
+        fail("a payout recipient or schedule requires explicit --mine or HEGEMON_MINE=1")
+    if recipient:
+        require_v5_address(recipient)
     data_dir = Path(args.data_dir or env.get("HEGEMON_NODE_PATH") or Path.home() / ".hegemon-node-v0.11").expanduser().absolute()
     if data_dir == root or root in data_dir.parents:
         fail("keep node state outside the release bundle")
     env.update(HEGEMON_SEEDS=seeds, HEGEMON_MINE="1" if mining else "0", HEGEMON_BOOTSTRAP_AUTHORING="0")
-    if mining:
+    if recipient:
         env["HEGEMON_MINER_ADDRESS"] = recipient
     else:
         env.pop("HEGEMON_MINER_ADDRESS", None)
-    command = [str(binary), "--network", "pre-mainnet", "--network-manifest", str(root / "config/testnet/0.11/network-manifest.json"), "--base-path", str(data_dir), "--rpc-port", str(args.rpc_port), "--port", str(args.p2p_port), "--rpc-methods", "unsafe" if args.wallet_rpc else "safe", "--name", "Hegemon-v0.11"]
+    command = [str(binary), "--network", "pre-mainnet", "--network-manifest", str(root / "config/testnet/0.11/network-manifest.json"), "--base-path", str(data_dir), "--rpc-port", str(args.rpc_port), "--port", str(args.p2p_port), "--rpc-methods", "public-submit" if args.public_submit_rpc else "unsafe" if args.wallet_rpc else "safe", "--name", "Hegemon-v0.11"]
+    if schedule:
+        # An older node must reject the request instead of silently forfeiting rewards.
+        env["HEGEMON_SOLO_PAYOUT_SCHEDULE"] = schedule
+        command.append(f"--solo-payout-schedule={schedule}")
+    if args.rpc_external:
+        command.append("--rpc-external")
+    if args.rpc_cors is not None:
+        command.extend(["--rpc-cors", args.rpc_cors])
     return command, env
 
 
@@ -199,7 +301,7 @@ def main(argv=None):
         root = Path(__file__).absolute().parent
         command, env = launch_command(root, args, os.environ)
         if args.check_only:
-            print(json.dumps({"command": command, "environment": {key: env[key] for key in ("HEGEMON_SEEDS", "HEGEMON_MINE", "HEGEMON_BOOTSTRAP_AUTHORING")}, "wallet_rpc": args.wallet_rpc}, indent=2))
+            print(json.dumps({"command": command, "environment": {key: env[key] for key in ("HEGEMON_SEEDS", "HEGEMON_MINE", "HEGEMON_BOOTSTRAP_AUTHORING")}, "wallet_rpc": args.wallet_rpc, "public_submit_rpc": args.public_submit_rpc}, indent=2))
             return 0
         os.execve(command[0], command, env)
     except (ValueError, OSError, UnicodeError, KeyError, TypeError) as error:

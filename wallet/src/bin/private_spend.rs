@@ -2,6 +2,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use jsonrpsee_core::{client::ClientT, rpc_params};
+use protocol_versioning::launch_reference_policy::LAUNCH_REFERENCE_WINDOW;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -18,10 +19,16 @@ use wallet::{
         TreasuryFinalTemplate,
     },
     private_spend_rpc::{prepare_submit_request, SourcePrivateSpendAuthority},
-    store::PrivateSpendBalance,
+    solo_payout::{SoloPayoutSchedule, MAX_SOLO_PAYOUT_SCHEDULE_BYTES},
+    store::{DisabledSubmitEvidence, PrivateSpendAttemptStatus, PrivateSpendBalance, WalletMode},
     DerivedKeys, ShieldedAddress, WalletStore,
 };
 use zeroize::Zeroizing;
+
+#[path = "private_spend/app.rs"]
+mod app;
+#[path = "private_spend/send.rs"]
+mod send;
 
 #[cfg(feature = "private-spend-dev-artifacts")]
 use wallet::private_spend_rpc::{
@@ -54,15 +61,18 @@ impl SpendAuthority {
             Self::Development(t) => Ok(store.initialize_private_spend_development_context(t)?),
         }
     }
-    fn apply(
+    fn apply_page(
         &self,
         store: &WalletStore,
-        block: &wallet::poseidon2_v8_sync::Poseidon2V8CanonicalBlock,
-    ) -> Result<wallet::poseidon2_v8_sync::Poseidon2V8SyncDelta> {
+        blocks: &[wallet::poseidon2_v8_sync::Poseidon2V8CanonicalBlock],
+    ) -> Result<Vec<wallet::poseidon2_v8_sync::Poseidon2V8SyncDelta>> {
         match self {
-            Self::Source(t) => Ok(store.apply_private_spend_source_block(block, t)?),
+            Self::Source(t) => Ok(store.apply_private_spend_source_page(blocks, t)?),
             #[cfg(feature = "private-spend-dev-artifacts")]
-            Self::Development(t) => Ok(store.apply_private_spend_development_block(block, t)?),
+            Self::Development(t) => blocks
+                .iter()
+                .map(|block| Ok(store.apply_private_spend_development_block(block, t)?))
+                .collect(),
         }
     }
     fn prove(&self, prepared: &build::PreparedPrivateSpend) -> Result<Vec<u8>> {
@@ -161,7 +171,7 @@ impl SpendAuthority {
 #[derive(Parser)]
 #[command(
     name = "private-spend",
-    version = protocol_versioning::RELEASE_VERSION,
+    version = wallet::RELEASE_VERSION,
     about = "Current common private-spend wallet with exact source-owned release authority"
 )]
 struct Args {
@@ -181,28 +191,68 @@ struct Args {
     rpc: String,
     #[arg(long)]
     development_local_candidate: bool,
+    /// Read nonempty UTF-8 passphrases from a closed pipe, one LF-terminated line per prompt.
+    /// For bootstrap-new send new/confirm. For bootstrap-recover send source/new/confirm.
+    /// For solo-recover send source only, or source/new/confirm with --save-to.
+    #[arg(long, global = true)]
+    passphrase_stdin: bool,
+    /// Emit a single hegemon.private-spend.v1 response on stdout.
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Command,
+}
+#[derive(clap::Args)]
+struct SoloRecover {
+    /// Local solo payout schedule for the verified chain.
+    #[arg(long)]
+    schedule: PathBuf,
+    /// Absolute schedule height that selected the recipient address.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    height: u64,
+    /// First block to search, inclusive. Earlier payments will be missed.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
+    from_height: u64,
+    /// Write a new encrypted wallet only if payments match. Omit for read-only preview.
+    #[arg(long)]
+    save_to: Option<PathBuf>,
 }
 #[derive(Subcommand)]
 enum Command {
     /// Create an encrypted single-key wallet offline; print only its public V8 address.
     BootstrapNew,
-    /// Recover the same keys into a fresh wallet for a new-network rescan; source is untouched.
+    /// Recover keys into a fresh wallet, keeping the source backup unchanged.
     BootstrapRecover {
         #[arg(long)]
         source: PathBuf,
+        /// Add up to N trial indices from the saved cursor (0 to 1024). Previous searches are retained.
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(0..=1024))]
+        lookahead: u32,
+        /// Reuse the creation checkpoint from a trusted same-network backup.
+        /// Requires --manifest, --genesis and a trusted RPC. Missing checkpoints fall back to genesis.
+        #[arg(long)]
+        use_birthday: bool,
     },
     /// Derive and persist a public V8 address offline, without a launch identity or RPC.
     BootstrapAddress {
         #[arg(long, default_value_t = 0)]
         index: u32,
     },
+    /// Register an inclusive address range offline before the first scan of a fresh recovery wallet.
+    RecoveryRange {
+        #[arg(long)]
+        start: u32,
+        #[arg(long)]
+        end: u32,
+    },
     /// Create a new encrypted wallet and pin its exact private-only context.
     New,
     Sync,
     /// Sync once and print height, unspent notes and attempts with one unlock.
     Status,
+    /// Find ordinary payments to one solo payout address in a synced full wallet copy.
+    /// Requires a verified node at a numeric loopback HTTP endpoint. Never edits the source.
+    SoloRecover(SoloRecover),
     Address {
         #[arg(long)]
         index: Option<u32>,
@@ -210,9 +260,46 @@ enum Command {
     /// Print local positions and values, never private openings or policies.
     Notes,
     Attempts,
+    /// Cancel a Prepared attempt before the wallet has retained a candidate.
     Cancel {
         attempt: String,
     },
+    /// Release the listed expired candidates' ordinary HGN inputs together.
+    ///
+    /// Put --wallet, --manifest, --genesis and optional --rpc before this
+    /// subcommand. Supply local 64-hex IDs from attempts or status.
+    ///
+    /// Back up the encrypted wallet first. Success upgrades its file format.
+    /// Use a fully synced trusted node and the sole active copy of your wallet.
+    /// Stop if any copy may have exported or submitted these payments. This command
+    /// cannot bypass uncertain submissions. A reorg can restore reservations.
+    AbandonExpired {
+        /// One or more local attempt IDs, each 64 hex characters.
+        #[arg(required = true, num_args = 1.., value_name = "ATTEMPT", value_parser = unhex::<32>)]
+        ids: Vec<[u8; 32]>,
+    },
+    /// Check one expired legacy attempt refused before dispatch by a trusted Safe node.
+    ///
+    /// Read wallet/README.md first. Back up the sole active full wallet offline.
+    /// Require a verified ordinary payment and exactly one direct Safe refusal
+    /// from Candidate. Stop on any possible export, retry, relay, prior receipt,
+    /// timeout, other active copy or incomplete history. The wallet cannot
+    /// authenticate your account of the original request. Both modes sync.
+    RecoverDisabledSubmit {
+        /// One local 64-hex attempt ID from attempts or status.
+        #[arg(value_parser = unhex::<32>)]
+        attempt: [u8; 32],
+        /// Private operator record including the verified original error.
+        #[arg(long)]
+        evidence: PathBuf,
+        /// Retire the action and release its hold. A rollback can revive the hold.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Unlock once, build an ordinary HGN payment and submit it once.
+    /// Requires a synced node with submission enabled. Check status after any error.
+    Send(send::Payment),
+    /// Build one payment locally without submitting it.
     Ordinary {
         #[arg(long,num_args=1..=2)]
         inputs: Vec<u64>,
@@ -508,12 +595,14 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut f = opts.open(path)?;
     f.write_all(bytes)?;
     f.sync_all()?;
-    fs::File::open(
-        path.parent()
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new(".")),
-    )?
-    .sync_all()?;
+            .unwrap_or(Path::new("."));
+        fs::File::open(parent)?.sync_all()?;
+    }
     Ok(())
 }
 async fn rpc(url: &str, method: &str, param: Option<Value>) -> Result<Value> {
@@ -539,8 +628,8 @@ async fn rpc(url: &str, method: &str, param: Option<Value>) -> Result<Value> {
     }
 }
 async fn authority(a: &Args, node: &wallet::node_rpc::NodeRpcClient) -> Result<SpendAuthority> {
-    let config = rpc(&a.rpc, "hegemon_nodeConfig", None).await?;
-    let params = rpc(&a.rpc, "hegemon_privateSpendParameters", None).await?;
+    let config = node.node_config().await?;
+    let params = node.private_spend_parameters().await?;
     let genesis = node.block_hash(0).await?.context("genesis unavailable")?;
     let tip = node.latest_block().await?;
     let manifest = bounded_read(
@@ -586,48 +675,73 @@ async fn sync(
     token: &SpendAuthority,
 ) -> Result<()> {
     token.initialize(s)?;
-    loop {
-        let tip = s.poseidon2_v8_tip()?;
-        if node.block_hash(tip.height).await? == Some(tip.block_hash) {
-            break;
-        }
-        ensure!(tip.height > 0, "node genesis changed");
-        let height = tip.height - 1;
-        let hash = s
-            .poseidon2_v8_canonical_hash(height)?
+    // Locate the common ancestor before detaching. Rollback rebuilds and
+    // validates the retained history, so only do it once per fork.
+    let tip = s.poseidon2_v8_tip()?;
+    let (mut ancestor, mut hash) = (tip.height, tip.block_hash);
+    while node.block_hash(ancestor).await? != Some(hash) {
+        ensure!(ancestor > 0, "node genesis changed");
+        ancestor -= 1;
+        hash = s
+            .poseidon2_v8_canonical_hash(ancestor)?
             .context("mirror rollback checkpoint absent")?;
-        s.rollback_poseidon2_v8_to(height, hash)?;
     }
-    let end = node.latest_block().await?.height;
+    if ancestor < tip.height {
+        s.rollback_poseidon2_v8_to(ancestor, hash)?;
+    }
+    let target = node.latest_block().await?;
+    let end = target.height;
+    let end_hash = unhex::<32>(&target.hash)?;
     let start = s.poseidon2_v8_tip()?.height;
     let started = std::time::Instant::now();
     print_wallet_progress("sync", start, end, 0, 0);
     let mut reported = started;
     let mut recovered = 0usize;
-    for height in start + 1..=end {
-        let b = node
-            .canonical_block_actions(height)
-            .await?
-            .context("canonical block missing")?;
-        let delta = token.apply(s, &b)?;
-        recovered = recovered.saturating_add(delta.recovered);
-        if height == end
-            || height % 25 == 0
-            || reported.elapsed() >= std::time::Duration::from_secs(2)
-        {
-            print_wallet_progress(
-                "sync",
-                height,
-                end,
-                recovered,
-                started.elapsed().as_millis(),
+    let mut height = start;
+    while height < end {
+        let batch = node.canonical_block_range(height + 1, end).await?;
+        ensure!(!batch.is_empty(), "canonical block missing");
+        for (offset, block) in batch.iter().enumerate() {
+            ensure!(
+                block.height <= end
+                    && height.checked_add(offset as u64 + 1) == Some(block.height)
+                    && (block.height != end || block.hash == end_hash),
+                "unexpected canonical block range"
             );
-            reported = std::time::Instant::now();
         }
+        for delta in token.apply_page(s, &batch)? {
+            height += 1;
+            recovered = recovered.saturating_add(delta.recovered);
+            if height == end
+                || height % 25 == 0
+                || reported.elapsed() >= std::time::Duration::from_secs(2)
+            {
+                print_wallet_progress(
+                    "sync",
+                    height,
+                    end,
+                    recovered,
+                    started.elapsed().as_millis(),
+                );
+                reported = std::time::Instant::now();
+            }
+        }
+    }
+    let synced = s.poseidon2_v8_tip()?;
+    ensure!(
+        synced.height == end
+            && synced.block_hash == end_hash
+            && node.block_hash(end).await? == Some(end_hash),
+        "wallet sync target changed"
+    );
+    match token {
+        SpendAuthority::Source(source) => s.checkpoint_private_spend_sync(source, end, end_hash),
+        #[cfg(feature = "private-spend-dev-artifacts")]
+        SpendAuthority::Development(_) => {}
     }
     print_wallet_progress(
         "done",
-        s.poseidon2_v8_tip()?.height,
+        synced.height,
         end,
         recovered,
         started.elapsed().as_millis(),
@@ -782,14 +896,80 @@ fn print_notes(store: &WalletStore) -> Result<()> {
     println!("{}", balance_summary(&balance));
     Ok(())
 }
+// Only an upper bound for the display. Some operations have shorter windows.
+fn last_possible_inclusion(parent: u64) -> u64 {
+    parent
+        .saturating_add(LAUNCH_REFERENCE_WINDOW)
+        .saturating_add(1)
+}
+
+fn require_submission_method(catalog: &Value) -> Result<()> {
+    let methods = catalog["methods"]
+        .as_array()
+        .context("missing RPC method list")?;
+    ensure!(
+        catalog.as_object().is_some_and(|o| o.len() == 1)
+            && methods.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+            && methods.iter().filter(|v| *v == "hegemon_submitAction").count() == 1,
+        "RPC does not advertise hegemon_submitAction unambiguously. Use a trusted node configured at startup with --wallet-rpc. No action bytes handed out by this check."
+    );
+    Ok(())
+}
+
+// Discovery is a read-only guard, never evidence about any earlier send.
+// No action bytes may leave the journal before this check succeeds.
+fn submission_preflight<T>(
+    catalog: &Value,
+    latest_height: u64,
+    latest_hash: &str,
+    synced_height: u64,
+    synced_hash: [u8; 32],
+    handoff: impl FnOnce(u64) -> Result<T>,
+) -> Result<T> {
+    require_submission_method(catalog)?;
+    ensure!(
+        latest_height == synced_height && unhex::<32>(latest_hash)? == synced_hash,
+        "submission tip changed before handoff"
+    );
+    handoff(latest_height.checked_add(1).context("height overflow")?)
+}
+
+fn require_synced_tip(status: &Value, height: u64, hash: [u8; 32]) -> Result<()> {
+    ensure!(
+        status["syncing"] == false
+            && status["peers"].as_u64().is_some_and(|peers| peers > 0)
+            && status["sync_target_height"]
+                .as_u64()
+                .is_some_and(|target| target <= height)
+            && status["height"] == height
+            && unhex::<32>(status["best_hash"].as_str().context("missing best hash")?)? == hash,
+        "a connected, synced node at the wallet tip is required"
+    );
+    Ok(())
+}
+
 fn print_attempts(store: &WalletStore) -> Result<()> {
     for a in store.private_spend_attempts()? {
-        println!(
+        print!(
             "{} {:?} mined={:?}",
             hex::encode(a.id),
             a.status,
             a.mined_in
-        )
+        );
+        if matches!(
+            a.status,
+            PrivateSpendAttemptStatus::Candidate
+                | PrivateSpendAttemptStatus::Abandoned
+                | PrivateSpendAttemptStatus::SubmissionUncertain
+        ) {
+            print!(
+                " reference_parent_height={} last_possible_inclusion={} reservation_active={}",
+                a.reference_parent_height,
+                last_possible_inclusion(a.reference_parent_height),
+                a.reservation_active
+            );
+        }
+        println!();
     }
     Ok(())
 }
@@ -848,7 +1028,7 @@ fn ordinary_input(
         .find(|n| n.position == position && !n.spent)
         .context("unspent ordinary input absent")?;
     Ok((
-        SpendInput::legacy(n.opening, n.position.try_into()?, n.path, k, r.chain_id)?,
+        SpendInput::from_owned_note(&n, k, r.chain_id)?,
         n.opening.value,
     ))
 }
@@ -927,6 +1107,29 @@ fn accumulator(s: &WalletStore, k: &DerivedKeys, position: u64) -> Result<(Spend
     };
     Ok((stored_input(s, k, &n)?, t.approved))
 }
+fn reserve_and_prove(
+    s: &WalletStore,
+    t: &SpendAuthority,
+    p: &build::PreparedPrivateSpend,
+    failure: &mut app::Failure,
+) -> Result<([u8; 32], Vec<u8>)> {
+    t.authorize_current(
+        p.public_statement()
+            .reference_parent_height
+            .checked_add(1)
+            .context("height overflow")?,
+    )?;
+    let id = s.reserve_private_spend(t.context(), p)?;
+    failure.attempt_id = Some(id);
+    failure.code = "attempt_reserved";
+    let carrier = t
+        .prove(p)
+        .with_context(|| format!("attempt {} remains durably reserved", hex::encode(id)))?;
+    let action =
+        wallet::poseidon2_v8_sync::encode_private_spend_candidate_action(t.context(), &carrier)?;
+    Ok((id, action))
+}
+
 fn prove(
     s: &WalletStore,
     t: &SpendAuthority,
@@ -935,19 +1138,9 @@ fn prove(
     refund_handoff: Option<&Path>,
     is_policy_lock: bool,
     policy_handoff: Option<&Path>,
-) -> Result<()> {
-    t.authorize_current(
-        p.public_statement()
-            .reference_parent_height
-            .checked_add(1)
-            .context("height overflow")?,
-    )?;
-    let id = s.reserve_private_spend(t.context(), &p)?;
-    let carrier = t
-        .prove(&p)
-        .with_context(|| format!("attempt {} remains durably reserved", hex::encode(id)))?;
-    let action =
-        wallet::poseidon2_v8_sync::encode_private_spend_candidate_action(t.context(), &carrier)?;
+    failure: &mut app::Failure,
+) -> Result<[u8; 32]> {
+    let (id, action) = reserve_and_prove(s, t, &p, failure)?;
     t.retain(s, id, &action)?;
     if is_lock {
         s.retain_private_htlc_refund_handoff(t.context(), id, &p)?;
@@ -973,8 +1166,7 @@ fn prove(
             format!("attempt {} remains durably reserved; retry with export-policy-handoff and a new destination", hex::encode(id))
         })?;
     }
-    println!("candidate {}", hex::encode(id));
-    Ok(())
+    Ok(id)
 }
 fn bootstrap_public(store: &WalletStore, index: u32) -> Result<Value> {
     // This registry write precedes publishing the address, so a restored wallet
@@ -1006,6 +1198,12 @@ fn bootstrap_address(path: &Path, passphrase: &str, index: u32) -> Result<Value>
     bootstrap_public(&store, index)
 }
 fn validate_network_args(args: &Args) -> Result<()> {
+    if matches!(&args.command, Command::RecoverDisabledSubmit { .. }) {
+        ensure!(
+            !args.development_local_candidate,
+            "disabled-submit recovery requires source authority"
+        );
+    }
     ensure!(
         args.manifest.is_some(),
         "--manifest is required for network commands"
@@ -1017,12 +1215,157 @@ fn validate_network_args(args: &Args) -> Result<()> {
     let _: [u8; 32] = unhex(genesis)?;
     Ok(())
 }
+
+impl SoloRecover {
+    fn validate(&self, args: &Args) -> Result<()> {
+        ensure!(
+            !args.development_local_candidate,
+            "solo recovery requires source-verified network authority"
+        );
+        let endpoint = args.rpc.strip_suffix('/').unwrap_or(&args.rpc);
+        ensure!(
+            endpoint
+                .strip_prefix("http://")
+                .and_then(|socket| socket.parse::<std::net::SocketAddr>().ok())
+                .is_some_and(|addr| addr.ip().is_loopback() && addr.port() != 0),
+            "solo recovery requires numeric loopback HTTP RPC with a port"
+        );
+        if let Some(path) = &self.save_to {
+            ensure!(path != &args.wallet, "--save-to must differ from --wallet");
+            // Reject existing entries, including dangling symlinks, before a long
+            // scan. The store independently requires fresh creation at save time.
+            match fs::symlink_metadata(path) {
+                Ok(_) => return Err(wallet::WalletError::StoreAlreadyExists.into()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn destination(&self, chain: [u8; 32]) -> Result<ShieldedAddress> {
+        let bytes = bounded_read(&self.schedule, MAX_SOLO_PAYOUT_SCHEDULE_BYTES as u64)?;
+        // Deserialization diagnostics can include strings from the private file.
+        let schedule = SoloPayoutSchedule::from_json(&bytes, chain)
+            .map_err(|_| anyhow::anyhow!("invalid solo payout schedule for the verified chain"))?;
+        Ok(schedule.address_at(self.height)?.clone())
+    }
+
+    async fn run(
+        &self,
+        args: &Args,
+        passphrases: &mut app::Passphrases,
+        failure: &mut app::Failure,
+    ) -> Result<Value> {
+        self.validate(args)?;
+        failure.code = "unlock_failed";
+        let phrase = passphrases.next("Source encrypted wallet passphrase: ")?;
+        let source = WalletStore::open_read_only(&args.wallet, &phrase)?;
+        drop(phrase);
+        if source.mode()? != WalletMode::Full {
+            return Err(wallet::WalletError::WatchOnly.into());
+        }
+        failure.code = "source_not_synced";
+        let synced = source
+            .poseidon2_v8_tip()
+            .context("run status on the source wallet copy before solo recovery")?;
+        ensure!(
+            synced.height >= self.from_height,
+            "source is below --from-height, check the start block and run status on the source wallet copy"
+        );
+        failure.code = "connection_failed";
+        let node = wallet::node_rpc::NodeRpcClient::connect(&args.rpc).await?;
+        failure.code = "authority_failed";
+        let token = match authority(args, &node)
+            .await
+            .map_err(|_| anyhow::anyhow!("failed to verify solo recovery node and network"))?
+        {
+            SpendAuthority::Source(token) => token,
+            #[cfg(feature = "private-spend-dev-artifacts")]
+            SpendAuthority::Development(_) => bail!("solo recovery requires source authority"),
+        };
+        failure.code = "solo_schedule_failed";
+        let destination = self.destination(token.context().chain_id())?;
+        failure.code = "solo_recovery_failed";
+        let mut recovery = source.begin_solo_recovery(
+            token.context(),
+            self.height,
+            &destination,
+            self.from_height,
+        )?;
+        let tip = recovery.tip();
+        let latest = node
+            .latest_block()
+            .await
+            .map_err(|_| anyhow::anyhow!("cannot read latest block for solo recovery"))?;
+        failure.code = "source_not_synced";
+        ensure!(
+            tip.height == latest.height && tip.block_hash == unhex::<32>(&latest.hash)?,
+            "run status on the source wallet copy to sync it to the node tip, then retry"
+        );
+
+        // Fetch ordinary canonical pages only. The node never receives the
+        // schedule, selected address or any wallet-specific search material.
+        failure.code = "solo_scan_failed";
+        let mut scanned = self.from_height - 1;
+        while scanned < tip.height {
+            let blocks = node
+                .canonical_block_range(scanned + 1, tip.height)
+                .await
+                .map_err(|_| anyhow::anyhow!("cannot read canonical blocks for solo recovery"))?;
+            ensure!(!blocks.is_empty(), "canonical block missing");
+            for block in blocks {
+                ensure!(
+                    block.height <= tip.height && scanned.checked_add(1) == Some(block.height),
+                    "unexpected canonical block range"
+                );
+                recovery.scan(&block)?;
+                scanned = block.height;
+            }
+        }
+        let mut result = recovery.preview()?;
+        let save = if let Some(path) = &self.save_to {
+            failure.code = "invalid_passphrase_input";
+            let phrase = passphrases.next("New encrypted wallet passphrase: ")?;
+            let confirmation = passphrases.next("Confirm new encrypted wallet passphrase: ")?;
+            ensure!(
+                !phrase.is_empty(),
+                "new wallet passphrase must not be empty"
+            );
+            ensure!(phrase == confirmation, "new wallet passphrases differ");
+            Some((path, phrase))
+        } else {
+            None
+        };
+        // The chain may advance while searching or prompting, but the scanned
+        // tip must still be canonical before reporting or persisting anything.
+        failure.code = "solo_scan_failed";
+        let canonical = node
+            .block_hash(tip.height)
+            .await
+            .map_err(|_| anyhow::anyhow!("cannot recheck solo recovery tip"))?;
+        ensure!(
+            canonical == Some(tip.block_hash),
+            "solo recovery tip changed, run status on the source wallet copy and retry"
+        );
+        if let Some((path, phrase)) = save {
+            failure.code = "solo_save_failed";
+            recovery.save_to(path, &phrase)?;
+            result["saved"] = Value::Bool(true);
+        }
+        Ok(result)
+    }
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> Result<std::process::ExitCode> {
+    use std::process::ExitCode;
     let identity_args: Vec<_> = std::env::args_os().skip(1).collect();
-    if identity_args
-        .iter()
-        .any(|arg| arg == "--print-crypto-profile")
+    let json = identity_args.iter().any(|arg| arg == "--json");
+    if !json
+        && identity_args
+            .iter()
+            .any(|arg| arg == "--print-crypto-profile")
     {
         ensure!(
             identity_args.len() == 1,
@@ -1030,31 +1373,68 @@ async fn main() -> Result<()> {
         );
         let profile = transaction_circuit::proof::production_crypto_profile_attestation()?;
         println!("{}", serde_json::to_string(&profile)?);
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
-    let args = Args::parse();
-    // Offline bootstrap intentionally precedes manifest/genesis validation,
-    // RPC connection, authority lookup and chain synchronization.
+    let mut failure = app::Failure::new("invalid_arguments");
+    let args = match Args::try_parse() {
+        Ok(args) => args,
+        Err(error) if json && error.use_stderr() => {
+            println!("{}", failure.response(&error.into()));
+            return Ok(ExitCode::FAILURE);
+        }
+        Err(error) => error.exit(),
+    };
+    let json = args.json;
+    let result = run(args, &mut failure).await;
+    if json {
+        match result {
+            Ok(value) => println!("{}", app::success(value)),
+            Err(error) => {
+                println!("{}", failure.response(&error));
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+    } else {
+        // Preserve the original bootstrap JSON without the new app envelope.
+        let value = result?;
+        if !value.is_null() {
+            println!("{value}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn run(args: Args, failure: &mut app::Failure) -> Result<Value> {
+    if let Command::Send(payment) = &args.command {
+        return send::run(&args, payment, failure).await.map_err(|err| {
+            if let Some(id) = failure.attempt_id {
+                err.context(format!(
+                    "Check status for local attempt {}. Do not repeat send.",
+                    hex::encode(id)
+                ))
+            } else {
+                err
+            }
+        });
+    }
+    let mut passphrases = app::Passphrases::new(&args, failure)?;
+    failure.code = "bootstrap_failed";
+    // Bootstrap is offline except for explicit same-network birthday recovery.
+    // Even there, only the selected network and public creation height are queried.
     match &args.command {
         Command::BootstrapNew => {
-            let phrase =
-                Zeroizing::new(rpassword::prompt_password("Encrypted wallet passphrase: ")?);
-            let confirmation = Zeroizing::new(rpassword::prompt_password(
-                "Confirm encrypted wallet passphrase: ",
-            )?);
-            println!("{}", bootstrap_new(&args.wallet, &phrase, &confirmation)?);
-            return Ok(());
+            let phrase = passphrases.next("Encrypted wallet passphrase: ")?;
+            let confirmation = passphrases.next("Confirm encrypted wallet passphrase: ")?;
+            return bootstrap_new(&args.wallet, &phrase, &confirmation);
         }
-        Command::BootstrapRecover { source } => {
-            let source_phrase = Zeroizing::new(rpassword::prompt_password(
-                "Source encrypted wallet passphrase: ",
-            )?);
-            let phrase = Zeroizing::new(rpassword::prompt_password(
-                "New encrypted wallet passphrase: ",
-            )?);
-            let confirmation = Zeroizing::new(rpassword::prompt_password(
-                "Confirm new encrypted wallet passphrase: ",
-            )?);
+        Command::BootstrapRecover {
+            source,
+            lookahead,
+            use_birthday,
+        } => {
+            let source_phrase = passphrases.next("Source encrypted wallet passphrase: ")?;
+            let phrase = passphrases.next("New encrypted wallet passphrase: ")?;
+            let confirmation = passphrases.next("Confirm new encrypted wallet passphrase: ")?;
             ensure!(
                 !phrase.is_empty(),
                 "new encrypted wallet passphrase must not be empty"
@@ -1066,57 +1446,186 @@ async fn main() -> Result<()> {
             let original = WalletStore::open_read_only(source, &source_phrase)?;
             ensure!(
                 original.mode()? == wallet::store::WalletMode::Full,
-                "treasury bootstrap recovery requires a full wallet"
+                "bootstrap recovery requires a full wallet"
             );
-            drop(original);
-            let store = WalletStore::recover_keys_to_fresh_wallet(
-                source,
-                &source_phrase,
+            drop(source_phrase);
+            let birthday = if *use_birthday {
+                validate_network_args(&args)?;
+                ensure!(
+                    !args.development_local_candidate,
+                    "birthday recovery requires source authority"
+                );
+                failure.code = "connection_failed";
+                let node = wallet::node_rpc::NodeRpcClient::connect(&args.rpc).await?;
+                failure.code = "authority_failed";
+                let token = match authority(&args, &node).await? {
+                    SpendAuthority::Source(token) => token,
+                    #[cfg(feature = "private-spend-dev-artifacts")]
+                    SpendAuthority::Development(_) => {
+                        bail!("birthday recovery requires source authority")
+                    }
+                };
+                let canonical = match original.private_spend_birthday_height()? {
+                    Some(height) => node.block_hash(height).await?,
+                    None => None,
+                };
+                Some((token, canonical))
+            } else {
+                None
+            };
+            failure.code = "bootstrap_failed";
+            let (store, checkpoint) = original.recover_private_spend_snapshot(
                 &args.wallet,
                 &phrase,
+                *lookahead,
+                birthday
+                    .as_ref()
+                    .map(|(authority, hash)| (authority, *hash)),
             )?;
             let mut public = bootstrap_public(&store, 0)?;
             public["recovered_same_keys"] = Value::Bool(true);
+            public["restore_search"] = store
+                .private_spend_restore_search()?
+                .map(|(start, end)| serde_json::json!({"start": start,"end":end}))
+                .unwrap_or(Value::Null);
             public["requires_network_rescan"] = Value::Bool(true);
-            eprintln!("Original wallet preserved. Fresh destination retains keys/accounts only; select and verify the intended network, then rescan before spending.");
-            println!("{}", public);
-            return Ok(());
+            if *use_birthday {
+                public["restore_checkpoint_height"] = serde_json::json!(checkpoint);
+            }
+            if let Some(height) = checkpoint {
+                eprintln!("Original wallet preserved. Restored through creation block {height}. Sync to the current tip before spending.");
+            } else {
+                eprintln!("Original wallet preserved. Restored keys and accounts only. Scan from genesis on the intended network before spending.");
+            }
+            return Ok(public);
         }
         Command::BootstrapAddress { index } => {
-            let phrase =
-                Zeroizing::new(rpassword::prompt_password("Encrypted wallet passphrase: ")?);
-            println!("{}", bootstrap_address(&args.wallet, &phrase, *index)?);
-            return Ok(());
+            let phrase = passphrases.next("Encrypted wallet passphrase: ")?;
+            return bootstrap_address(&args.wallet, &phrase, *index);
+        }
+        Command::RecoveryRange { start, end } => {
+            failure.code = "recovery_range_failed";
+            let phrase = passphrases.next("Encrypted wallet passphrase: ")?;
+            let store = WalletStore::open(&args.wallet, &phrase)?;
+            store.extend_private_spend_recovery(*start, *end)?;
+            return Ok(serde_json::json!({
+                "start": start, "end": end, "requires_network_rescan": true,
+            }));
         }
         _ => {}
     }
+    failure.code = "invalid_arguments";
     validate_network_args(&args)?;
-    let node = wallet::node_rpc::NodeRpcClient::connect(&args.rpc).await?;
-    let token = authority(&args, &node).await?;
-    let phrase = Zeroizing::new(rpassword::prompt_password("Encrypted wallet passphrase: ")?);
-    print_wallet_progress("unlock", 0, 0, 0, 0);
-    let store = if matches!(&args.command, Command::New) {
-        WalletStore::create_full_if_missing(&args.wallet, &phrase)?
-    } else {
-        WalletStore::open(&args.wallet, &phrase)?
-    };
-    sync(&store, &node, &token).await?;
-    let r = reference(&store, &token)?;
-    let submission_authority = if matches!(&args.command, Command::Submit { .. }) {
-        Some(authority(&args, &node).await?)
+    // Parse once, before any RPC or wallet write. Never print evidence contents.
+    let refusal = if let Command::RecoverDisabledSubmit {
+        attempt, evidence, ..
+    } = &args.command
+    {
+        let record = bounded_read(evidence, DisabledSubmitEvidence::MAX_BYTES)?;
+        Some(DisabledSubmitEvidence::from_operator_record(
+            *attempt, &record,
+        )?)
     } else {
         None
     };
+    if let Command::SoloRecover(options) = &args.command {
+        // Ordinary commands below open a writable wallet and perform sync.
+        return options.run(&args, &mut passphrases, failure).await;
+    }
+    failure.code = "connection_failed";
+    let node = wallet::node_rpc::NodeRpcClient::connect(&args.rpc).await?;
+    failure.code = "authority_failed";
+    let token = authority(&args, &node).await?;
+    failure.code = "unlock_failed";
+    let phrase = passphrases.next("Encrypted wallet passphrase: ")?;
+    print_wallet_progress("unlock", 0, 0, 0, 0);
+    let store = if matches!(&args.command, Command::New) {
+        failure.code = "creation_failed";
+        let genesis = token.context().genesis_hash();
+        let tip = node.latest_block().await?;
+        let hash = node
+            .block_hash(tip.height)
+            .await?
+            .context("birthday block missing")?;
+        ensure!(unhex::<32>(&tip.hash)? == hash, "birthday block changed");
+        let fresh =
+            WalletStore::create_full_at_tip(&args.wallet, &phrase, genesis, tip.height, hash)?;
+        drop(phrase);
+        match &token {
+            SpendAuthority::Source(source) if tip.height > 0 => {
+                failure.code = "sync_failed";
+                let stage = fresh.start_fresh_birth_scan(source)?;
+                let started = std::time::Instant::now();
+                let mut height = 0;
+                while height < tip.height {
+                    let page = node.canonical_block_range(height + 1, tip.height).await?;
+                    ensure!(!page.is_empty(), "birthday block missing");
+                    stage.apply_page(&page, source)?;
+                    height = page.last().context("birthday block missing")?.height;
+                    print_wallet_progress(
+                        "sync",
+                        height,
+                        tip.height,
+                        0,
+                        started.elapsed().as_millis(),
+                    );
+                }
+                // A fork below the observed hash invalidates the shortcut.
+                // finish restores H0 in that case. Normal sync below will
+                // recover all payments, including those on the replacement.
+                stage.finish()?
+            }
+            _ => fresh,
+        }
+    } else {
+        let opened = WalletStore::open(&args.wallet, &phrase)?;
+        drop(phrase);
+        opened
+    };
+    failure.code = "sync_failed";
+    if matches!(
+        &args.command,
+        Command::AbandonExpired { .. } | Command::RecoverDisabledSubmit { .. }
+    ) {
+        ensure!(
+            store.mode()? == WalletMode::Full,
+            "retiring an attempt requires a full wallet"
+        );
+    }
+    sync(&store, &node, &token).await?;
+    let r = reference(&store, &token)?;
+    failure.code = "snapshot_failed";
+    if args.json
+        && matches!(
+            &args.command,
+            Command::New | Command::Sync | Command::Status | Command::Notes | Command::Attempts
+        )
+    {
+        return app::snapshot(&store, &args.command);
+    }
+    if let Command::Submit { attempt } = &args.command {
+        failure.code = "submit_unavailable";
+        return send::submit(&args, &node, &store, unhex(attempt)?, None, failure).await;
+    }
     match args.command {
         Command::BootstrapNew
         | Command::BootstrapRecover { .. }
-        | Command::BootstrapAddress { .. } => unreachable!("offline bootstrap returned before RPC"),
+        | Command::RecoveryRange { .. }
+        | Command::BootstrapAddress { .. } => unreachable!("bootstrap already returned"),
+        Command::SoloRecover(_) => unreachable!("solo recovery returned before writable open"),
         Command::New | Command::Sync => println!("synced {}", r.parent_height),
         Command::Address { index } => {
+            failure.code = "address_failed";
             let address = match index {
                 Some(index) => store.private_spend_address(index)?,
                 None => store.next_private_spend_address()?,
             };
+            if args.json {
+                return Ok(serde_json::json!({
+                    "address_index": address.diversifier_index,
+                    "address": address.encode()?,
+                }));
+            }
             eprintln!("local address index {}", address.diversifier_index);
             println!("{}", address.encode()?);
         }
@@ -1128,6 +1637,43 @@ async fn main() -> Result<()> {
             print_attempts(&store)?;
         }
         Command::Cancel { attempt } => store.cancel_private_spend_preparation(unhex(&attempt)?)?,
+        Command::RecoverDisabledSubmit { apply, .. } => {
+            let tip = store.poseidon2_v8_tip()?;
+            let status = rpc(&args.rpc, "hegemon_consensusStatus", None).await?;
+            require_synced_tip(&status, tip.height, tip.block_hash).context(
+                "retiring an attempt requires a connected, synced node at the wallet tip",
+            )?;
+            store.recover_disabled_private_spend(
+                token.context(),
+                refusal.as_ref().context("missing operator evidence")?,
+                tip,
+                apply,
+            )?;
+            if apply {
+                println!(
+                    "abandoned=1 synced_height={} retained_for_reorg=true",
+                    tip.height
+                );
+            } else {
+                println!(
+                    "check_only=true synced_height={} reservation_unchanged=true",
+                    tip.height
+                );
+            }
+        }
+        Command::AbandonExpired { ids } => {
+            let tip = store.poseidon2_v8_tip()?;
+            let status = rpc(&args.rpc, "hegemon_consensusStatus", None).await?;
+            require_synced_tip(&status, tip.height, tip.block_hash).context(
+                "retiring an attempt requires a connected, synced node at the wallet tip",
+            )?;
+            store.abandon_expired_private_spend_candidates(token.context(), &ids, tip)?;
+            println!(
+                "abandoned={} synced_height={} retained_for_reorg=true",
+                ids.len(),
+                tip.height
+            );
+        }
         Command::ExportRefundHandoff { attempt, path } => {
             let pw = Zeroizing::new(rpassword::prompt_password(
                 "Encrypted refund handoff passphrase: ",
@@ -1238,37 +1784,12 @@ async fn main() -> Result<()> {
             warn_carrier_disclosure(token.context(), &carrier)?;
             write_new(&path, &b)?;
         }
-        Command::Submit { attempt } => {
-            let fresh = submission_authority
-                .as_ref()
-                .context("submission authority absent")?;
-            let id = unhex(&attempt)?;
-            let action = fresh.submission_bytes(&store, id)?;
-            let (expected, carrier) =
-                wallet::poseidon2_v8_sync::project_private_spend_candidate_action(&action)?;
-            warn_carrier_disclosure(fresh.context(), &carrier)?;
-            let height = node
-                .latest_block()
-                .await?
-                .height
-                .checked_add(1)
-                .context("height overflow")?;
-            let request = fresh.request(height, &carrier)?;
-            let reply = rpc(&args.rpc, "hegemon_submitAction", Some(request)).await?;
-            ensure!(reply["success"] == true, "submission uncertain: {}", reply);
-            let ack = reply
-                .get("tx_hash")
-                .or_else(|| reply.get("tx_id"))
-                .and_then(Value::as_str)
-                .context("submission acknowledgment missing")?;
-            let ack = unhex(ack)?;
-            ensure!(ack == expected, "submission acknowledgment differs");
-            store.mark_private_spend_submitted(id, ack)?;
-            println!("submitted {}", hex::encode(ack));
-        }
+        Command::Send(_) | Command::Submit { .. } => unreachable!("submission handled above"),
         command => {
+            failure.code = "preparation_failed";
             let keys = store.derived_keys()?.context("watch-only wallet")?;
             let change = store.next_private_spend_address()?;
+            let is_ordinary = matches!(&command, Command::Ordinary { .. });
             let is_claim = matches!(&command, Command::Claim { .. });
             let is_lock = matches!(&command, Command::Lock { .. });
             let is_policy_lock = matches!(&command, Command::PolicyLock { .. });
@@ -1482,7 +2003,7 @@ async fn main() -> Result<()> {
                     )?;
                     let id = store.save_private_treasury_template(token.context(), &template)?;
                     println!("template {}", hex::encode(id));
-                    return Ok(());
+                    return Ok(Value::Null);
                 }
                 Command::TreasuryApprove {
                     template,
@@ -1522,7 +2043,7 @@ async fn main() -> Result<()> {
                 }
                 _ => unreachable!(),
             };
-            prove(
+            let id = prove(
                 &store,
                 &token,
                 p,
@@ -1530,10 +2051,27 @@ async fn main() -> Result<()> {
                 refund_handoff.as_deref(),
                 is_policy_lock,
                 policy_handoff.as_deref(),
+                failure,
             )?;
+            if args.json {
+                return Ok(serde_json::json!({
+                    "attempt_id": hex::encode(id),
+                    "status": PrivateSpendAttemptStatus::Candidate,
+                    "reference_parent_height": r.parent_height,
+                    "last_possible_inclusion": last_possible_inclusion(r.parent_height),
+                }));
+            }
+            println!("candidate {}", hex::encode(id));
+            if is_ordinary && std::io::stderr().is_terminal() {
+                eprintln!(
+                    "Payment built locally. Submit promptly before building another. Last possible inclusion block {} (reference block {}).",
+                    last_possible_inclusion(r.parent_height),
+                    r.parent_height
+                );
+            }
         }
     }
-    Ok(())
+    Ok(Value::Null)
 }
 
 #[cfg(test)]
@@ -1661,6 +2199,227 @@ mod bootstrap_tests {
     use super::*;
 
     #[test]
+    fn solo_recover_requires_positive_heights_and_local_source_authority() {
+        let parse = |extra: &[&str]| {
+            Args::try_parse_from(
+                [
+                    "private-spend",
+                    "--wallet",
+                    "source",
+                    "solo-recover",
+                    "--schedule",
+                    "local",
+                ]
+                .into_iter()
+                .chain(extra.iter().copied()),
+            )
+        };
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--height", "0"]).is_err());
+        assert!(parse(&["--height", "4096", "--from-height", "0"]).is_err());
+        let mut args = parse(&["--height", "4096"]).unwrap();
+        assert!(validate_network_args(&args).is_err());
+        let Command::SoloRecover(options) = &args.command else {
+            panic!("expected solo-recover");
+        };
+        assert_eq!((options.height, options.from_height), (4096, 1));
+        assert!(options.save_to.is_none());
+        options.validate(&args).unwrap();
+        args.rpc = "http://[::1]:9944/".into();
+        options.validate(&args).unwrap();
+        args.development_local_candidate = true;
+        assert!(options.validate(&args).is_err());
+        args.development_local_candidate = false;
+        for rpc in [
+            "https://127.0.0.1:9944",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:9944@example.invalid:9944",
+            "http://192.0.2.1:9944",
+            "http://localhost:9944",
+        ] {
+            args.rpc = rpc.into();
+            assert!(options.validate(&args).is_err());
+        }
+    }
+
+    #[test]
+    fn solo_recover_selects_absolute_schedule_height_and_redacts_bad_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = [5; 32];
+        let keys = wallet::RootSecret::from_bytes([3; 32]).derive();
+        let schedule = SoloPayoutSchedule::derive(&keys, chain, 4095, 2).unwrap();
+        let mut options = SoloRecover {
+            schedule: dir.path().join("local"),
+            height: 4096,
+            from_height: 7,
+            save_to: None,
+        };
+        fs::write(&options.schedule, schedule.to_json().unwrap()).unwrap();
+        let destination = options.destination(chain).unwrap();
+        assert!(&destination == schedule.address_at(4096).unwrap());
+        assert!(options.destination([6; 32]).is_err());
+        options.height = 4097;
+        assert!(options.destination(chain).is_err());
+        fs::write(&options.schedule, br#"{"private fixture":true}"#).unwrap();
+        let error = options.destination(chain).unwrap_err();
+        assert!(!format!("{error:?}").contains("private fixture"));
+        fs::File::create(&options.schedule)
+            .unwrap()
+            .set_len(MAX_SOLO_PAYOUT_SCHEDULE_BYTES as u64 + 1)
+            .unwrap();
+        assert!(options
+            .destination(chain)
+            .unwrap_err()
+            .to_string()
+            .contains("bound"));
+    }
+
+    #[test]
+    fn submit_preflight_requires_exact_method_and_synced_tip() {
+        use serde_json::json;
+        let hash = [7; 32];
+        let encoded = format!("0x{}", hex::encode(hash));
+        let enabled = json!({"methods":["rpc_methods","hegemon_submitAction"]});
+        assert_eq!(
+            submission_preflight(&enabled, 41, &encoded, 41, hash, Ok).unwrap(),
+            42
+        );
+        let no_handoff = |_| -> Result<()> { panic!("preflight must not expose a candidate") };
+        for catalog in [
+            json!({"methods":["rpc_methods","hegemon_consensusStatus"]}),
+            json!({"methods":["hegemon_submitTransaction"]}),
+            json!({"methods":["hegemon_submitAction "]}),
+            json!({"methods":["hegemon_submitAction",null]}),
+            json!({"methods":["hegemon_submitAction","hegemon_submitAction"]}),
+            json!({"methods":"hegemon_submitAction"}),
+            json!({"methods":["hegemon_submitAction"],"error":{}}),
+            Value::Null,
+        ] {
+            assert!(submission_preflight(&catalog, 41, &encoded, 41, hash, no_handoff).is_err());
+        }
+        for (height, tip) in [(40, hash), (42, hash), (41, [8; 32])] {
+            assert!(submission_preflight(&enabled, 41, &encoded, height, tip, no_handoff).is_err());
+        }
+        assert!(submission_preflight(&enabled, 41, "bad", 41, hash, no_handoff).is_err());
+        assert!(
+            submission_preflight(&enabled, u64::MAX, &encoded, u64::MAX, hash, no_handoff).is_err()
+        );
+    }
+
+    #[test]
+    fn disabled_submit_recovery_is_single_id_explicit_source_only_and_check_first() {
+        let parse = |args: &[&str]| {
+            Args::try_parse_from(
+                [
+                    "private-spend",
+                    "--wallet",
+                    "example",
+                    "--manifest",
+                    "manifest",
+                    "--genesis",
+                    &"11".repeat(32),
+                ]
+                .into_iter()
+                .chain(args.iter().copied()),
+            )
+        };
+        let id = hex::encode([1; 32]);
+        let cmd = "recover-disabled-submit";
+        for invalid in [
+            vec![cmd],
+            vec![cmd, &id],
+            vec![cmd, "--evidence", "record"],
+            vec![cmd, &id, &id, "--evidence", "record"],
+            vec![cmd, "--all", "--evidence", "record"],
+            vec![cmd, "bad", "--evidence", "record"],
+            vec!["abandon-expired", &id, "--evidence", "record"],
+        ] {
+            assert!(parse(&invalid).is_err());
+        }
+        let checked = parse(&[cmd, &id, "--evidence", "record"]).unwrap();
+        validate_network_args(&checked).unwrap();
+        assert!(matches!(
+            checked.command,
+            Command::RecoverDisabledSubmit { apply: false, .. }
+        ));
+        let applied = parse(&[cmd, &id, "--evidence", "record", "--apply"]).unwrap();
+        assert!(matches!(
+            applied.command,
+            Command::RecoverDisabledSubmit { apply: true, .. }
+        ));
+        let development = parse(&[
+            "--development-local-candidate",
+            cmd,
+            &id,
+            "--evidence",
+            "record",
+        ])
+        .unwrap();
+        assert!(validate_network_args(&development).is_err());
+        for flag in ["--json", "--passphrase-stdin"] {
+            let app_args = parse(&[cmd, &id, "--evidence", "record", flag]).unwrap();
+            assert!(app::Passphrases::new(&app_args, &mut app::Failure::new("invalid")).is_err());
+        }
+    }
+
+    #[test]
+    fn abandon_expired_requires_explicit_attempt_ids_and_network_settings() {
+        let parse = |ids: &[&str]| {
+            Args::try_parse_from(
+                [
+                    "private-spend",
+                    "--wallet",
+                    "existing.store",
+                    "abandon-expired",
+                ]
+                .into_iter()
+                .chain(ids.iter().copied()),
+            )
+        };
+        let a = hex::encode([1u8; 32]);
+        let b = hex::encode([2u8; 32]);
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--all"]).is_err());
+        assert!(parse(&[&a, "bad"]).is_err());
+        assert!(parse(&[&hex::encode([0u8; 48])]).is_err());
+        assert!(parse(&[&a]).is_ok());
+        let args = parse(&[&a, &b]).unwrap();
+        assert!(validate_network_args(&args).is_err());
+        let Command::AbandonExpired { ids } = args.command else {
+            panic!("expected abandon-expired");
+        };
+        assert_eq!(ids, vec![[1u8; 32], [2u8; 32]]);
+    }
+
+    #[test]
+    fn displayed_inclusion_bound_accounts_for_the_next_block() {
+        assert_eq!(last_possible_inclusion(1978), 1991);
+        assert_eq!(last_possible_inclusion(u64::MAX - 1), u64::MAX);
+    }
+
+    #[test]
+    fn abandon_expired_requires_connected_synced_exact_tip() {
+        let hash = [8; 32];
+        let status = serde_json::json!({
+            "height": 2002, "best_hash": format!("0x{}", hex::encode(hash)),
+            "syncing": false, "peers": 5, "sync_target_height": 2002,
+        });
+        require_synced_tip(&status, 2002, hash).unwrap();
+        assert!(require_synced_tip(&status, 2001, hash).is_err());
+        assert!(require_synced_tip(&status, 2002, [9; 32]).is_err());
+        for (key, bad) in [
+            ("syncing", Value::Bool(true)),
+            ("peers", Value::from(0)),
+            ("sync_target_height", Value::from(2003)),
+            ("best_hash", Value::Null),
+        ] {
+            let mut value = status.clone();
+            value[key] = bad;
+            assert!(require_synced_tip(&value, 2002, hash).is_err());
+        }
+    }
+
+    #[test]
     fn offline_commands_need_no_launch_settings() {
         let args =
             Args::try_parse_from(["private-spend", "--wallet", "new.store", "bootstrap-new"])
@@ -1713,6 +2472,24 @@ mod bootstrap_tests {
             .unwrap_err()
             .to_string()
             .contains("--manifest"));
+    }
+
+    #[test]
+    fn export_writes_exact_bytes_and_preserves_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.bin");
+        write_new(&path, b"export bytes").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"export bytes");
+        assert!(write_new(&path, b"replacement").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"export bytes");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
     }
 
     #[test]

@@ -52,6 +52,12 @@ jobs:
         run: /usr/bin/python3 -I -B scripts/test_premainnet_launcher.py
       - name: Bounded predecessor archive rejection controls
         run: /usr/bin/python3 -I -B scripts/test_materialize_v011_predecessor.py
+      - name: ASIC adapter solution-retention regressions
+        run: python3 -I -B scripts/test_bitcoin_asic_stratum.py
+      - name: Sync and import successor policy rejection controls
+        run: /usr/bin/python3 -I -B scripts/test_check_v011_sync_import_successor.py
+      - name: Sync and import formatting policy rejection controls
+        run: /usr/bin/python3 -I -B scripts/test_check_sync_import_formatting.py
 
 """
 ASSEMBLE = """
@@ -86,6 +92,261 @@ BUILD_JOBS = (
     "build-macos-arm",
     "build-windows",
 )
+TRANSPORT_REGRESSIONS = (
+    "p2p::tests::split_connection_drains_simultaneous_large_frames_and_preserves_nonce_state",
+    "p2p::tests::cancelled_partial_split_write_poisoned_session_cannot_reuse_nonce",
+    "peer_manager::tests::rejected_duplicate_does_not_refresh_stale_active_session",
+    "peer_manager::tests::closed_session_can_be_replaced_without_old_disconnect_removing_new_session",
+    "service::tests::bounded_peer_deliveries_preserve_fifo_without_blocking_other_peers",
+    "service::tests::bounded_peer_delivery_cap_and_failed_session_release_all_retained_messages",
+    "service::tests::full_protocol_handler_does_not_suspend_other_protocols",
+    "service::tests::peer_driver_receives_while_its_large_frame_write_is_backpressured",
+)
+
+KNOWN_LOSER_REGRESSIONS = (
+    "native::tests::mining_recovery_qualification_tests::duplicate_stored_loser_compact_hints_never_close_gate_for_retained_asic_solution",
+    "native::tests::mining_recovery_qualification_tests::unknown_equal_height_and_higher_hints_keep_retained_asic_solution_gated_without_write",
+    "native::tests::sync_liveness_tests::stored_loser_classification_preserves_a_newer_unknown_target_and_backfill",
+)
+
+
+SYNC_IMPORT_REGRESSIONS = (
+    "native::node_impl::announcement_snapshot_precheck_tests::stored_announcement_returns_without_waiting_for_canonical_state",
+    "native::node_impl::announcement_snapshot_precheck_tests::stored_announcement_wrong_chain_rejects_before_lookup_or_snapshot",
+    "native::node_impl::announcement_snapshot_precheck_tests::stored_announcement_poisoned_storage_rejects_before_lookup_or_snapshot",
+    "native::node_impl::announcement_snapshot_precheck_tests::stored_announcement_malformed_metadata_rejects_without_snapshot",
+    "native::node_impl::announcement_snapshot_precheck_tests::stored_announcement_key_alias_rejects_without_snapshot",
+    "native::node_impl::announcement_snapshot_precheck_tests::stored_announcement_work_hash_alias_rejects_without_snapshot",
+    "native::node_impl::announcement_snapshot_precheck_tests::concurrent_stored_announcement_insertion_keeps_post_snapshot_guard",
+    "native::node_impl::announcement_snapshot_precheck_tests::unknown_and_competing_announcements_retain_validation_and_durable_fork_choice",
+    "native::node_impl::announcement_snapshot_precheck_tests::unknown_announcement_invalid_state_root_is_not_admitted",
+    "native::node_impl::announcement_snapshot_precheck_tests::admitted_sync_request_token_is_the_exact_reserved_request",
+    "native::node_impl::announcement_snapshot_precheck_tests::local_capacity_wait_preserves_exact_request_and_import_ownership",
+    "native::node_impl::announcement_snapshot_precheck_tests::local_capacity_wait_retries_after_existing_pacing_window_with_exact_context",
+    "native::node_impl::announcement_snapshot_precheck_tests::local_capacity_wait_retains_normal_freshness_boundary_and_target_expiry",
+    "native::node_impl::announcement_snapshot_precheck_tests::stale_sync_send_token_cannot_mutate_a_replaced_request",
+    "native::service::sync_control_backpressure_tests::sync_control_saturated_real_sender_blocks_old_send_but_not_body_control",
+    "native::service::sync_control_backpressure_tests::sync_control_full_target_scheduler_preserves_request_context_and_target",
+    "native::service::sync_control_backpressure_tests::sync_control_full_direct_request_preserves_target_without_peer_penalty",
+    "native::service::sync_control_backpressure_tests::sync_control_closed_direct_request_preserves_target_without_peer_penalty",
+    "native::service::sync_control_backpressure_tests::sync_control_full_channel_drains_and_readmits_the_same_recovery_request",
+    "native::service::sync_control_backpressure_tests::sync_control_held_announce_encoder_keeps_runtime_ticks_and_completions_responsive",
+    "native::service::sync_control_backpressure_tests::sync_control_prepared_announce_preserves_eligibility_and_rechecks_tip_without_blocking",
+    "native::service::sync_control_backpressure_tests::sync_control_failed_announce_preparation_releases_slot_for_retry",
+    "native::service::sync_body_backpressure::tests::body_local_full_preserves_range_origin_retry_age_suffix_and_other_reservations",
+    "native::service::sync_body_backpressure::tests::body_local_full_stale_callback_cannot_remove_newer_locator_with_same_hash",
+    "native::service::sync_body_backpressure::tests::body_local_full_cannot_abort_progress_or_another_reservation_epoch",
+    "native::service::sync_body_backpressure::tests::body_local_full_eventually_readmits_after_global_item_and_byte_capacity_frees",
+    "native::service::sync_body_backpressure::tests::body_local_full_moves_existing_slot_at_full_peer_and_global_queue_limits",
+    "native::service::sync_body_backpressure::tests::body_local_full_repeated_deferral_cannot_extend_absolute_lifetime",
+    "native::service::sync_body_backpressure::tests::body_local_full_rollback_leaves_normal_idle_retry_and_expiry_unchanged",
+)
+
+
+PUBLIC_RPC_REGRESSIONS = (
+    "native::public_rpc_http_tests::public_http_catalog_is_safe_plus_submit_and_privileged_calls_do_not_mutate",
+    "native::public_rpc_http_tests::public_http_existing_policies_and_auto_default_keep_their_surface",
+    "native::public_rpc_http_tests::public_http_batch_charges_each_submission_and_forwarded_headers_do_not_reset_it",
+    "native::public_rpc_http_tests::public_http_full_client_table_denies_new_client_without_eviction",
+    "native::public_rpc_http_tests::public_http_rejects_malformed_inactive_wrong_binding_and_other_action_families",
+    "native::public_rpc_http_tests::public_http_cors_is_closed_by_default_and_explicit_origin_is_exact",
+    "native::public_rpc_http_tests::public_http_disconnected_safe_read_workers_keep_bounded_reservations_until_completion",
+    "native::public_rpc_http_tests::public_http_disconnected_submit_keeps_public_permit_and_local_capacity_available",
+    "native::public_rpc_http_tests::public_http_parser_and_batch_failures_release_worker_capacity",
+    "native::public_rpc_http_tests::public_http_safe_reads_are_rate_charged_per_batch_item",
+    "native::public_rpc_http_tests::public_http_rejects_oversized_id_without_echoing_it",
+    "native::public_rpc_http_tests::public_http_rejects_noncanonical_request_envelopes_before_action_dispatch",
+    "native::public_rpc_http_tests::public_http_disconnect_during_body_collection_releases_unstarted_request",
+    "native::public_rpc_http_tests::public_http_malformed_bodies_cannot_bypass_preparse_rate_accounting",
+    "native::public_rpc_http_tests::public_http_single_requests_are_charged_exactly_once",
+    "native::public_rpc_formal_tests::public_rpc_formal_catalog_matches_registered_available_dispatch",
+    "native::public_rpc_formal_tests::public_rpc_formal_effective_surface_is_safe_plus_submit",
+)
+
+
+def adapt_v0113_successor(workflow: str) -> str:
+    """Layer current source controls over the intact historical preparation lane."""
+    old = "scripts/check_v011_sync_import_successor.py --require-authorized"
+    new = "scripts/check_v0113_release_successor.py --require-authorized"
+    old_scope = (
+        "scripts/test_sync_import_successor_scope.py --source-root . "
+        "--predecessor-root target/v011-predecessor"
+    )
+    new_scope = (
+        "scripts/test_check_v0113_release_successor.py --source-root . "
+        "--predecessor-root target/v011-predecessor"
+    )
+    old_policy = (
+        "      - name: Sync and import successor policy rejection controls\n"
+        "        run: /usr/bin/python3 -I -B scripts/test_check_v011_sync_import_successor.py\n"
+    )
+    new_policy = (
+        "      - name: v0.11.3 successor policy rejection controls\n"
+        "        run: /usr/bin/python3 -I -B scripts/test_check_v0113_release_successor.py\n"
+        "      - name: v0.11.3 preparation routing regression controls\n"
+        "        run: /usr/bin/python3 -I -B scripts/test_prepare_v0113_release.py\n"
+    )
+    if (
+        workflow.count(old) != 5
+        or workflow.count("--require-final-artifact") != 4
+        or workflow.count(old_scope) != 1
+        or workflow.count(old_policy) != 1
+    ):
+        raise ValueError("expected exact inherited source, policy and four final artifact gates")
+    workflow = workflow.replace(old, new).replace(old_scope, new_scope, 1)
+    workflow = workflow.replace(old_policy, new_policy, 1)
+    formatting = "scripts/check_sync_import_formatting.py --manifest "
+    formatting_test = "scripts/test_check_sync_import_formatting.py"
+    if workflow.count(formatting) != 3 or workflow.count(formatting_test) != 1:
+        raise ValueError("expected all three inherited formatting gates and policy controls")
+    workflow = workflow.replace(formatting, "scripts/check_v0113_formatting.py --manifest ")
+    workflow = workflow.replace(formatting_test, "scripts/test_check_v0113_formatting.py", 1)
+    workflow = workflow.replace("Sync and import formatting policy rejection controls",
+                                "v0.11.3 formatting policy rejection controls", 1)
+    workflow = workflow.replace("Sync and import successor formatting gates",
+                                "v0.11.3 successor formatting gates", 1)
+    prefix, security = workflow.split("  security-gates:\n", 1)
+    security, suffix = security.split("\n  app-no-ssh-e2e:\n", 1)
+    formal = "      - name: Formal-core checker controls for PR review\n"
+    sync = "      - name: Native sync and import liveness regressions\n"
+    rust = '          toolchain: "1.91.1"\n'
+    if (
+        any(security.count(anchor) != 1 for anchor in (rust, sync, formal))
+        or not security.index(rust) < security.index(sync) < security.index(formal)
+    ):
+        raise ValueError("review changed security step order before v0.11.3 preparation")
+    rpc = (
+        "      - name: v0.11.3 public HTTP admission and catalog regressions\n"
+        "        run: |\n"
+        "          set -euo pipefail\n"
+        + "".join(
+            f"          ./scripts/run_exact_cargo_lib_test.sh hegemon-node {name} --no-default-features\n"
+            for name in PUBLIC_RPC_REGRESSIONS
+        )
+        + "\n"
+    )
+    security = security.replace(formal, rpc + formal, 1)
+    return prefix + "  security-gates:\n" + security + "\n  app-no-ssh-e2e:\n" + suffix
+
+
+def adapt_sync_import_regressions(builds: str) -> str:
+    """Run every exact sync/import repair control on all preparation events."""
+    prefix, security = builds.split("  security-gates:\n", 1)
+    security, suffix = security.split("\n  app-no-ssh-e2e:\n", 1)
+    marker = "      - name: Formal-core checker controls for PR review\n"
+    known = "      - name: Known-loser announcement admission regressions\n"
+    transport = "      - name: Network transport progress regressions\n"
+    rust = '          toolchain: "1.91.1"\n'
+    if (
+        any(security.count(anchor) != 1 for anchor in (rust, transport, known, marker))
+        or not security.index(rust) < security.index(transport) < security.index(known) < security.index(marker)
+    ):
+        raise ValueError("review changed security step order before preparing sync/import checks")
+    step = (
+        "      - name: Native sync and import liveness regressions\n"
+        "        run: |\n"
+        "          set -euo pipefail\n"
+        + "".join(
+            f"          ./scripts/run_exact_cargo_lib_test.sh hegemon-node {name} --no-default-features\n"
+            for name in SYNC_IMPORT_REGRESSIONS
+        )
+        + "\n"
+    )
+    security = security.replace(marker, step + marker, 1)
+    return prefix + "  security-gates:\n" + security + "\n  app-no-ssh-e2e:\n" + suffix
+
+
+def adapt_known_loser_regressions(builds: str) -> str:
+    """Require exact known-loser admission checks on every preparation event."""
+    prefix, security = builds.split("  security-gates:\n", 1)
+    security, suffix = security.split("\n  app-no-ssh-e2e:\n", 1)
+    marker = "      - name: Formal-core checker controls for PR review\n"
+    transport = "      - name: Network transport progress regressions\n"
+    rust = '          toolchain: "1.91.1"\n'
+    if (
+        security.count(marker) != 1
+        or security.count(transport) != 1
+        or security.count(rust) != 1
+        or not security.index(rust) < security.index(transport) < security.index(marker)
+    ):
+        raise ValueError("review changed security step order before preparing known-loser checks")
+    step = (
+        "      - name: Known-loser announcement admission regressions\n"
+        "        run: |\n"
+        "          set -euo pipefail\n"
+        + "".join(
+            f"          ./scripts/run_exact_cargo_lib_test.sh hegemon-node {name} --no-default-features\n"
+            for name in KNOWN_LOSER_REGRESSIONS
+        )
+        + "\n"
+    )
+    security = security.replace(marker, step + marker, 1)
+    return prefix + "  security-gates:\n" + security + "\n  app-no-ssh-e2e:\n" + suffix
+
+
+def adapt_transport_regressions(builds: str) -> str:
+    """Require the repaired transport paths on PR and full preparation runs."""
+    prefix, security = builds.split("  security-gates:\n", 1)
+    security, suffix = security.split("\n  app-no-ssh-e2e:\n", 1)
+    marker = "      - name: Formal-core checker controls for PR review\n"
+    if security.count(marker) != 1:
+        raise ValueError("review changed security formal steps before preparing transport checks")
+    step = (
+        "      - name: Network transport progress regressions\n"
+        "        run: |\n"
+        "          set -euo pipefail\n"
+        + "".join(
+            f"          ./scripts/run_exact_cargo_lib_test.sh network {name}\n"
+            for name in TRANSPORT_REGRESSIONS
+        )
+        + "\n"
+    )
+    security = security.replace(marker, step + marker, 1)
+    return prefix + "  security-gates:\n" + security + "\n  app-no-ssh-e2e:\n" + suffix
+
+
+def adapt_sync_import_release_binding(builds: str) -> str:
+    """Route only this preparation successor through additive repair gates."""
+    old = "scripts/check_v011_release_successor.py --require-authorized"
+    new = "scripts/check_v011_sync_import_successor.py --require-authorized"
+    if builds.count(old) != 5:
+        raise ValueError("expected one source and four final artifact successor gates")
+    builds = builds.replace(old, new)
+    old_scope = (
+        "scripts/tests/v011_current_successor/test_successor_scope.py "
+        "--checker scripts/check_v011_release_successor.py"
+    )
+    new_scope = (
+        "scripts/test_sync_import_successor_scope.py --source-root . "
+        "--predecessor-root target/v011-predecessor"
+    )
+    if builds.count(old_scope) != 1:
+        raise ValueError("expected one inherited source-scope regression invocation")
+    builds = builds.replace(old_scope, new_scope, 1)
+    prefix, security = builds.split("  security-gates:\n", 1)
+    security, suffix = security.split("\n  app-no-ssh-e2e:\n", 1)
+    rust = '          toolchain: "1.91.1"\n'
+    components = "          components: rust-src\n\n"
+    audit = "      - name: Install cargo-audit\n"
+    if (
+        any(security.count(anchor) != 1 for anchor in (rust, components, audit))
+        or not security.index(rust) < security.index(components) < security.index(audit)
+    ):
+        raise ValueError("review changed Rust setup before preparing additive formatting checks")
+    step = (
+        "      - name: Sync and import successor formatting gates\n"
+        "        run: |\n"
+        "          set -euo pipefail\n"
+        + "".join(
+            f"          python3 -I -B scripts/check_sync_import_formatting.py --manifest {manifest}\n"
+            for manifest in ("workspace", "htlc", "proof-backend")
+        )
+        + "\n"
+    )
+    security = security.replace(
+        components, "          components: rust-src, rustfmt\n\n" + step, 1
+    )
+    return prefix + "  security-gates:\n" + security + "\n  app-no-ssh-e2e:\n" + suffix
 
 
 def adapt_version_only_successor(builds: str) -> str:
@@ -167,16 +428,107 @@ def adapt_pr_formal_scope(builds: str) -> str:
     return prefix + "  security-gates:\n" + security + "\n  app-no-ssh-e2e:\n" + suffix
 
 
-def adapt_arm_runner(builds: str) -> str:
-    """Use a supported Apple Silicon host without modifying pinned publication."""
+def adapt_preparation_arm_runner(builds: str) -> str:
+    # macOS 14 is retired; leave the reviewed tag workflow and policy unchanged.
     old = "  build-macos-arm:\n    runs-on: macos-14\n"
     new = "  build-macos-arm:\n    runs-on: macos-15\n"
     if builds.count(old) != 1:
-        raise ValueError("review Apple Silicon runner changes before preparing")
+        raise ValueError("review changed ARM preparation runner anchor")
     return builds.replace(old, new, 1)
 
 
-def expected_workflow(release: str) -> str:
+def combined_lean_setup(*, windows: bool = False) -> str:
+    """Bootstrap pinned Lean on each isolated final-artifact runner."""
+    if windows:
+        return r'''      - name: Install candidate qualification Lean toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = 'v4.2.2'
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/leanprover/elan/releases/tags/$version"
+          if ($release.tag_name -ne $version) { throw 'elan release version differs' }
+          $assets = @($release.assets | Where-Object { $_.name -eq 'elan-x86_64-pc-windows-msvc.zip' })
+          if ($assets.Count -ne 1 -or $assets[0].digest -notmatch '^sha256:[0-9a-f]{64}$') { throw 'exact elan asset SHA256 unavailable' }
+          $stage = Join-Path $env:RUNNER_TEMP 'combined-elan'
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          $archive = Join-Path $stage 'elan.zip'
+          Invoke-WebRequest -Uri $assets[0].browser_download_url -OutFile $archive
+          $expected = $assets[0].digest.Substring(7)
+          if ((Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant() -ne $expected) { throw 'elan asset SHA256 differs' }
+          Expand-Archive -Path $archive -DestinationPath $stage -Force
+          & (Join-Path $stage 'elan-init.exe') -y --default-toolchain none
+          if ($LASTEXITCODE -ne 0) { throw 'elan installation failed' }
+          $bin = Join-Path $env:USERPROFILE '.elan/bin'
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+          $toolchain = (Get-Content -Raw 'formal/asert/lean-toolchain').Trim()
+          & (Join-Path $bin 'elan.exe') toolchain install $toolchain
+          if ($LASTEXITCODE -ne 0) { throw 'pinned Lean installation failed' }
+          & (Join-Path $bin 'elan.exe') run $toolchain lean --version
+          if ($LASTEXITCODE -ne 0) { throw 'pinned Lean execution failed' }
+
+'''
+    return '''      - name: Install candidate qualification Lean toolchain
+        shell: bash
+        env:
+          ELAN_INIT_SHA256: a620ff1641616222c8d37c54845492004bb84d6877cdbc944dd65c1aa685bf53
+        run: |
+          set -euo pipefail
+          ELAN_INIT="$RUNNER_TEMP/combined-elan-init.sh"
+          curl --proto '=https' --tlsv1.2 --fail --location --show-error https://raw.githubusercontent.com/leanprover/elan/36ddaff586712bd1b667caf5ee2a55137eb5a89a/elan-init.sh -o "$ELAN_INIT"
+          python3 -I -B -c 'import hashlib,pathlib,sys; assert hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest() == sys.argv[2]' "$ELAN_INIT" "$ELAN_INIT_SHA256"
+          sh "$ELAN_INIT" -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$(cat formal/asert/lean-toolchain)"
+          (cd formal/asert && "$HOME/.elan/bin/lean" --version)
+
+'''
+
+
+def adapt_combined_candidate(workflow: str) -> str:
+    """Explicit new candidate scope; historical generation remains unchanged."""
+    old = "scripts/check_v0113_release_successor.py --require-authorized"
+    if workflow.count(old) != 5 or workflow.count("--require-final-artifact") != 4:
+        raise ValueError("expected exactly one source and four final v0.11.3 gates")
+    workflow = workflow.replace(old, "scripts/check_combined_upgrade_candidate.py --require-authorized")
+    workflow = workflow.replace("scripts/check_combined_upgrade_candidate.py --require-authorized",
+                                "scripts/check_combined_upgrade_candidate.py --prepare", 1)
+    scope = ("scripts/test_check_v0113_release_successor.py --source-root . "
+             "--predecessor-root target/v011-predecessor")
+    if workflow.count(scope) != 1:
+        raise ValueError("expected exactly one old exact-source mutation suite")
+    workflow = workflow.replace(scope, "scripts/test_check_combined_upgrade_candidate.py", 1)
+    # Old immutable gate tests remain useful; their old source scope is no longer
+    # the candidate source authority. The new mutation suite owns that boundary.
+    policy = "      - name: v0.11.3 preparation routing regression controls\n"
+    workflow = workflow.replace(policy,
+        "      - name: Combined candidate mutation and routing controls\n"
+        "        run: python3 -I -B scripts/test_check_combined_upgrade_candidate.py\n"
+        "      - name: Actual combined qualification producer rejection controls\n"
+        "        run: python3 -I -B scripts/test_qualify_combined_upgrade.py\n"
+        + policy, 1)
+    checkout = "          persist-credentials: false\n"
+    workflow = workflow.replace(checkout, checkout + "          fetch-depth: 0\n")
+    workflow = workflow.replace("name: Prepare pre-mainnet release", "name: Prepare pre-mainnet release", 1)
+    workflow = workflow.replace("scripts/check_v0113_formatting.py --manifest ", "scripts/check_combined_candidate_formatting.py --manifest ")
+    workflow = workflow.replace("scripts/test_check_v0113_release_successor.py", "scripts/test_check_combined_upgrade_candidate.py")
+    workflow = workflow.replace("scripts/test_check_v0113_formatting.py", "scripts/test_check_combined_upgrade_candidate.py")
+    workflow = workflow.replace("scripts/prepare_premainnet_release.py --check",
+                                "scripts/prepare_premainnet_release.py --check --combined-candidate", 1)
+    for job in ('build-linux', 'build-macos-intel', 'build-macos-arm', 'build-windows'):
+        marker = '  ' + job + ':\n'
+        start = workflow.index(marker)
+        following = re.search(r'\n  [A-Za-z0-9_-]+:\n', workflow[start + len(marker):])
+        end = start + len(marker) + following.start() if following else len(workflow)
+        block = workflow[start:end]
+        anchor = '      - name: Validate final common proof authorization and affected lifecycle\n'
+        if block.count(anchor) != 1:
+            raise ValueError('exact final qualification step required in ' + job)
+        block = block.replace(anchor, combined_lean_setup(windows=job == 'build-windows') + anchor, 1)
+        workflow = workflow[:start] + block + workflow[end:]
+    return workflow
+
+
+def expected_workflow(release: str, *, v0113: bool = False, combined: bool = False) -> str:
     if release.count("\njobs:\n") != 1:
         raise ValueError("release workflow must have one canonical jobs block")
     jobs = release.split("\njobs:\n", 1)[1]
@@ -186,15 +538,25 @@ def expected_workflow(release: str) -> str:
     names = tuple(re.findall(r"(?m)^  ([A-Za-z0-9_-]+):$", builds))
     if names != BUILD_JOBS:
         raise ValueError(f"review new release job set before preparing: {names!r}")
+    builds = adapt_preparation_arm_runner(builds)
     marker = "  transaction-proof-authorization:\n"
     builds = builds.replace(marker, marker + "    needs: preparation-policy\n", 1)
-    builds = adapt_arm_runner(adapt_pr_formal_scope(adapt_version_only_successor(builds)))
+    builds = adapt_version_only_successor(builds)
+    builds = adapt_sync_import_release_binding(builds)
+    builds = adapt_pr_formal_scope(builds)
+    builds = adapt_transport_regressions(builds)
+    builds = adapt_known_loser_regressions(builds)
+    builds = adapt_sync_import_regressions(builds)
     output = HEADER + builds.rstrip() + "\n" + ASSEMBLE
+    if v0113 or combined:
+        output = adapt_v0113_successor(output)
+    if combined:
+        output = adapt_combined_candidate(output)
     return "\n".join(line.rstrip() for line in output.splitlines()) + "\n"
 
 
-def verify_preparation(release: str, preparation: str) -> None:
-    expected = expected_workflow(release)
+def verify_preparation(release: str, preparation: str, *, v0113: bool = False, combined: bool = False) -> None:
+    expected = expected_workflow(release, v0113=v0113, combined=combined)
     if preparation != expected:
         diff = "".join(difflib.unified_diff(
             preparation.splitlines(keepends=True),
@@ -212,16 +574,17 @@ def main() -> None:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--write", action="store_true")
+    parser.add_argument("--combined-candidate", action="store_true", help="generate or check the attributed combined software candidate lane")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     release = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
     output = root / ".github/workflows/prepare-premainnet-release.yml"
     try:
         if args.write:
-            output.write_text(expected_workflow(release), encoding="utf-8")
+            output.write_text(expected_workflow(release, v0113=True, combined=args.combined_candidate), encoding="utf-8")
             print(f"Generated {output.relative_to(root)}; tag workflow unchanged")
         else:
-            verify_preparation(release, output.read_text(encoding="utf-8"))
+            verify_preparation(release, output.read_text(encoding="utf-8"), v0113=True, combined=args.combined_candidate)
             print("Preparation preserves all seven jobs, runtime and final artifact replay; PR exhaustive formal checks deferred; non-PR full gates retained; publication absent")
     except (OSError, ValueError) as error:
         raise SystemExit(str(error)) from error

@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -25,8 +26,7 @@ use crate::address::ShieldedAddress;
 use crate::error::WalletError;
 use crate::keys::{DerivedKeys, RootSecret};
 use crate::multisig::{
-    create_account_record, signer_tag_from_spend_key, validate_account_record,
-    MultisigAccountPublic, MultisigAccountRecord,
+    create_account_record, validate_account_record, MultisigAccountPublic, MultisigAccountRecord,
 };
 use crate::notes::MemoPlaintext;
 use crate::poseidon2_v8_sync::{
@@ -54,10 +54,23 @@ use poseidon2_v8_reservations::StoredPoseidon2V8Reservation;
 pub use poseidon2_v8_reservations::{
     Poseidon2V8ReservationStatus, Poseidon2V8ReservationView, Poseidon2V8SpendReservation,
 };
-pub use private_spend_journal::{PrivateSpendAttemptStatus, PrivateSpendAttemptView};
+pub use private_spend_journal::{
+    DisabledSubmitEvidence, PrivateSpendAttemptStatus, PrivateSpendAttemptView,
+};
 #[path = "private_spend_balance.rs"]
 mod private_spend_balance;
+#[path = "private_spend_history.rs"]
+mod private_spend_history;
 pub use private_spend_balance::{BalanceAmount, PrivateSpendBalance};
+mod private_spend_birthday;
+pub use private_spend_birthday::FreshBirthScan;
+mod private_spend_page;
+pub(crate) use private_spend_page::scan_workers;
+mod private_spend_recovery;
+mod solo_recovery;
+mod validation_checkpoint;
+pub use solo_recovery::SoloRecovery;
+use validation_checkpoint::Checkpoint;
 
 /// V13 added treasury state, V14 added RP06 candidates, and V15 stores private
 /// per-output encryption witnesses. Earlier positional bincode schemas remain frozen.
@@ -65,6 +78,13 @@ pub use private_spend_balance::{BalanceAmount, PrivateSpendBalance};
 // notes and the submission journal. Older positional codecs remain frozen and
 // may only be read or explicitly recovered into a separate fresh wallet.
 const FILE_VERSION: u32 = 20;
+// Only wallets that explicitly use the new journal state need a newer reader.
+const ABANDONED_CANDIDATE_FILE_VERSION: u32 = 21;
+// V22 keeps display times, birthdays and restore bounds inside the encrypted
+// payload. These fields do not change keys, actions or reservation policy.
+const METADATA_FILE_VERSION: u32 = 22;
+// Only copies explicitly opting in to scheduled transfer recovery need V23.
+const SOLO_FILE_VERSION: u32 = 23;
 const LEGACY_FILE_VERSION_V19: u32 = 19;
 const LEGACY_FILE_VERSION_V18: u32 = 18;
 const LEGACY_FILE_VERSION_V17: u32 = 17;
@@ -102,6 +122,16 @@ where
     Ok(value)
 }
 
+/// PrivateSpend outputs are recovered in the store, after the mirror has
+/// counted their commitments and ciphertexts.
+#[derive(Default)]
+struct PrivateSpendNoteDelta {
+    // Includes repairs to other journals during source initialization.
+    journals_changed: bool,
+    recovered: usize,
+    spent: usize,
+}
+
 /// Wallet store - manages encrypted wallet state on disk.
 /// The encryption key is zeroized on drop to prevent key material from persisting in memory.
 #[derive(Debug)]
@@ -111,10 +141,24 @@ pub struct WalletStore {
     _file_lock: Option<fs::File>,
     read_only: bool,
     source_file_version: u32,
+    // Bind a read-only preview to the exact encrypted snapshot at publication.
+    snapshot_digest: Option<[u8; 32]>,
     key: [u8; KEY_LEN],
     salt: [u8; SALT_LEN],
     state: Mutex<WalletState>,
+    // Handle-local only. All accesses occur under the state mutex. This is
+    // never loaded from disk or inferred from a matching node tip.
+    mirror_validated: AtomicBool,
+    checkpoint: Checkpoint,
+    // Legacy with_mut keeps its completed changes in memory on write error.
+    // An otherwise unchanged sync must retry that publication under the lock.
+    unpublished_changes: AtomicBool,
     commitment_tree_cache: Mutex<Option<CommitmentTree>>,
+    // True only on the fresh handle created after observing a chain tip.
+    initial_birth_scan: AtomicBool,
+    // Only set inside an owned FreshBirthScan. A skipped prefix must never
+    // become a durable sync cursor until it reaches the exact observed block.
+    staging_birth: bool,
 }
 
 /// Zeroize the encryption key when the WalletStore is dropped
@@ -140,6 +184,18 @@ impl WalletStore {
     }
     pub fn launch_chain_id(&self) -> Result<[u8; 32], WalletError> {
         Ok(self.launch_context()?.chain_id())
+    }
+    #[cfg(feature = "rpc-client")]
+    pub(crate) fn pinned_launch_context(
+        &self,
+    ) -> Result<Option<crate::poseidon2_v8_sync::LaunchWalletContext>, WalletError> {
+        self.with_state(|state| {
+            state
+                .native_launch_context
+                .as_ref()
+                .map(|pin| pin.current_context())
+                .transpose()
+        })
     }
     pub fn require_launch_context(
         &self,
@@ -290,7 +346,7 @@ impl WalletStore {
     ) -> Result<Self, WalletError> {
         let mut rng = OsRng;
         let root = RootSecret::from_rng(&mut rng);
-        Self::create_from_root_inner(path, passphrase, root, true)
+        Self::create_from_root_inner(path, passphrase, root, true, None)
     }
 
     pub fn create_from_root<P: AsRef<Path>>(
@@ -298,7 +354,7 @@ impl WalletStore {
         passphrase: &str,
         root: RootSecret,
     ) -> Result<Self, WalletError> {
-        Self::create_from_root_inner(path, passphrase, root, false)
+        Self::create_from_root_inner(path, passphrase, root, false, None)
     }
 
     fn create_from_root_inner<P: AsRef<Path>>(
@@ -306,10 +362,11 @@ impl WalletStore {
         passphrase: &str,
         root: RootSecret,
         fail_if_exists: bool,
+        birth: Option<PrivateSpendBirth>,
     ) -> Result<Self, WalletError> {
         let derived = root.derive();
         let ivk = IncomingViewingKey::from_keys(&derived);
-        let fvk = FullViewingKey::from_keys(&derived);
+        let fvk = FullViewingKey::stored_from_keys(&derived);
         let ovk = OutgoingViewingKey::from_keys(&derived);
         let state = WalletState {
             mode: WalletMode::Full,
@@ -346,6 +403,7 @@ impl WalletStore {
             private_spend_relation_digest: None,
             asset_spend: Default::default(),
             recovery: Default::default(),
+            private_spend_birth: birth,
         };
         Self::create_with_state(path, passphrase, state, fail_if_exists)
     }
@@ -390,6 +448,7 @@ impl WalletStore {
             private_spend_relation_digest: None,
             asset_spend: Default::default(),
             recovery: Default::default(),
+            private_spend_birth: None,
         };
         Self::create_with_state(path, passphrase, state, false)
     }
@@ -411,27 +470,47 @@ impl WalletStore {
             path,
             _file_lock: Some(file_lock),
             read_only: false,
-            source_file_version: FILE_VERSION,
+            source_file_version: state.file_version(),
+            snapshot_digest: None,
             key,
             salt,
             state: Mutex::new(state),
+            mirror_validated: AtomicBool::new(false),
+            checkpoint: Checkpoint::new(validation_checkpoint::configured_directory()),
+            unpublished_changes: AtomicBool::new(false),
             commitment_tree_cache: Mutex::new(None),
+            initial_birth_scan: false.into(),
+            staging_birth: false,
         };
-        store.write_locked()?;
+        if fail_if_exists && store.source_file_version == SOLO_FILE_VERSION {
+            store.with_state(|state| store.publish_state(state, false))?;
+        } else {
+            store.write_locked()?;
+        }
         Ok(store)
     }
 
     pub fn open<P: AsRef<Path>>(path: P, passphrase: &str) -> Result<Self, WalletError> {
-        Self::open_inner(path.as_ref(), passphrase, false)
+        Self::open_inner(
+            path.as_ref(),
+            passphrase,
+            false,
+            validation_checkpoint::configured_directory(),
+        )
     }
 
     /// Decrypt one coherent atomic disk snapshot while another process owns
     /// the writer. This handle cannot mutate, migrate or recover reservations.
     pub fn open_read_only<P: AsRef<Path>>(path: P, passphrase: &str) -> Result<Self, WalletError> {
-        Self::open_inner(path.as_ref(), passphrase, true)
+        Self::open_inner(path.as_ref(), passphrase, true, None)
     }
 
-    fn open_inner(path: &Path, passphrase: &str, read_only: bool) -> Result<Self, WalletError> {
+    fn open_inner(
+        path: &Path,
+        passphrase: &str,
+        read_only: bool,
+        cache: Option<PathBuf>,
+    ) -> Result<Self, WalletError> {
         let (path, file_lock) = if read_only {
             (path.to_path_buf(), None)
         } else {
@@ -452,8 +531,15 @@ impl WalletStore {
             )
             .map_err(|_| WalletError::DecryptionFailure)?;
         let plaintext = zeroize::Zeroizing::new(plaintext);
+        let checkpoint = if read_only || file.version < FILE_VERSION {
+            Checkpoint::default()
+        } else {
+            Checkpoint::new(cache)
+        };
         let mut state: WalletState = match file.version {
-            FILE_VERSION => deserialize_wallet_state(&plaintext)?,
+            SOLO_FILE_VERSION => solo_recovery::decode_v23(&plaintext)?,
+            METADATA_FILE_VERSION => decode_wallet_state_v22(&plaintext)?,
+            FILE_VERSION | ABANDONED_CANDIDATE_FILE_VERSION => decode_wallet_state(&plaintext)?,
             LEGACY_FILE_VERSION_V19 => deserialize_wallet_state_v19(&plaintext)?,
             LEGACY_FILE_VERSION_V18 => deserialize_wallet_state_v18(&plaintext)?,
             LEGACY_FILE_VERSION_V17 => deserialize_wallet_state_v17(&plaintext)?,
@@ -470,10 +556,30 @@ impl WalletStore {
             LEGACY_FILE_VERSION_V6 => deserialize_wallet_state_v6(&plaintext)?,
             other => {
                 return Err(WalletError::Serialization(format!(
-                    "unsupported wallet file version {other} (expected {FILE_VERSION})"
+                    "unsupported wallet file version {other} (maximum {SOLO_FILE_VERSION})"
                 )));
             }
         };
+        // All current codecs converge here after AEAD and exact decoding.
+        // Never return the image or issue a receipt until validation succeeds.
+        if file.version >= FILE_VERSION {
+            checkpoint.remember(&bytes, true);
+            let hit = std::env::var_os("HEGEMON_WALLET_FULL_VALIDATION").is_none()
+                && checkpoint.matches(&path, &key, &state);
+            validate_wallet_state_inner(&state, hit)?;
+            if hit {
+                eprintln!(
+                    "wallet-progress stage=checkpoint current=1 target=1 notes=0 elapsed_ms=0"
+                );
+            }
+        }
+        // Legacy snapshots may never contain a V21 abandonment. A V22
+        // envelope can carry both old abandonments and new metadata.
+        if state.file_version() != file.version.max(FILE_VERSION) {
+            return Err(WalletError::InvalidState(
+                "wallet version differs from private abandonment journal",
+            ));
+        }
         if file.version < FILE_VERSION && !read_only {
             return Err(WalletError::InvalidState(
                 "legacy wallet is read-only; use explicit bootstrap-recover into a fresh destination, then rescan the intended network; original wallet is preserved",
@@ -501,17 +607,20 @@ impl WalletStore {
             _file_lock: file_lock,
             read_only,
             source_file_version: file.version,
+            snapshot_digest: read_only.then(|| solo_recovery::snapshot_digest(&bytes)),
             key,
             salt: file.salt,
+            // Validation above covers this exact authenticated image.
+            mirror_validated: AtomicBool::new(file.version >= FILE_VERSION),
+            checkpoint,
+            unpublished_changes: AtomicBool::new(false),
             state: Mutex::new(state),
             commitment_tree_cache: Mutex::new(None),
+            initial_birth_scan: false.into(),
+            staging_birth: false,
         };
         if !read_only
-            && (abandoned_proving
-                || recovered_htlc
-                || recovered_asset
-                || recovered_recovery
-                || file.version != FILE_VERSION)
+            && (abandoned_proving || recovered_htlc || recovered_asset || recovered_recovery)
         {
             store.write_locked()?;
         }
@@ -534,6 +643,49 @@ impl WalletStore {
         destination: Q,
         destination_passphrase: &str,
     ) -> Result<Self, WalletError> {
+        Self::recover_private_spend_with_lookahead(
+            source,
+            source_passphrase,
+            destination,
+            destination_passphrase,
+            0,
+        )
+    }
+
+    /// Reserve no addresses for this search. Only authenticated discoveries
+    /// advance the fresh destination's cursor, in the same write as the block.
+    pub fn recover_private_spend_with_lookahead<P: AsRef<Path>, Q: AsRef<Path>>(
+        source: P,
+        source_passphrase: &str,
+        destination: Q,
+        destination_passphrase: &str,
+        lookahead: u32,
+    ) -> Result<Self, WalletError> {
+        let original = Self::open_read_only(source, source_passphrase)?;
+        original
+            .recover_private_spend_snapshot(destination, destination_passphrase, lookahead, None)
+            .map(|(store, _)| store)
+    }
+
+    /// Recover from this immutable decrypted backup. A caller opting in to
+    /// same-network recovery must supply the source authority and the trusted
+    /// node's current hash at the backup's own creation height. A missing or
+    /// detached checkpoint falls back to the ordinary complete rescan.
+    pub fn recover_private_spend_snapshot<Q: AsRef<Path>>(
+        &self,
+        destination: Q,
+        destination_passphrase: &str,
+        lookahead: u32,
+        birthday: Option<(
+            &crate::private_spend_rpc::SourcePrivateSpendAuthority,
+            Option<[u8; 32]>,
+        )>,
+    ) -> Result<(Self, Option<u64>), WalletError> {
+        if lookahead > Self::MAX_PRIVATE_SPEND_RECOVERY_INDICES {
+            return Err(WalletError::InvalidArgument(
+                "restore lookahead exceeds 1024",
+            ));
+        }
         if destination_passphrase.is_empty() {
             return Err(WalletError::InvalidArgument(
                 "new encrypted wallet passphrase must not be empty",
@@ -544,13 +696,27 @@ impl WalletStore {
         if fs::symlink_metadata(destination.as_ref()).is_ok() {
             return Err(WalletError::StoreAlreadyExists);
         }
-        let original = Self::open_read_only(source, source_passphrase)?;
-        let mut recovered = original.with_state(|state| Ok(state.clone()))?;
+        if !self.read_only {
+            return Err(WalletError::InvalidState(
+                "recovery requires a read-only backup",
+            ));
+        }
+        let mut recovered = self.with_state(|state| Ok(state.clone()))?;
         validate_legacy_wallet_key_material(&recovered)?;
         reset_legacy_sync_fields(&mut recovered, true);
         recovered.outgoing_disclosures.clear();
         recovered.local_note_openings.clear();
-        recovered.poseidon2_v8 = Poseidon2V8WalletState::default();
+        let checkpoint_height = match birthday {
+            Some((authority, canonical)) => {
+                recovered.restore_birth_checkpoint(authority, canonical)?
+            }
+            None => None,
+        };
+        if checkpoint_height.is_none() {
+            recovered.poseidon2_v8 = Poseidon2V8WalletState::default();
+            recovered.native_launch_context = None;
+            recovered.private_spend_relation_digest = None;
+        }
         recovered.poseidon2_v8_reservations.clear();
         recovered.htlc_swaps.clear();
         // Descriptors retain their original chain identities. Historical notes,
@@ -560,16 +726,35 @@ impl WalletStore {
             treasury.plans.clear();
             treasury.attempts.clear();
         }
-        recovered.native_launch_context = None;
         recovered.native_rp06_transfers.clear();
         recovered.private_spend_notes.clear();
         recovered.private_spend_templates.clear();
         recovered.private_spend_attempts.clear();
-        recovered.private_spend_relation_digest = None;
+        // Preserve the V22 invariant that a search interval and birth metadata
+        // are mutually exclusive. The restored cursor lives in the mirror.
+        recovered.private_spend_birth = None;
+        let first = recovered.next_address_index.max(1);
+        // A partial scan can discover index 3 before a later payment to
+        // index 2. Once the cursor moves past a trial index, keep that
+        // coverage in the historical registry, without moving the cursor
+        // or filling an unrelated sparse gap. Keep any remaining suffix
+        // even if the new lookahead is smaller than the previous window.
+        let registry = &mut recovered.private_spend_issued;
+        let previous = registry.restore_search.take();
+        if let Some((start, end)) = previous {
+            for index in start..=end.min(first - 1) {
+                registry.record_issued(index);
+            }
+        }
+        let requested = (lookahead > 0 && first < u32::MAX)
+            .then(|| first.saturating_add(lookahead - 1).min(u32::MAX - 1));
+        let retained = previous.map(|(_, end)| end).filter(|end| *end >= first);
+        registry.restore_search = requested.max(retained).map(|end| (first, end));
         recovered.asset_spend = Default::default();
         recovered.recovery = Default::default();
         validate_wallet_state(&recovered)?;
-        Self::create_with_state(destination, destination_passphrase, recovered, true)
+        let store = Self::create_with_state(destination, destination_passphrase, recovered, true)?;
+        Ok((store, checkpoint_height))
     }
 
     pub fn mode(&self) -> Result<WalletMode, WalletError> {
@@ -577,15 +762,90 @@ impl WalletStore {
     }
 
     pub fn incoming_key(&self) -> Result<IncomingViewingKey, WalletError> {
+        self.finish_birth_scan();
         self.with_state(|state| Ok(state.incoming.clone()))
     }
 
     pub fn full_viewing_key(&self) -> Result<Option<FullViewingKey>, WalletError> {
-        self.with_state(|state| Ok(state.full_viewing_key.clone()))
+        self.finish_birth_scan();
+        self.with_state(|state| {
+            let Some(stored) = state.full_viewing_key.as_ref() else {
+                return Ok(None);
+            };
+            let Some(keys) = state.derived.as_ref() else {
+                return Ok(Some(stored.clone()));
+            };
+            if stored != &FullViewingKey::stored_from_keys(keys) {
+                return Err(WalletError::InvalidState("viewing key identity mismatch"));
+            }
+            Ok(Some(FullViewingKey::from_keys(keys)))
+        })
     }
 
     pub fn derived_keys(&self) -> Result<Option<DerivedKeys>, WalletError> {
+        self.finish_birth_scan();
         self.with_state(|state| Ok(state.derived.clone()))
+    }
+
+    /// Export payout addresses without advancing a cursor or modifying the wallet.
+    pub fn solo_payout_schedule(
+        &self,
+        chain_id: [u8; 32],
+        first_height: u64,
+        count: usize,
+    ) -> Result<crate::solo_payout::SoloPayoutSchedule, WalletError> {
+        self.finish_birth_scan();
+        self.with_state(|state| {
+            if let Some(context) = &state.native_launch_context {
+                let expected = context.current_context()?.chain_id();
+                if expected != chain_id {
+                    return Err(WalletError::ChainMismatch {
+                        expected: hex::encode(expected),
+                        actual: hex::encode(chain_id),
+                    });
+                }
+            }
+            let keys = state.derived.as_ref().ok_or(WalletError::WatchOnly)?;
+            crate::solo_payout::SoloPayoutSchedule::derive(keys, chain_id, first_height, count)
+        })
+    }
+
+    /// Atomically create or renew this wallet's public schedule, including disjoint ranges.
+    pub fn export_solo_payout_schedule(
+        &self,
+        path: &Path,
+        chain_id: [u8; 32],
+        first_height: u64,
+        count: usize,
+    ) -> Result<crate::solo_payout::SoloPayoutSchedule, WalletError> {
+        self.finish_birth_scan();
+        use crate::solo_payout::{SoloPayoutSchedule, MAX_SOLO_PAYOUT_SCHEDULE_BYTES};
+        use std::io::{ErrorKind, Read};
+
+        let schedule = self.solo_payout_schedule(chain_id, first_height, count)?;
+        let bytes = schedule.to_json()?;
+        // The sibling lock survives file replacement and serializes competing exporters.
+        let (path, _export_lock) = lock_wallet_file(path)?;
+        let replace = match fs::File::open(&path) {
+            Ok(file) => {
+                let mut existing = Vec::new();
+                file.take(MAX_SOLO_PAYOUT_SCHEDULE_BYTES as u64 + 1)
+                    .read_to_end(&mut existing)?;
+                let old = SoloPayoutSchedule::from_json(&existing, chain_id)?;
+                let height = old.first_height();
+                let expected = self.solo_payout_schedule(chain_id, height, 1)?;
+                if old.address_at(height)? != expected.address_at(height)? {
+                    return Err(WalletError::InvalidArgument(
+                        "existing solo payout schedule belongs to a different wallet",
+                    ));
+                }
+                true
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => false,
+            Err(err) => return Err(err.into()),
+        };
+        publish_private_file(&path, &bytes, replace)?;
+        Ok(schedule)
     }
 
     /// Returns the deterministic 32-byte signing seed for account-based extrinsics.
@@ -593,19 +853,24 @@ impl WalletStore {
     /// Full wallets derive this from the stored root secret. Watch-only wallets
     /// cannot provide a signing seed.
     pub fn signing_seed(&self) -> Result<[u8; 32], WalletError> {
+        self.finish_birth_scan();
         self.with_state(|state| state.root_secret.ok_or(WalletError::WatchOnly))
     }
 
     pub fn outgoing_key(&self) -> Result<Option<OutgoingViewingKey>, WalletError> {
+        self.finish_birth_scan();
         self.with_state(|state| Ok(state.outgoing.clone()))
     }
 
+    /// Retained API that refuses to export the legacy personal nullifier key.
     pub fn local_multisig_signer_tag(
         &self,
     ) -> Result<transaction_circuit::SmallwoodSignerTag, WalletError> {
         self.with_state(|state| {
-            let derived = state.derived.as_ref().ok_or(WalletError::WatchOnly)?;
-            Ok(signer_tag_from_spend_key(&derived.spend.to_bytes()))
+            state.derived.as_ref().ok_or(WalletError::WatchOnly)?;
+            Err(WalletError::InvalidState(
+                crate::multisig::LEGACY_SIGNER_TAG_EXPORT_DISABLED,
+            ))
         })
     }
 
@@ -636,42 +901,49 @@ impl WalletStore {
             .ok_or(WalletError::WatchOnly)?
             .poseidon2_v8_address(index)?
             .shielded_address();
+        self.finish_birth_scan();
+        self.persist_private_spend_indices(&mut state, index..next)?;
+        Ok(address)
+    }
+
+    // Issuance and pre-scan recovery must advance the same allocation cursor
+    // and publish the entire updated registry in one encrypted write.
+    fn persist_private_spend_indices(
+        &self,
+        state: &mut WalletState,
+        indices: std::ops::Range<u32>,
+    ) -> Result<(), WalletError> {
         let previous = state.private_spend_issued.clone();
         let previous_next = state.next_address_index;
-        state.private_spend_issued.record_issued(index);
-        state.next_address_index = state.next_address_index.max(next);
-        if let Err(error) = self.write_state(&state) {
+        state.next_address_index = state.next_address_index.max(indices.end);
+        for index in indices {
+            state.private_spend_issued.record_issued(index);
+        }
+        if let Err(error) = self.write_state(state) {
             state.private_spend_issued = previous;
             state.next_address_index = previous_next;
             return Err(error);
         }
-        Ok(address)
+        Ok(())
     }
+
     pub fn private_spend_notes(
         &self,
     ) -> Result<Vec<crate::private_spend::StoredPrivateSpendNote>, WalletError> {
         self.with_state(|state| Ok(state.private_spend_notes.clone()))
     }
 
-    /// Returns the stable legacy primary shielded address (index 0).
+    /// Index zero is always registered, including in restored and read-only stores.
     pub fn primary_address(&self) -> Result<ShieldedAddress, WalletError> {
+        self.finish_birth_scan();
         self.with_state(|state| {
             let keys = state.derived.as_ref().ok_or(WalletError::WatchOnly)?;
-            let material = keys.address(0)?;
-            Ok(material.shielded_address())
+            Ok(keys.poseidon2_v8_address(0)?.shielded_address())
         })
     }
 
     pub fn next_address(&self) -> Result<ShieldedAddress, WalletError> {
-        self.with_mut(|state| {
-            let keys = state.derived.as_ref().ok_or(WalletError::WatchOnly)?;
-            let material = keys.address(state.next_address_index)?;
-            state.next_address_index = state
-                .next_address_index
-                .checked_add(1)
-                .ok_or(WalletError::InvalidState("address index overflow"))?;
-            Ok(material.shielded_address())
-        })
+        self.next_private_spend_address()
     }
 
     pub fn reserve_internal_address(&self) -> Result<ShieldedAddress, WalletError> {
@@ -686,25 +958,72 @@ impl WalletStore {
         self.with_state(|state| Ok(state.next_ciphertext_index))
     }
 
+    // Keep the comparison, update and publication under one lock. On a
+    // failed write the next pass must retry rather than seeing a false hit.
+    fn update_sync_metadata(
+        &self,
+        update: impl FnOnce(&mut WalletState) -> Result<(), WalletError>,
+    ) -> Result<(), WalletError> {
+        let mut state = self.writable_state()?;
+        let fields = |s: &WalletState| {
+            (
+                s.genesis_hash,
+                s.tree_depth,
+                s.last_synced_height,
+                s.last_synced_block_hash,
+            )
+        };
+        let previous = fields(&state);
+        let result = update(&mut state).and_then(|()| {
+            if fields(&state) != previous || self.unpublished_changes.load(Ordering::Relaxed) {
+                self.write_state(&state)?;
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            (
+                state.genesis_hash,
+                state.tree_depth,
+                state.last_synced_height,
+                state.last_synced_block_hash,
+            ) = previous;
+        }
+        result
+    }
+
     pub fn set_tree_depth(&self, depth: u32) -> Result<(), WalletError> {
-        self.with_mut(|state| {
+        self.update_sync_metadata(|state| {
             if state.tree_depth != depth {
-                state.tree_depth = depth;
                 self.invalidate_commitment_tree_cache()?;
+                state.tree_depth = depth;
             }
             Ok(())
         })
     }
 
     pub fn set_last_synced_height(&self, height: u64) -> Result<(), WalletError> {
-        self.with_mut(|state| {
+        self.update_sync_metadata(|state| {
             state.last_synced_height = height;
             Ok(())
         })
     }
 
     pub fn set_last_synced_block_hash(&self, hash: [u8; 32]) -> Result<(), WalletError> {
-        self.with_mut(|state| {
+        self.update_sync_metadata(|state| {
+            state.last_synced_block_hash = Some(hash);
+            Ok(())
+        })
+    }
+
+    /// Persist both halves of a verified sync cursor in a single snapshot.
+    #[cfg(feature = "rpc-client")]
+    pub(crate) fn set_last_synced_tip(
+        &self,
+        height: u64,
+        hash: [u8; 32],
+    ) -> Result<(), WalletError> {
+        self.update_sync_metadata(|state| {
+            state.last_synced_height = height;
             state.last_synced_block_hash = Some(hash);
             Ok(())
         })
@@ -726,7 +1045,7 @@ impl WalletStore {
     /// Set the genesis hash. Only succeeds if not already set, or if matches.
     /// Returns Err(ChainMismatch) if already set to a different value.
     pub fn set_genesis_hash(&self, hash: [u8; 32]) -> Result<(), WalletError> {
-        self.with_mut(|state| match state.genesis_hash {
+        self.update_sync_metadata(|state| match state.genesis_hash {
             None => {
                 state.genesis_hash = Some(hash);
                 Ok(())
@@ -749,6 +1068,8 @@ impl WalletStore {
     pub fn reset_sync_state(&self) -> Result<(), WalletError> {
         self.with_mut(|state| {
             reset_legacy_sync_fields(state, true);
+            self.mirror_validated.store(false, Ordering::Relaxed);
+            self.checkpoint.invalidate();
             state.poseidon2_v8.clear();
             state.private_spend_notes.clear();
             state.asset_spend = Default::default();
@@ -884,9 +1205,32 @@ impl WalletStore {
         &self,
         block: &Poseidon2V8CanonicalBlock,
     ) -> Result<Poseidon2V8SyncDelta, WalletError> {
+        let chain_id = self.with_state(|state| {
+            state
+                .native_launch_context
+                .as_ref()
+                .map(|context| context.current_context().map(|context| context.chain_id()))
+                .transpose()
+        })?;
         self.with_poseidon2_v8_mut_and_block(Some(block), None, |mirror, keys| {
-            mirror.apply_block(block, keys)
+            mirror.apply_block_on_chain(block, keys, chain_id)
         })
+    }
+
+    #[cfg(feature = "rpc-client")]
+    pub(crate) fn apply_unpinned_rpc_block(
+        &self,
+        block: &Poseidon2V8CanonicalBlock,
+        genesis: [u8; 32],
+        chain_id: [u8; 32],
+    ) -> Result<Poseidon2V8SyncDelta, WalletError> {
+        self.with_poseidon2_v8_mutation(Some(block), None, |mirror, keys, was_unpinned| {
+            if !was_unpinned || mirror.canonical_hash(0) != Some(genesis) || chain_id == [0; 32] {
+                return Err(WalletError::InvalidState("RPC reward scan chain mismatch"));
+            }
+            mirror.apply_block_on_chain(block, keys, Some(chain_id))
+        })
+        .map(|(result, _)| result)
     }
 
     /// Mirror a retained test node's verified canonical actions using an
@@ -907,7 +1251,7 @@ impl WalletStore {
         block: &Poseidon2V8CanonicalBlock,
         context: crate::poseidon2_v8_sync::LaunchWalletContext,
     ) -> Result<Poseidon2V8SyncDelta, WalletError> {
-        self.with_poseidon2_v8_mut_and_block(Some(block), Some((context, true)), |mirror, keys| {
+        self.with_launch_block(block, (context, true), |mirror, keys| {
             mirror.apply_launch_block(block, keys, context)
         })
     }
@@ -918,7 +1262,7 @@ impl WalletStore {
         block: &Poseidon2V8CanonicalBlock,
         context: crate::poseidon2_v8_sync::LaunchWalletContext,
     ) -> Result<Poseidon2V8SyncDelta, WalletError> {
-        self.with_poseidon2_v8_mut_and_block(Some(block), Some((context, false)), |mirror, keys| {
+        self.with_launch_block(block, (context, false), |mirror, keys| {
             mirror.apply_launch_block_for_retained_test(block, keys, context)
         })
     }
@@ -928,7 +1272,17 @@ impl WalletStore {
         height: u64,
         block_hash: [u8; 32],
     ) -> Result<(), WalletError> {
-        self.with_poseidon2_v8_mut(|mirror, _| mirror.rollback_to(height, block_hash))
+        self.finish_birth_scan();
+        self.with_v8_commit(None, |state, _| {
+            self.mirror_validated.store(false, Ordering::Relaxed);
+            self.checkpoint.invalidate();
+            // rollback_to rebuilds the retained tree and checks the full
+            // history. A new image can be bound only after reconciliation.
+            state.poseidon2_v8.rollback_to(height, block_hash)?;
+            Self::reconcile_v8_block(state, None, None, true, None)?;
+            self.mirror_validated.store(true, Ordering::Relaxed);
+            Ok(((), true))
+        })
     }
 
     /// Repair note positions by re-mapping commitments to indices.
@@ -1479,23 +1833,30 @@ impl WalletStore {
     }
 
     pub fn mark_nullifiers(&self, nullifiers: &HashSet<[u8; 48]>) -> Result<usize, WalletError> {
-        let mut updated = 0;
-        self.with_mut(|state| {
-            for note in &mut state.notes {
-                if note.spent {
-                    continue;
-                }
-                if let Some(nullifier) = &note.nullifier {
-                    if nullifiers.contains(nullifier) {
-                        note.spent = true;
-                        note.pending_spend = false;
-                        updated += 1;
-                    }
-                }
+        let mut state = self.writable_state()?;
+        let mut updated = Vec::new();
+        for (index, note) in state.notes.iter_mut().enumerate() {
+            if !note.spent
+                && note
+                    .nullifier
+                    .as_ref()
+                    .is_some_and(|nf| nullifiers.contains(nf))
+            {
+                updated.push((index, note.pending_spend));
+                note.spent = true;
+                note.pending_spend = false;
             }
-            Ok(())
-        })?;
-        Ok(updated)
+        }
+        if !updated.is_empty() || self.unpublished_changes.load(Ordering::Relaxed) {
+            if let Err(error) = self.write_state(&state) {
+                for (index, pending) in updated {
+                    state.notes[index].spent = false;
+                    state.notes[index].pending_spend = pending;
+                }
+                return Err(error);
+            }
+        }
+        Ok(updated.len())
     }
 
     pub fn balances(&self) -> Result<BTreeMap<u64, u64>, WalletError> {
@@ -1884,9 +2245,8 @@ impl WalletStore {
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(DEFAULT_CONSOLIDATION_PENDING_TIMEOUT_SECS);
 
-        self.with_mut(|state| {
-            let mut expired_indexes: Vec<usize> = Vec::new();
-            let mut mined_indexes: Vec<usize> = Vec::new();
+        self.update_pending(|state| {
+            let mut finished = Vec::new();
 
             // Debug output contains counts only, never nullifiers/action ids.
             if std::env::var("WALLET_DEBUG_PENDING").is_ok() {
@@ -1898,7 +2258,7 @@ impl WalletStore {
 
             for (i, tx) in state.pending.iter_mut().enumerate() {
                 if matches!(tx.status, PendingStatus::Mined { .. }) {
-                    mined_indexes.push(i);
+                    finished.push(i);
                     continue;
                 }
 
@@ -1934,7 +2294,7 @@ impl WalletStore {
                             note.pending_spend = false;
                         }
                     }
-                    mined_indexes.push(i);
+                    finished.push(i);
                 } else {
                     let is_consolidation = tx
                         .recipients
@@ -1955,13 +2315,20 @@ impl WalletStore {
                                 }
                             }
                         }
-                        expired_indexes.push(i);
+                        finished.push(i);
                     }
                 }
             }
 
             const MAX_RECENT_TRANSACTIONS: usize = 128;
-            for i in mined_indexes.into_iter().rev() {
+            let changed = !finished.is_empty()
+                || state.recent.len() > MAX_RECENT_TRANSACTIONS
+                || !state
+                    .recent
+                    .is_sorted_by_key(|tx| std::cmp::Reverse(tx.submitted_at));
+            // Mined and expired indices refer to the same original vector.
+            // Remove both kinds together so earlier removals cannot shift them.
+            for i in finished.into_iter().rev() {
                 let tx = state.pending.remove(i);
                 let PendingStatus::Mined { height } = tx.status else {
                     continue;
@@ -1978,11 +2345,6 @@ impl WalletStore {
                 .recent
                 .sort_by_key(|tx| std::cmp::Reverse(tx.submitted_at));
             state.recent.truncate(MAX_RECENT_TRANSACTIONS);
-
-            // Remove expired transactions (iterate in reverse to preserve indexes)
-            for i in expired_indexes.into_iter().rev() {
-                state.pending.remove(i);
-            }
 
             // Release any notes marked pending that are not referenced by a pending tx.
             // This can happen if a submit failed or the process crashed before recording.
@@ -2004,8 +2366,36 @@ impl WalletStore {
                 );
             }
 
-            Ok(())
+            changed || released != 0
         })
+    }
+
+    // refresh_pending can repair orphaned note holds even when the pending
+    // list is empty. Snapshot only what that operation can modify.
+    fn update_pending(
+        &self,
+        update: impl FnOnce(&mut WalletState) -> bool,
+    ) -> Result<(), WalletError> {
+        let mut state = self.writable_state()?;
+        let previous_pending = state.pending.clone();
+        let previous_recent = state.recent.clone();
+        let flags: Vec<_> = state
+            .notes
+            .iter()
+            .map(|n| (n.spent, n.pending_spend))
+            .collect();
+        if update(&mut state) || self.unpublished_changes.load(Ordering::Relaxed) {
+            if let Err(error) = self.write_state(&state) {
+                state.pending = previous_pending;
+                state.recent = previous_recent;
+                for (note, (spent, pending)) in state.notes.iter_mut().zip(flags) {
+                    note.spent = spent;
+                    note.pending_spend = pending;
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     fn build_commitment_tree_from_state(
@@ -2059,18 +2449,21 @@ impl WalletStore {
         func(&state)
     }
 
+    fn writable_state(&self) -> Result<std::sync::MutexGuard<'_, WalletState>, WalletError> {
+        self.ensure_writable()?;
+        self.state
+            .lock()
+            .map_err(|_| WalletError::InvalidState("wallet poisoned"))
+    }
+
     fn with_mut<F, T>(&self, func: F) -> Result<T, WalletError>
     where
         F: FnOnce(&mut WalletState) -> Result<T, WalletError>,
     {
-        self.ensure_writable()?;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| WalletError::InvalidState("wallet poisoned"))?;
+        let mut state = self.writable_state()?;
         let result = func(&mut state)?;
-        drop(state);
-        self.write_locked()?;
+        self.unpublished_changes.store(true, Ordering::Relaxed);
+        self.write_state(&state)?;
         Ok(result)
     }
 
@@ -2090,14 +2483,98 @@ impl WalletStore {
     where
         F: FnOnce(&mut Poseidon2V8WalletState, Option<&DerivedKeys>) -> Result<T, WalletError>,
     {
-        self.ensure_writable()?;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| WalletError::InvalidState("wallet poisoned"))?;
+        self.with_poseidon2_v8_mutation(block, launch_context, |mirror, keys, _| func(mirror, keys))
+            .map(|(result, _)| result)
+    }
+
+    fn with_launch_block<F>(
+        &self,
+        block: &Poseidon2V8CanonicalBlock,
+        launch_context: (crate::poseidon2_v8_sync::LaunchWalletContext, bool),
+        func: F,
+    ) -> Result<Poseidon2V8SyncDelta, WalletError>
+    where
+        F: FnOnce(
+            &mut Poseidon2V8WalletState,
+            Option<&DerivedKeys>,
+        ) -> Result<Poseidon2V8SyncDelta, WalletError>,
+    {
+        let (mut delta, private) = self.with_poseidon2_v8_mutation(
+            Some(block),
+            Some(launch_context),
+            |mirror, keys, _| func(mirror, keys),
+        )?;
+        // Mirror counts already cover rewards and ordinary V8 notes. Only
+        // add the separate PrivateSpend journal's ownership transitions.
+        delta.recovered = delta.recovered.saturating_add(private.recovered);
+        delta.spent = delta.spent.saturating_add(private.spent);
+        Ok(delta)
+    }
+
+    fn with_poseidon2_v8_mutation<F, T>(
+        &self,
+        block: Option<&Poseidon2V8CanonicalBlock>,
+        launch_context: Option<(crate::poseidon2_v8_sync::LaunchWalletContext, bool)>,
+        func: F,
+    ) -> Result<(T, PrivateSpendNoteDelta), WalletError>
+    where
+        F: FnOnce(
+            &mut Poseidon2V8WalletState,
+            Option<&DerivedKeys>,
+            bool,
+        ) -> Result<T, WalletError>,
+    {
+        self.with_v8_transaction(launch_context, |state, was_unpinned| {
+            let scan_owned = match (launch_context, block) {
+                (Some((context, _)), Some(block)) => {
+                    self.scan_block_ownership(state, context.genesis_hash(), block)?
+                }
+                _ => true,
+            };
+            let keys = state.derived.as_ref().filter(|_| scan_owned);
+            let result = func(&mut state.poseidon2_v8, keys, was_unpinned)?;
+            let private = Self::reconcile_v8_block(state, block, launch_context, scan_owned, None)?;
+            Ok((result, private))
+        })
+    }
+
+    // Take exactly one undo snapshot for a mutation or an entire RPC page.
+    // The lock covers preparation, projection and publication. Only mutable
+    // journals are copied, never the root secret or the derived key material.
+    fn with_v8_transaction<T>(
+        &self,
+        launch_context: Option<(crate::poseidon2_v8_sync::LaunchWalletContext, bool)>,
+        update: impl FnOnce(&mut WalletState, bool) -> Result<T, WalletError>,
+    ) -> Result<T, WalletError> {
+        self.with_v8_commit(launch_context, |state, was_unpinned| {
+            // Invalidate before exposing a mutable mirror, including on
+            // rollback, reorg and page application. Failure is conservative.
+            self.mirror_validated.store(false, Ordering::Relaxed);
+            self.checkpoint.invalidate();
+            update(state, was_unpinned).map(|value| (value, true))
+        })
+    }
+
+    // Only source initialization can report unchanged state. A new pin
+    // must be published even when there is no block or journal change.
+    fn with_v8_commit<T>(
+        &self,
+        launch_context: Option<(crate::poseidon2_v8_sync::LaunchWalletContext, bool)>,
+        update: impl FnOnce(&mut WalletState, bool) -> Result<(T, bool), WalletError>,
+    ) -> Result<T, WalletError> {
+        let mut state = self.writable_state()?;
         let previous_context = state.native_launch_context.clone();
         let previous_private_pin = state.private_spend_relation_digest.clone();
         if let Some((context, require_authority)) = launch_context {
+            if state
+                .private_spend_issued
+                .solo_chain
+                .is_some_and(|chain| chain != context.chain_id())
+            {
+                return Err(WalletError::InvalidState(
+                    "solo recovery schedule chain mismatch",
+                ));
+            }
             if require_authority {
                 context.require_source_authority()?;
             }
@@ -2117,8 +2594,6 @@ impl WalletStore {
                     ),
                 );
             }
-        }
-        if launch_context.is_some() {
             if let Err(error) = state.pin_private_spend_source() {
                 state.native_launch_context = previous_context;
                 return Err(error);
@@ -2131,91 +2606,27 @@ impl WalletStore {
         let previous_private_attempts = state.private_spend_attempts.clone();
         let previous_treasuries = state.poseidon2_v8_treasuries.clone();
         let previous_htlc = state.htlc_swaps.clone();
-        let result = {
-            let WalletState {
-                poseidon2_v8,
-                derived,
-                ..
-            } = &mut *state;
-            match func(poseidon2_v8, derived.as_ref()) {
-                Ok(result) => result,
-                Err(error) => {
-                    state.poseidon2_v8 = previous;
-                    state.asset_spend = previous_asset;
-                    state.recovery = previous_recovery;
-                    state.native_launch_context = previous_context;
-                    state.private_spend_relation_digest = previous_private_pin;
-                    return Err(error);
+        let previous_registry = state.private_spend_issued.clone();
+        let previous_next_index = state.next_address_index;
+        let pin_changed = launch_context.is_some()
+            && (previous_context.is_none() || previous_private_pin.is_none());
+        let result = update(&mut state, previous_context.is_none()).and_then(|(value, changed)| {
+            if !self.staging_birth {
+                if pin_changed || changed || self.unpublished_changes.load(Ordering::Relaxed) {
+                    self.write_state(&state)?;
+                } else {
+                    // Retain the metadata checks normally run by publication.
+                    state.validate_private_spend_birthday()?;
+                    state.validate_solo_binding()?;
                 }
             }
-        };
-        let reconcile_and_write = (|| {
-            let mut observed_actions = Vec::new();
-            if let Some(block) = block {
-                let (actions, htlc, rewards) =
-                    crate::poseidon2_v8_sync::launch_sync::canonical_launch_observations(block)?;
-                if let (Some(keys), Some((context, _))) = (state.derived.as_ref(), launch_context) {
-                    let recovered = state.poseidon2_v8.recover_private_spend_block(
-                        block,
-                        keys,
-                        &state.private_spend_issued,
-                        context,
-                    )?;
-                    state.private_spend_notes.extend(recovered);
-                    state.recover_asset_spend_block(context, block)?;
-                    state.recover_recovery_block(context, block)?;
-                }
-                observed_actions = actions;
-                state.observe_htlc_actions(block.height, block.hash, &htlc)?;
-                for opening in rewards {
-                    crate::poseidon2_v8_multisig::track_v8_treasury_public_reward(
-                        &mut state.poseidon2_v8_treasuries,
-                        opening,
-                    )?;
-                }
-            }
-            let WalletState {
-                poseidon2_v8,
-                poseidon2_v8_treasuries,
-                ..
-            } = &mut *state;
-            crate::poseidon2_v8_multisig::reconcile_v8_treasury_attempts(
-                poseidon2_v8_treasuries,
-                poseidon2_v8,
-                &observed_actions,
-            )?;
-            let WalletState {
-                poseidon2_v8,
-                private_spend_notes,
-                ..
-            } = &mut *state;
-            private_spend_notes.retain(|note| {
-                poseidon2_v8.canonical_hash(note.created_height) == Some(note.created_block_hash)
-            });
-            for note in private_spend_notes {
-                note.spent = poseidon2_v8.has_canonical_nullifier(note.nullifier);
-            }
-            state.reconcile_private_spend_attempts(&observed_actions)?;
-            state.reconcile_asset_spend_state()?;
-            state.reconcile_recovery_state()?;
-            state.validate_asset_spend_state()?;
-            state.validate_recovery_state()?;
-            state.validate_htlc_swaps()?;
-            if let Some(context) = &state.native_launch_context {
-                let pinned = context.current_context()?;
-                if state
-                    .poseidon2_v8
-                    .canonical_hash(0)
-                    .is_some_and(|genesis| genesis != pinned.genesis_hash())
-                {
-                    return Err(WalletError::InvalidState(
-                        "wallet mirror genesis differs from pinned launch context",
-                    ));
-                }
-            }
-            self.write_state(&state)
-        })();
-        if let Err(error) = reconcile_and_write {
+            Ok(value)
+        });
+        if result.is_err() {
+            self.mirror_validated.store(false, Ordering::Relaxed);
+            self.checkpoint.invalidate();
+            state.private_spend_issued = previous_registry;
+            state.next_address_index = previous_next_index;
             state.poseidon2_v8 = previous;
             state.private_spend_notes = previous_private_notes;
             state.asset_spend = previous_asset;
@@ -2225,9 +2636,110 @@ impl WalletStore {
             state.htlc_swaps = previous_htlc;
             state.native_launch_context = previous_context;
             state.private_spend_relation_digest = previous_private_pin;
-            return Err(error);
         }
-        Ok(result)
+        result
+    }
+
+    fn reconcile_v8_block(
+        state: &mut WalletState,
+        block: Option<&Poseidon2V8CanonicalBlock>,
+        launch_context: Option<(crate::poseidon2_v8_sync::LaunchWalletContext, bool)>,
+        scan_owned: bool,
+        prepared: Option<Vec<crate::private_spend::StoredPrivateSpendNote>>,
+    ) -> Result<PrivateSpendNoteDelta, WalletError> {
+        let mut private = PrivateSpendNoteDelta::default();
+        let mut observed_actions = Vec::new();
+        if let Some(block) = block {
+            let (actions, htlc, rewards) =
+                crate::poseidon2_v8_sync::launch_sync::canonical_launch_observations(block)?;
+            if let (Some(keys), Some((context, _))) = (
+                state.derived.as_ref().filter(|_| scan_owned),
+                launch_context,
+            ) {
+                let recovered = match prepared {
+                    Some(notes) => notes,
+                    None => state.poseidon2_v8.recover_private_spend_block(
+                        block,
+                        keys,
+                        &state.private_spend_issued,
+                        context,
+                    )?,
+                };
+                if state.private_spend_issued.restore_search.is_some() {
+                    for note in recovered.iter().filter(|note| note.solo_height.is_none()) {
+                        let index = note.opening()?.recipient_index;
+                        if !state.private_spend_issued.contains(index) {
+                            state.private_spend_issued.record_issued(index);
+                            state.next_address_index =
+                                state.next_address_index.max(index.checked_add(1).ok_or(
+                                    WalletError::InvalidState("recovered index overflow"),
+                                )?);
+                        }
+                    }
+                }
+                private.recovered = recovered.len();
+                state.private_spend_notes.extend(recovered);
+                state.recover_asset_spend_block(context, block)?;
+                state.recover_recovery_block(context, block)?;
+            }
+            observed_actions = actions;
+            state.observe_htlc_actions(block.height, block.hash, &htlc)?;
+            for opening in rewards {
+                crate::poseidon2_v8_multisig::track_v8_treasury_public_reward(
+                    &mut state.poseidon2_v8_treasuries,
+                    opening,
+                )?;
+            }
+        }
+        let WalletState {
+            poseidon2_v8,
+            poseidon2_v8_treasuries,
+            ..
+        } = &mut *state;
+        private.journals_changed = crate::poseidon2_v8_multisig::reconcile_v8_treasury_attempts(
+            poseidon2_v8_treasuries,
+            poseidon2_v8,
+            &observed_actions,
+        )?;
+        let WalletState {
+            poseidon2_v8,
+            private_spend_notes,
+            ..
+        } = &mut *state;
+        let previous_count = private_spend_notes.len();
+        private_spend_notes.retain(|note| {
+            poseidon2_v8.canonical_hash(note.created_height) == Some(note.created_block_hash)
+        });
+        private.journals_changed |=
+            previous_count != private_spend_notes.len() || private.recovered != 0;
+        for note in private_spend_notes {
+            let spent = poseidon2_v8.has_canonical_nullifier(note.nullifier);
+            if spent && !note.spent {
+                private.spent += 1;
+            }
+            private.journals_changed |= note.spent != spent;
+            note.spent = spent;
+        }
+        // Do not short-circuit. Every ledger must still be reconciled.
+        private.journals_changed |= state.reconcile_private_spend_attempts(&observed_actions)?;
+        private.journals_changed |= state.reconcile_asset_spend_state()?;
+        private.journals_changed |= state.reconcile_recovery_state()?;
+        state.validate_asset_spend_state()?;
+        state.validate_recovery_state()?;
+        state.validate_htlc_swaps()?;
+        if let Some(context) = &state.native_launch_context {
+            let pinned = context.current_context()?;
+            if state
+                .poseidon2_v8
+                .canonical_hash(0)
+                .is_some_and(|genesis| genesis != pinned.genesis_hash())
+            {
+                return Err(WalletError::InvalidState(
+                    "wallet mirror genesis differs from pinned launch context",
+                ));
+            }
+        }
+        Ok(private)
     }
 
     fn write_locked(&self) -> Result<(), WalletError> {
@@ -2239,8 +2751,36 @@ impl WalletStore {
     }
 
     fn write_state(&self, state: &WalletState) -> Result<(), WalletError> {
+        self.publish_state(state, true)?;
+        self.unpublished_changes.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn publish_state(&self, state: &WalletState, replace: bool) -> Result<(), WalletError> {
+        state.validate_private_spend_birthday()?;
+        state.validate_solo_binding()?;
         self.ensure_writable()?;
-        let plaintext = zeroize::Zeroizing::new(bincode::serialize(state)?);
+        let version = state.file_version();
+        let plaintext = zeroize::Zeroizing::new(if version >= METADATA_FILE_VERSION {
+            let metadata = WalletPayloadV22 {
+                version,
+                state,
+                birth: state.private_spend_birth,
+                restore_search: state.private_spend_issued.restore_search,
+                attempt_times: state
+                    .private_spend_attempts
+                    .iter()
+                    .map(|row| (row.id, row.created_at_ms))
+                    .collect(),
+            };
+            if version == SOLO_FILE_VERSION {
+                solo_recovery::serialize_v23(metadata)?
+            } else {
+                bincode::serialize(&metadata)?
+            }
+        } else {
+            bincode::serialize(state)?
+        });
         let cipher = ChaCha20Poly1305::new(&self.key.into());
         let mut nonce = [0u8; NONCE_LEN];
         OsRng.fill_bytes(&mut nonce);
@@ -2254,13 +2794,15 @@ impl WalletStore {
             )
             .map_err(|_| WalletError::EncryptionFailure)?;
         let file = WalletFile {
-            version: FILE_VERSION,
+            version,
             salt: self.salt,
             nonce,
             ciphertext,
         };
         let bytes = bincode::serialize(&file)?;
-        write_private_file(&self.path, &bytes)?;
+        publish_private_file(&self.path, &bytes, replace)?;
+        self.checkpoint
+            .remember(&bytes, self.mirror_validated.load(Ordering::Relaxed));
         Ok(())
     }
 
@@ -2450,6 +2992,10 @@ fn validate_imported_local_note_opening(
 /// and then atomically renamed into place, so replacing an existing permissive
 /// file does not leave newly-written secret material world-readable.
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), WalletError> {
+    publish_private_file(path, bytes, true)
+}
+
+fn publish_private_file(path: &Path, bytes: &[u8], replace: bool) -> Result<(), WalletError> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -2461,9 +3007,17 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), WalletError> 
     let tmp_id = u64::from_le_bytes(tmp_suffix);
     let tmp = path.with_extension(format!("tmp-{tmp_id:x}"));
     write_private_new_file(&tmp, bytes)?;
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.into());
+    if replace {
+        if let Err(err) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+    } else {
+        // Publish the completed inode without clobbering a concurrently created file.
+        let installed = fs::hard_link(&tmp, path);
+        let cleaned = fs::remove_file(&tmp);
+        installed?;
+        cleaned?;
     }
     set_private_file_permissions(path)?;
     // The reservation must survive a process/OS restart before RPC can run:
@@ -2545,23 +3099,125 @@ fn set_private_file_permissions(path: &Path) -> Result<(), WalletError> {
     Ok(())
 }
 
-fn deserialize_wallet_state(bytes: &[u8]) -> Result<WalletState, WalletError> {
-    let state = deserialize_exact::<WalletState>(bytes).map_err(|err| match err {
-        WalletError::Serialization(message) => {
-            WalletError::Serialization(format!("failed to deserialize wallet state: {message}"))
+type PrivateSpendBirth = ([u8; 32], u64, [u8; 32]);
+
+// The authenticated prefix cannot decode as the WalletMode discriminant of
+// an older file. S borrows the state when writing and owns it on read.
+#[derive(Serialize, Deserialize)]
+struct WalletPayloadV22<S> {
+    version: u32,
+    state: S,
+    birth: Option<PrivateSpendBirth>,
+    restore_search: Option<(u32, u32)>,
+    attempt_times: Vec<([u8; 32], Option<u64>)>,
+}
+
+impl WalletState {
+    fn file_version(&self) -> u32 {
+        if self.private_spend_issued.solo_height.is_some() {
+            SOLO_FILE_VERSION
+        } else if self.has_private_spend_provenance()
+            || self.private_spend_birth.is_some()
+            || self.private_spend_issued.restore_search.is_some()
+            || self
+                .private_spend_attempts
+                .iter()
+                .any(|r| r.created_at_ms.is_some())
+        {
+            METADATA_FILE_VERSION
+        } else if self.has_abandoned_private_spend() {
+            ABANDONED_CANDIDATE_FILE_VERSION
+        } else {
+            FILE_VERSION
         }
-        other => other,
-    })?;
+    }
+}
+
+fn decode_wallet_state_v22(bytes: &[u8]) -> Result<WalletState, WalletError> {
+    // Reject relabeled historical payloads before parsing at a shifted offset.
+    if !bytes.starts_with(&METADATA_FILE_VERSION.to_le_bytes()) {
+        return Err(WalletError::InvalidState(
+            "wallet metadata version mismatch",
+        ));
+    }
+    let payload = deserialize_exact::<WalletPayloadV22<WalletState>>(bytes)?;
+    restore_metadata(payload)
+}
+
+fn restore_metadata(payload: WalletPayloadV22<WalletState>) -> Result<WalletState, WalletError> {
+    let mut state = payload.state;
+    if payload.attempt_times.len() != state.private_spend_attempts.len() {
+        return Err(WalletError::InvalidState(
+            "wallet attempt time count mismatch",
+        ));
+    }
+    for (row, (id, time)) in state
+        .private_spend_attempts
+        .iter_mut()
+        .zip(payload.attempt_times)
+    {
+        if row.id != id {
+            return Err(WalletError::InvalidState("wallet attempt time ID mismatch"));
+        }
+        row.created_at_ms = time;
+    }
+    state.private_spend_birth = payload.birth;
+    state.private_spend_issued.restore_search = payload.restore_search;
+    Ok(state)
+}
+
+#[cfg(test)]
+fn deserialize_wallet_state_v22(bytes: &[u8]) -> Result<WalletState, WalletError> {
+    let state = decode_wallet_state_v22(bytes)?;
     validate_wallet_state(&state)?;
     Ok(state)
 }
 
+#[cfg(test)]
+fn deserialize_wallet_state(bytes: &[u8]) -> Result<WalletState, WalletError> {
+    let state = decode_wallet_state(bytes)?;
+    validate_wallet_state(&state)?;
+    Ok(state)
+}
+
+fn decode_wallet_state(bytes: &[u8]) -> Result<WalletState, WalletError> {
+    deserialize_exact::<WalletState>(bytes).map_err(|err| match err {
+        WalletError::Serialization(message) => {
+            WalletError::Serialization(format!("failed to deserialize wallet state: {message}"))
+        }
+        other => other,
+    })
+}
+
 fn validate_wallet_state(state: &WalletState) -> Result<(), WalletError> {
+    validate_wallet_state_inner(state, false)
+}
+
+fn validate_wallet_state_inner(state: &WalletState, checkpointed: bool) -> Result<(), WalletError> {
+    state.validate_solo_binding()?;
+    if let Some((start, end)) = state.private_spend_issued.restore_search {
+        if state.mode != WalletMode::Full
+            || state.private_spend_birth.is_some()
+            || start == 0
+            || end < start
+            || end == u32::MAX
+            || end - start >= WalletStore::MAX_PRIVATE_SPEND_RECOVERY_INDICES
+        {
+            return Err(WalletError::InvalidState(
+                "invalid private recovery search interval",
+            ));
+        }
+    }
+    state.validate_private_spend_birthday()?;
     state.validate_private_spend_source_pin()?;
     state.validate_private_spend_journal()?;
     state.validate_asset_spend_state()?;
     state.validate_recovery_state()?;
-    state.poseidon2_v8.validate()?;
+    if checkpointed {
+        state.poseidon2_v8.validate_checkpointed()?;
+    } else {
+        state.poseidon2_v8.validate()?;
+    }
     if !state.private_spend_notes.is_empty() && state.native_launch_context.is_none() {
         return Err(WalletError::InvalidState(
             "private notes require pinned launch context",
@@ -2570,7 +3226,8 @@ fn validate_wallet_state(state: &WalletState) -> Result<(), WalletError> {
     let mut private_positions = std::collections::BTreeSet::new();
     for note in &state.private_spend_notes {
         let payload = note.opening()?;
-        if !state.private_spend_issued.contains(payload.recipient_index)
+        if (note.solo_height.is_none()
+            && !state.private_spend_issued.contains(payload.recipient_index))
             || state
                 .native_launch_context
                 .as_ref()
@@ -2850,6 +3507,9 @@ struct WalletState {
     private_spend_relation_digest: Option<Vec<u8>>,
     asset_spend: asset_spend_store::AssetWalletState,
     recovery: asset_recovery_store::RecoveryWalletState,
+    /// Genesis hash, creation height and canonical block hash. V22 only.
+    #[serde(skip)]
+    pub(crate) private_spend_birth: Option<PrivateSpendBirth>,
 }
 
 // Exact frozen V19 positional codec. No field reordering or automatic writable upgrade.
@@ -2940,6 +3600,7 @@ impl From<WalletStateV19> for WalletState {
             private_spend_relation_digest: value.private_spend_relation_digest,
             asset_spend: value.asset_spend,
             recovery: Default::default(),
+            private_spend_birth: None,
         }
     }
 }
@@ -3035,6 +3696,7 @@ impl From<WalletStateV18> for WalletState {
             private_spend_relation_digest: value.private_spend_relation_digest,
             asset_spend: Default::default(),
             recovery: Default::default(),
+            private_spend_birth: None,
         }
     }
 }
@@ -3132,6 +3794,7 @@ impl From<WalletStateV17> for WalletState {
             private_spend_relation_digest: value.private_spend_relation_digest,
             asset_spend: Default::default(),
             recovery: Default::default(),
+            private_spend_birth: None,
         }
     }
 }
@@ -3170,7 +3833,7 @@ fn validate_legacy_wallet_key_material(state: &WalletState) -> Result<(), Wallet
         if state.mode != WalletMode::Full
             || state.derived.as_ref() != Some(&derived)
             || state.incoming != IncomingViewingKey::from_keys(&derived)
-            || state.full_viewing_key.as_ref() != Some(&FullViewingKey::from_keys(&derived))
+            || state.full_viewing_key.as_ref() != Some(&FullViewingKey::stored_from_keys(&derived))
             || state.outgoing.as_ref() != Some(&OutgoingViewingKey::from_keys(&derived))
         {
             return Err(WalletError::InvalidState(
@@ -3273,6 +3936,7 @@ impl From<WalletStateV13> for WalletState {
             private_spend_relation_digest: None,
             asset_spend: Default::default(),
             recovery: Default::default(),
+            private_spend_birth: None,
         }
     }
 }
@@ -3361,6 +4025,7 @@ impl From<WalletStateV14> for WalletState {
             private_spend_relation_digest: None,
             asset_spend: Default::default(),
             recovery: Default::default(),
+            private_spend_birth: None,
         }
     }
 }
@@ -3442,6 +4107,7 @@ impl From<WalletStateV12> for WalletState {
             private_spend_relation_digest: None,
             asset_spend: Default::default(),
             recovery: Default::default(),
+            private_spend_birth: None,
         }
     }
 }
@@ -3515,6 +4181,7 @@ impl From<WalletStateV11> for WalletState {
             private_spend_relation_digest: None,
             asset_spend: Default::default(),
             recovery: Default::default(),
+            private_spend_birth: None,
         }
     }
 }
@@ -3809,6 +4476,7 @@ impl From<WalletStateV10> for WalletState {
             private_spend_relation_digest: None,
             asset_spend: Default::default(),
             recovery: Default::default(),
+            private_spend_birth: None,
         }
     }
 }
@@ -3858,6 +4526,7 @@ impl TryFrom<WalletStateV9> for WalletState {
             private_spend_relation_digest: None,
             asset_spend: Default::default(),
             recovery: Default::default(),
+            private_spend_birth: None,
         })
     }
 }
@@ -3907,6 +4576,7 @@ impl TryFrom<WalletStateV9BeforeNoteSources> for WalletState {
             private_spend_relation_digest: None,
             asset_spend: Default::default(),
             recovery: Default::default(),
+            private_spend_birth: None,
         })
     }
 }
@@ -3956,6 +4626,7 @@ impl TryFrom<WalletStateV6> for WalletState {
             private_spend_relation_digest: None,
             asset_spend: Default::default(),
             recovery: Default::default(),
+            private_spend_birth: None,
         })
     }
 }
@@ -4017,6 +4688,7 @@ impl TryFrom<WalletStateV8> for WalletState {
             private_spend_relation_digest: None,
             asset_spend: Default::default(),
             recovery: Default::default(),
+            private_spend_birth: None,
         })
     }
 }
@@ -4066,6 +4738,7 @@ impl TryFrom<WalletStateV7> for WalletState {
             private_spend_relation_digest: None,
             asset_spend: Default::default(),
             recovery: Default::default(),
+            private_spend_birth: None,
         })
     }
 }
@@ -4953,14 +5626,14 @@ mod tests {
             policy_root: [3; 7],
             policy_nullifier_key: [4; 5],
             signer_tags: [[5; 7]; 6],
-            receive_address: crate::address::ShieldedAddress::default(),
+            receive_address: store.primary_address().unwrap(),
         };
         let old_plan = crate::poseidon2_v8_multisig::V8TreasuryPlanV14 {
             account_id: descriptor.account_id,
             source_commitment: [6; 7],
             source_position: 7,
             source_note_words: vec![8; 18],
-            recipient_address: crate::address::ShieldedAddress::default(),
+            recipient_address: store.primary_address().unwrap(),
             public_words: vec![9; 10],
             output_note_words: [vec![10; 18], vec![11; 18]],
             output_ciphertexts: [Some(vec![12; 13]), Some(vec![14; 15])],
@@ -5235,11 +5908,43 @@ mod tests {
     }
 
     #[test]
+    fn legacy_multisig_signer_export_is_disabled_after_reopen() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("wallet.dat");
+        let store = WalletStore::create_full(&path, "passphrase").unwrap();
+        assert!(matches!(
+            store.local_multisig_signer_tag(),
+            Err(WalletError::InvalidState(
+                crate::multisig::LEGACY_SIGNER_TAG_EXPORT_DISABLED
+            ))
+        ));
+        let keys = store.derived_keys().unwrap().unwrap();
+        let modern_tag = crate::poseidon2_v8_multisig::v8_treasury_signer_tag(&keys).unwrap();
+        assert_eq!(
+            modern_tag,
+            transaction_circuit::smallwood_poseidon2_v8_coinbase::poseidon2_v8_single_key_authorization_digest(
+                keys.spend.poseidon2_v8_words().unwrap()
+            )
+            .unwrap()
+        );
+        drop(store);
+        let reopened = WalletStore::open(&path, "passphrase").unwrap();
+        assert!(reopened.local_multisig_signer_tag().is_err());
+        assert_eq!(
+            crate::poseidon2_v8_multisig::v8_treasury_signer_tag(
+                &reopened.derived_keys().unwrap().unwrap()
+            )
+            .unwrap(),
+            modern_tag
+        );
+    }
+
+    #[test]
     fn multisig_account_public_projection_hides_policy_shape() {
         let temp = tempdir().unwrap();
         let path = temp.path().join("wallet.dat");
         let store = WalletStore::create_full(&path, "passphrase").unwrap();
-        let local_signer = store.local_multisig_signer_tag().unwrap();
+        let local_signer = crate::multisig::signer_tag_from_spend_key(&[37; 32]);
         let other_signer = crate::multisig::signer_tag_from_spend_key(&[9u8; 32]);
         let public = store
             .create_multisig_account(2, vec![local_signer, other_signer])
@@ -5305,6 +6010,66 @@ mod tests {
         let plaintext = bincode::serialize(&legacy).unwrap();
         let migrated = deserialize_wallet_state_v6(&plaintext).unwrap();
         assert!(migrated.multisig_accounts.is_empty());
+    }
+
+    #[test]
+    fn stored_note_metadata_and_issuance_survive_encrypted_reopen() {
+        let temp = tempdir().unwrap();
+        let root = RootSecret::from_bytes([71; 32]);
+        let keys = root.derive();
+        let ivk = IncomingViewingKey::from_keys(&keys);
+        let address = keys.address(2).unwrap().shielded_address();
+        let mut rng = StdRng::seed_from_u64(71);
+        let note = NotePlaintext::random(10, 0, MemoPlaintext::default(), &mut rng);
+        let ciphertext = NoteCiphertext::encrypt(&address, &note, &mut rng).unwrap();
+        for watch in [true, false] {
+            let path = temp.path().join(if watch { "watch" } else { "full" });
+            let store = if watch {
+                WalletStore::import_viewing_key(&path, "fixture", ivk.clone()).unwrap()
+            } else {
+                WalletStore::create_from_root(&path, "fixture", root.clone()).unwrap()
+            };
+            let mut recovered = ivk.decrypt_note(&ciphertext).unwrap();
+            // Positional record as stored before the address change. No text codec.
+            recovered.address.version = 3;
+            recovered.address.crypto_suite = 3;
+            if !watch {
+                recovered.address.pk_auth = keys.spend.auth_key();
+                recovered.note_data.pk_auth = keys.spend.auth_key();
+                store.private_spend_address(2).unwrap();
+            }
+            let data = bincode::serialize(&recovered).unwrap();
+            let commitment = felts_to_bytes48(&recovered.note_data.commitment());
+            store.append_commitments(&[(0, commitment)]).unwrap();
+            store.register_ciphertext_index(0).unwrap();
+            store.record_recovered_note(recovered, 0, 0).unwrap();
+            drop(store);
+            let before = std::fs::read(&path).unwrap();
+            let reopened = WalletStore::open_read_only(&path, "fixture").unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert_eq!(reopened.incoming_key().unwrap(), ivk);
+            let tracked = reopened.tracked_notes().unwrap();
+            assert_eq!(tracked.len(), 1);
+            assert_eq!(bincode::serialize(&tracked[0].note).unwrap(), data);
+            assert!(tracked[0].note.address.current_address().is_none());
+            if watch {
+                assert!(matches!(
+                    reopened.primary_address(),
+                    Err(WalletError::WatchOnly)
+                ));
+            } else {
+                assert_eq!(reopened.signing_seed().unwrap(), [71; 32]);
+                let full = reopened.full_viewing_key().unwrap().unwrap();
+                assert_eq!(
+                    full.decrypt_note(&ciphertext).unwrap().note_data.pk_auth,
+                    address.pk_auth
+                );
+                assert_eq!(
+                    reopened.primary_address().unwrap(),
+                    keys.address(0).unwrap().shielded_address()
+                );
+            }
+        }
     }
 
     #[test]
@@ -5472,8 +6237,7 @@ mod tests {
         seed: u64,
     ) -> (NoteCiphertext, RecoveredNote, [u8; 48]) {
         let mut rng = StdRng::seed_from_u64(seed);
-        let mut address = store.primary_address().unwrap();
-        address.pk_auth = pk_auth;
+        let address = store.primary_address().unwrap();
         let note = NotePlaintext::random(0, 0, MemoPlaintext::default(), &mut rng);
         let ciphertext = NoteCiphertext::encrypt(&address, &note, &mut rng).unwrap();
         let note_data = note.to_note_data(address.pk_recipient, pk_auth);
@@ -5484,7 +6248,7 @@ mod tests {
                 diversifier_index: address.diversifier_index,
                 note,
                 note_data,
-                address,
+                address: crate::address::RecoveredRecipient::without_authority(address),
             },
             commitment,
         )
@@ -5648,7 +6412,7 @@ mod tests {
         let temp = tempdir().unwrap();
         let path = temp.path().join("wallet.dat");
         let store = WalletStore::create_full(&path, "passphrase").unwrap();
-        let local_signer = store.local_multisig_signer_tag().unwrap();
+        let local_signer = crate::multisig::signer_tag_from_spend_key(&[37; 32]);
         let account = store
             .create_multisig_account(1, vec![local_signer])
             .unwrap();
@@ -5698,7 +6462,12 @@ mod tests {
             .unwrap()
             .decrypt_note(&ciphertext)
             .unwrap();
-        let commitment = felts_to_bytes48(&recovered.note_data.commitment());
+        let output = note.to_note_data(address.pk_recipient, address.pk_auth);
+        let commitment = felts_to_bytes48(&output.commitment());
+        assert_eq!(
+            commitment,
+            felts_to_bytes48(&recovered.note_data.commitment())
+        );
         store.append_commitments(&[(0, commitment)]).unwrap();
 
         assert_eq!(
@@ -5755,6 +6524,54 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"new secret");
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn solo_payout_export_renews_only_the_original_wallet_schedule() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("payouts.json");
+        let owner = WalletStore::create_from_root(
+            dir.path().join("owner.wallet"),
+            "test",
+            RootSecret::from_bytes([10; 32]),
+        )
+        .unwrap();
+        let other = WalletStore::create_from_root(
+            dir.path().join("other.wallet"),
+            "test",
+            RootSecret::from_bytes([20; 32]),
+        )
+        .unwrap();
+        let chain = [3; 32];
+        let export =
+            |store: &WalletStore, first| store.export_solo_payout_schedule(&path, chain, first, 2);
+        export(&owner, 100).unwrap();
+        let original = fs::read(&path).unwrap();
+        for first in [101, 200] {
+            assert!(matches!(
+                export(&other, first),
+                Err(WalletError::InvalidArgument(
+                    "existing solo payout schedule belongs to a different wallet"
+                ))
+            ));
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+        for first in [101, 200] {
+            let renewed = export(&owner, first).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), renewed.to_json().unwrap());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        fs::write(&path, b"unrelated").unwrap();
+        assert!(export(&owner, 300).is_err());
+        assert!(publish_private_file(&path, b"another first export", false).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"unrelated");
     }
 
     #[cfg(unix)]
@@ -5827,6 +6644,7 @@ mod tests {
             private_spend_relation_digest: None,
             asset_spend: Default::default(),
             recovery: Default::default(),
+            private_spend_birth: None,
         };
         let mut bytes = bincode::serialize(&state).unwrap();
         bytes.push(0xff);
@@ -5854,7 +6672,7 @@ mod tests {
         let path = dir.path().join("wallet.dat");
         let store = WalletStore::create_full(&path, "passphrase").unwrap();
         let ivk = store.incoming_key().unwrap();
-        let address = ivk.shielded_address(0).unwrap();
+        let address = store.primary_address().unwrap();
         let mut rng = StdRng::seed_from_u64(9);
         let note = NotePlaintext::random(10, 0, crate::notes::MemoPlaintext::default(), &mut rng);
         let ciphertext = crate::notes::NoteCiphertext::encrypt(&address, &note, &mut rng).unwrap();
@@ -5873,12 +6691,119 @@ mod tests {
     }
 
     #[test]
+    fn mirror_validation_is_refreshed_on_rollback_and_cleared_on_failure_or_reset() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mirror.wallet");
+        let store = WalletStore::create_full(&path, "test").unwrap();
+        store.ensure_poseidon2_v8_genesis([1; 32]).unwrap();
+        drop(store);
+
+        let reopened = WalletStore::open(&path, "test").unwrap();
+        assert!(reopened.mirror_validated.load(Ordering::Relaxed));
+        assert!(reopened.rollback_poseidon2_v8_to(0, [2; 32]).is_err());
+        assert!(!reopened.mirror_validated.load(Ordering::Relaxed));
+        reopened.rollback_poseidon2_v8_to(0, [1; 32]).unwrap();
+        assert!(reopened.mirror_validated.load(Ordering::Relaxed));
+        drop(reopened);
+
+        let reopened = WalletStore::open(&path, "test").unwrap();
+        assert!(reopened.mirror_validated.load(Ordering::Relaxed));
+        reopened.reset_sync_state().unwrap();
+        assert!(!reopened.mirror_validated.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn unchanged_sync_retries_an_unpublished_source_backfill() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("backfill.wallet");
+        let mut store = WalletStore::create_full(&path, "test").unwrap();
+        let (_, opening, commitment) = accumulator_ciphertext_fixture(&store, [43; 32], 43);
+        store.append_commitments(&[(0, commitment)]).unwrap();
+        store.record_local_note_opening(opening).unwrap();
+        store.apply_ciphertext_batch(0, vec![None]).unwrap();
+        let height = store.last_synced_height().unwrap();
+        let before = fs::read(&path).unwrap();
+        store.path = path.join("unwritable");
+        assert!(store
+            .backfill_commitment_sources(&[(0, NoteSource::MiningReward)])
+            .is_err());
+        assert!(!store.commitment_sources_need_backfill().unwrap());
+        assert!(store.set_last_synced_height(height).is_err());
+        assert!(fs::read(&path).unwrap() == before);
+
+        store.path = path.clone();
+        store.set_last_synced_height(height).unwrap();
+        let saved = fs::read(&path).unwrap();
+        assert!(saved != before);
+        store.set_last_synced_height(height).unwrap();
+        assert!(fs::read(&path).unwrap() == saved);
+        drop(store);
+        let reader = WalletStore::open(&path, "test").unwrap();
+        assert_eq!(
+            reader.tracked_notes().unwrap()[0].source,
+            NoteSource::MiningReward
+        );
+    }
+
+    #[test]
+    fn sync_fields_retry_failed_writes_and_reconcile_mixed_pending_rows() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("pending.wallet");
+        let mut store = WalletStore::create_full(&path, "test").unwrap();
+        for tag in [1u8, 2, 3] {
+            store
+                .record_pending_submission(
+                    ActionId48::new([tag; 48]),
+                    vec![[tag; 48]],
+                    vec![],
+                    vec![],
+                    0,
+                )
+                .unwrap();
+        }
+        store
+            .with_mut(|state| {
+                state.pending[1].submitted_at = 0; // expired between two mined rows
+                Ok(())
+            })
+            .unwrap();
+        let mined = HashSet::from([[1u8; 48], [3; 48]]);
+        let before = fs::read(&path).unwrap();
+        // A file cannot serve as the parent directory of a staged write.
+        store.path = path.join("unwritable");
+        assert!(store.set_genesis_hash([7; 32]).is_err());
+        assert!(store.refresh_pending(7, &mined).is_err());
+        assert_eq!(store.genesis_hash().unwrap(), None);
+        assert_eq!(store.pending_transactions().unwrap().len(), 3);
+        assert!(store.recent_transactions().unwrap().is_empty());
+        assert!(fs::read(&path).unwrap() == before);
+
+        store.path = path.clone();
+        store.set_genesis_hash([7; 32]).unwrap();
+        store.refresh_pending(7, &mined).unwrap();
+        drop(store);
+        let reopened = WalletStore::open(&path, "test").unwrap();
+        assert_eq!(reopened.genesis_hash().unwrap(), Some([7; 32]));
+        assert!(reopened.pending_transactions().unwrap().is_empty());
+        let recent = reopened.recent_transactions().unwrap();
+        assert_eq!(recent.len(), 2);
+        for tag in [1, 3] {
+            assert!(recent
+                .iter()
+                .any(|r| r.tx_id == ActionId48::new([tag; 48]) && r.mined_height == 7));
+        }
+        let saved = fs::read(&path).unwrap();
+        reopened.refresh_pending(8, &mined).unwrap();
+        assert!(fs::read(&path).unwrap() == saved);
+    }
+
+    #[test]
     fn orphaned_pending_notes_are_released() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("wallet.dat");
         let store = WalletStore::create_full(&path, "passphrase").unwrap();
         let ivk = store.incoming_key().unwrap();
-        let address = ivk.shielded_address(0).unwrap();
+        let address = store.primary_address().unwrap();
         let mut rng = StdRng::seed_from_u64(42);
 
         let note1 = NotePlaintext::random(10, 0, MemoPlaintext::default(), &mut rng);
@@ -5927,7 +6852,7 @@ mod tests {
         let path = dir.path().join("wallet.dat");
         let store = WalletStore::create_full(&path, "passphrase").unwrap();
         let ivk = store.incoming_key().unwrap();
-        let address = ivk.shielded_address(0).unwrap();
+        let address = store.primary_address().unwrap();
         let mut rng = StdRng::seed_from_u64(17);
 
         let note = NotePlaintext::random(25, 0, MemoPlaintext::default(), &mut rng);
@@ -5966,8 +6891,23 @@ mod tests {
 
         let mut chain_nullifiers = HashSet::new();
         chain_nullifiers.insert(nullifier);
+        // Exercise the explicit nullifier update on its own copy. Pending
+        // refresh on the original must still mark its inputs spent by itself.
+        let copy = dir.path().join("nullifiers.wallet");
+        fs::copy(&path, &copy).unwrap();
+        let mut retry = WalletStore::open(&copy, "passphrase").unwrap();
+        retry.path = copy.join("unwritable");
+        assert!(retry.mark_nullifiers(&chain_nullifiers).is_err());
+        assert_eq!(retry.pending_spend_notes(0).unwrap().len(), 1);
+        retry.path = copy.clone();
+        assert_eq!(retry.mark_nullifiers(&chain_nullifiers).unwrap(), 1);
+        let spent = fs::read(&copy).unwrap();
+        assert_eq!(retry.mark_nullifiers(&chain_nullifiers).unwrap(), 0);
+        assert!(fs::read(&copy).unwrap() == spent);
         store.refresh_pending(7, &chain_nullifiers).unwrap();
 
+        assert!(store.spendable_notes(0).unwrap().is_empty());
+        assert!(store.pending_spend_notes(0).unwrap().is_empty());
         assert!(store.pending_transactions().unwrap().is_empty());
         let recent = store.recent_transactions().unwrap();
         assert_eq!(recent.len(), 1);
@@ -5982,7 +6922,7 @@ mod tests {
         let path = dir.path().join("wallet.dat");
         let store = WalletStore::create_full(&path, "passphrase").unwrap();
         let ivk = store.incoming_key().unwrap();
-        let address = ivk.shielded_address(0).unwrap();
+        let address = store.primary_address().unwrap();
         let mut rng = StdRng::seed_from_u64(73);
 
         let note = NotePlaintext::random(
@@ -6179,7 +7119,7 @@ mod tests {
         let path = dir.path().join("wallet.dat");
         let store = WalletStore::create_full(&path, "passphrase").unwrap();
         let ivk = store.incoming_key().unwrap();
-        let address = ivk.shielded_address(0).unwrap();
+        let address = store.primary_address().unwrap();
         let mut rng = StdRng::seed_from_u64(77);
 
         let note_a = NotePlaintext::random(10, 0, MemoPlaintext::default(), &mut rng);
@@ -6208,7 +7148,7 @@ mod tests {
         let path = dir.path().join("wallet.dat");
         let store = WalletStore::create_full(&path, "passphrase").unwrap();
         let ivk = store.incoming_key().unwrap();
-        let address = ivk.shielded_address(0).unwrap();
+        let address = store.primary_address().unwrap();
         let mut rng = StdRng::seed_from_u64(123);
 
         let note = NotePlaintext::random(10, 0, MemoPlaintext::default(), &mut rng);
@@ -6234,7 +7174,7 @@ mod tests {
         let path = dir.path().join("wallet.dat");
         let store = WalletStore::create_full(&path, "passphrase").unwrap();
         let ivk = store.incoming_key().unwrap();
-        let address = ivk.shielded_address(0).unwrap();
+        let address = store.primary_address().unwrap();
         let mut rng = StdRng::seed_from_u64(124);
 
         let note_a = NotePlaintext::random(10, 0, MemoPlaintext::default(), &mut rng);
@@ -6268,7 +7208,7 @@ mod tests {
         let path = dir.path().join("wallet.dat");
         let store = WalletStore::create_full(&path, "passphrase").unwrap();
         let ivk = store.incoming_key().unwrap();
-        let address = ivk.shielded_address(0).unwrap();
+        let address = store.primary_address().unwrap();
         let mut rng = StdRng::seed_from_u64(91);
 
         let note = NotePlaintext::random(10, 0, MemoPlaintext::default(), &mut rng);
@@ -6395,6 +7335,7 @@ impl From<WalletStateV15> for WalletState {
             private_spend_relation_digest: None,
             asset_spend: Default::default(),
             recovery: Default::default(),
+            private_spend_birth: None,
         }
     }
 }
@@ -6595,6 +7536,7 @@ impl From<WalletStateV16> for WalletState {
             private_spend_relation_digest: None,
             asset_spend: Default::default(),
             recovery: Default::default(),
+            private_spend_birth: None,
         }
     }
 }
@@ -6698,7 +7640,7 @@ impl WalletStore {
     ) -> Result<Poseidon2V8SyncDelta, WalletError> {
         let context = token.context();
         token.authorize(context, block.height, 1)?;
-        self.with_poseidon2_v8_mut_and_block(Some(block), Some((context, false)), |mirror, keys| {
+        self.with_launch_block(block, (context, false), |mirror, keys| {
             mirror.apply_private_spend_development_block(block, keys, token)
         })
     }
@@ -6712,9 +7654,23 @@ impl WalletStore {
         let context = token.context();
         token.authorize(context, token.activation_height(), 1)?;
         let (stablecoin_root, note_root) = context.source_genesis_roots()?;
-        self.with_poseidon2_v8_mut_and_block(None, Some((context, true)), |mirror, _| {
-            token.authorize(context, token.activation_height(), 1)?;
-            mirror.ensure_launch_genesis(context.genesis_hash(), stablecoin_root, note_root)
+        let launch = Some((context, true));
+        self.with_v8_commit(launch, |state, was_unpinned| {
+            let mirror = &mut state.poseidon2_v8;
+            let initialize = was_unpinned || mirror.canonical_hash(0).is_none();
+            if was_unpinned {
+                mirror.prepare_unpinned_source_replay(context.genesis_hash(), stablecoin_root)?;
+            }
+            if !initialize && self.mirror_validated.load(Ordering::Relaxed) {
+                // Full validation already covered this exact locked mirror.
+                // Always check the fresh authority and original genesis roots.
+                mirror.check_launch_genesis(context.genesis_hash(), stablecoin_root, note_root)?;
+            } else {
+                mirror.ensure_launch_genesis(context.genesis_hash(), stablecoin_root, note_root)?;
+                self.mirror_validated.store(true, Ordering::Relaxed);
+            }
+            let delta = Self::reconcile_v8_block(state, None, launch, true, None)?;
+            Ok(((), initialize || delta.journals_changed))
         })
     }
     pub fn apply_private_spend_source_block(
@@ -6724,7 +7680,7 @@ impl WalletStore {
     ) -> Result<Poseidon2V8SyncDelta, WalletError> {
         let context = token.context();
         token.authorize(context, block.height, 1)?;
-        self.with_poseidon2_v8_mut_and_block(Some(block), Some((context, true)), |mirror, keys| {
+        self.with_launch_block(block, (context, true), |mirror, keys| {
             mirror.apply_private_spend_source_block(block, keys, context)
         })
     }
@@ -6810,7 +7766,7 @@ mod legacy_v17_recovery_tests {
         let address = store.private_spend_address(37).unwrap();
         let tags = (1..=3)
             .map(|i| {
-                signer_tag_from_spend_key(
+                crate::multisig::signer_tag_from_spend_key(
                     &RootSecret::from_bytes([i; 32]).derive().spend.to_bytes(),
                 )
             })
@@ -6824,6 +7780,7 @@ mod legacy_v17_recovery_tests {
         assert!(readonly.is_legacy_read_only());
         assert_eq!(readonly.signing_seed().unwrap(), old_seed);
         assert_eq!(readonly.multisig_accounts().unwrap(), vec![account.clone()]);
+        assert!(readonly.local_multisig_signer_tag().is_err());
         assert!(readonly.next_private_spend_address().is_err());
         assert!(WalletStore::open(&source, "old-test-only").is_err());
         assert_eq!(fs::read(&source).unwrap(), source_bytes);
@@ -6839,6 +7796,7 @@ mod legacy_v17_recovery_tests {
         assert_eq!(recovered.signing_seed().unwrap(), old_seed);
         assert_eq!(recovered.private_spend_address(37).unwrap(), address);
         assert_eq!(recovered.multisig_accounts().unwrap(), vec![account]);
+        assert!(recovered.local_multisig_signer_tag().is_err());
         assert_eq!(recovered.genesis_hash().unwrap(), None);
         assert!(recovered.launch_context().is_err());
         assert!(recovered
@@ -7098,3 +8056,7 @@ mod recovery_schema20_tests {
         assert!(recovered.recovery.notes_are_empty_for_schema_test());
     }
 }
+
+#[cfg(test)]
+#[path = "v012_public_migration.rs"]
+mod v012_public_migration;

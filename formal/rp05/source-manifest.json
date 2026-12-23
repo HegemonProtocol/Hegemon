@@ -844,13 +844,13 @@
     },
     {
       "module": "Hegemon.Consensus.AcceptedSmallWoodBlockComposition",
-      "sha256": "cfc58387f8393b2206d6279eb1ba6fb079105d24fd28327c4e09f62d5feb00f2",
+      "sha256": "1b75e19dbccba1e551adfdbe34f2673b79f8693a0a4c0f3a887121a0a6f8a73f",
       "source": "formal/lean/Hegemon/Consensus/AcceptedSmallWoodBlockComposition.lean",
       "staged": "generated/Sources/Hegemon/Consensus/AcceptedSmallWoodBlockComposition.lean"
     },
     {
       "module": "Hegemon.Consensus.Supply",
-      "sha256": "9a611e10d92a1f35f29e669cf4c026392015ca3479d195312f60ff5a5c8bc051",
+      "sha256": "a848d5865c1a8af883febe2371978d216571a1d3675843866e16e461875331ae",
       "source": "formal/lean/Hegemon/Consensus/Supply.lean",
       "staged": "generated/Sources/Hegemon/Consensus/Supply.lean"
     },
@@ -976,7 +976,7 @@
     },
     {
       "module": "Hegemon.Transaction.SmallWoodProductionConstraintRefinement",
-      "sha256": "dc4c1f11f81f905581531cbc638e7571d3535dd4389ae37b492e2fc3acb76540",
+      "sha256": "d81867d8dde2c02b5c6e6200e26c5191b46a5bd2c622a8d4602ed9f0c34870e4",
       "source": "formal/lean/Hegemon/Transaction/SmallWoodProductionConstraintRefinement.lean",
       "staged": "generated/Sources/Hegemon/Transaction/SmallWoodProductionConstraintRefinement.lean"
     },

@@ -293,21 +293,26 @@ impl WalletState {
             ))
             .collect()
     }
-    pub(super) fn reconcile_asset_spend_state(&mut self) -> Result<(), WalletError> {
+    pub(super) fn reconcile_asset_spend_state(&mut self) -> Result<bool, WalletError> {
+        let previous_len = self.asset_spend.notes.len();
         self.asset_spend
             .notes
             .retain(|n| self.poseidon2_v8.canonical_hash(n.height) == Some(n.block));
+        let mut changed = self.asset_spend.notes.len() != previous_len;
         for n in &mut self.asset_spend.notes {
-            n.spent = self.poseidon2_v8.has_canonical_nullifier(n.nullifier);
+            let spent = self.poseidon2_v8.has_canonical_nullifier(n.nullifier);
+            changed |= n.spent != spent;
+            n.spent = spent;
         }
         for a in &mut self.asset_spend.attempts {
             if a.mined_in
                 .is_some_and(|(h, b)| self.poseidon2_v8.canonical_hash(h) != Some(b))
             {
                 a.mined_in = None;
+                changed = true;
             }
         }
-        Ok(())
+        Ok(changed)
     }
     pub(super) fn validate_asset_spend_state(&self) -> Result<(), WalletError> {
         let a = &self.asset_spend;
@@ -601,8 +606,8 @@ impl WalletStore {
                     ));
                 }
             }
-            // Matured native coinbase and ordinary transfers use their existing
-            // canonical opening and legacy SINGLE-owner interpretation.
+            // This mirror also retains private recovery fee change alongside
+            // matured coinbase and ordinary transfers.
             for n in s.poseidon2_v8.owned_notes()? {
                 if !n.spent
                     && n.opening.asset_id == 0
@@ -610,17 +615,19 @@ impl WalletStore {
                     && !reserved.contains(&n.nullifier)
                     && seen.insert(n.nullifier)
                 {
+                    let (owner, legacy_ordinary) =
+                        n.spending_authority(keys, context.chain_id())?;
                     native.push((
                         n.opening.value,
                         n.position,
                         selected_input(
                             s,
-                            keys,
+                            &owner,
                             n.commitment,
                             n.nullifier,
                             n.position,
                             note_from_native(n.opening),
-                            1,
+                            u64::from(legacy_ordinary),
                             None,
                         )?,
                     ));
@@ -647,12 +654,13 @@ impl WalletStore {
                     rho: p.note.rho,
                     randomness: p.note.randomness,
                 };
+                let owner = n.spending_keys(keys)?;
                 native.push((
                     note.value,
                     n.position,
                     selected_input(
                         s,
-                        keys,
+                        &owner,
                         n.commitment,
                         n.nullifier,
                         n.position,

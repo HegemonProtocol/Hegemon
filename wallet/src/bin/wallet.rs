@@ -27,7 +27,10 @@ use wallet::{
     node_rpc::NodeRpcClient,
     notes::{MemoPlaintext, NoteCiphertext, NotePlaintext},
     parse_recipients, precheck_nullifiers_with_binding, provisional_pending_tx_id,
-    store::{write_private_file, PendingStatus, TransferRecipient, WalletMode, WalletStore},
+    store::{
+        write_private_file, PendingStatus, PrivateSpendBalance, TransferRecipient, WalletMode,
+        WalletStore,
+    },
     transfer_recipients_from_specs,
     tx_builder::Recipient,
     viewing::{IncomingViewingKey, OutgoingViewingKey},
@@ -37,7 +40,7 @@ use wallet::{
 #[derive(Parser)]
 #[command(
     name = "wallet",
-    version = protocol_versioning::RELEASE_VERSION,
+    version = wallet::RELEASE_VERSION,
     about = "Synthetic currency wallet tooling"
 )]
 struct Cli {
@@ -53,12 +56,14 @@ enum Commands {
     /// Initialize, sync, and prepare payments for an exactly pinned launch chain.
     #[command(name = "launch", subcommand)]
     Launch(launch_wallet_prepare::LaunchCommands),
+    /// Derive v5 addresses offline. Register nonzero indices in the receiving store before use.
     Generate {
         #[arg(long, default_value_t = 1)]
         count: u32,
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Derive v5 offline. This does not register the index for wallet scanning.
     Address {
         #[arg(long)]
         root: String,
@@ -93,6 +98,8 @@ enum Commands {
         out: Option<PathBuf>,
     },
     Init(InitArgs),
+    /// Export one public solo mining payout address per block height.
+    SoloPayoutSchedule(SoloPayoutArgs),
     /// Sync wallet using native node RPC
     #[command(name = "node-sync")]
     NodeSync(NodeSyncArgs),
@@ -139,6 +146,24 @@ struct InitArgs {
 struct StoreArgs {
     #[arg(long)]
     store: PathBuf,
+}
+
+#[derive(Parser)]
+struct SoloPayoutArgs {
+    #[arg(long)]
+    store: PathBuf,
+    /// Network chain ID (32-byte hex).
+    #[arg(long, value_parser = parse_hex_32)]
+    chain_id: [u8; 32],
+    /// First block height covered by this schedule, inclusive.
+    #[arg(long)]
+    first_height: u64,
+    /// Number of consecutive block heights to provision (1 through 4096).
+    #[arg(long)]
+    count: usize,
+    /// New schedule file or an existing schedule for the same network.
+    #[arg(long)]
+    output: PathBuf,
 }
 
 #[derive(Parser)]
@@ -411,6 +436,7 @@ fn main() -> Result<()> {
         }),
         Commands::Scan { ivk, ledger, out } => cmd_scan(&ivk, &ledger, out.as_deref()),
         Commands::Init(args) => cmd_init(args),
+        Commands::SoloPayoutSchedule(args) => cmd_solo_payout_schedule(args),
         Commands::NodeSync(args) => cmd_node_sync(args),
         Commands::NodeDaemon(args) => cmd_node_daemon(args),
         Commands::Status(args) => cmd_status(args),
@@ -440,10 +466,25 @@ fn cmd_generate(count: u32, out: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+fn cmd_solo_payout_schedule(args: SoloPayoutArgs) -> Result<()> {
+    let passphrase = get_passphrase("Enter wallet passphrase: ")?;
+    let store = WalletStore::open_read_only(&args.store, &passphrase)?;
+    let schedule = store
+        .export_solo_payout_schedule(&args.output, args.chain_id, args.first_height, args.count)
+        .with_context(|| format!("Write solo payout schedule {}", args.output.display()))?;
+    println!(
+        "Wrote public solo payout addresses for heights {} through {} to {}",
+        schedule.first_height(),
+        schedule.last_height(),
+        args.output.display()
+    );
+    Ok(())
+}
+
 fn cmd_address(root_hex: &str, index: u32) -> Result<()> {
     let root = parse_root(root_hex)?;
     let keys = root.derive();
-    let address = map_wallet(keys.address(index))?.shielded_address();
+    let address = map_wallet(keys.poseidon2_v8_address(index))?.shielded_address();
     println!("{}", map_wallet(address.encode())?);
     Ok(())
 }
@@ -513,7 +554,7 @@ fn cmd_scan(ivk_path: &Path, ledger_path: &Path, out: Option<&Path>) -> Result<(
                 index: idx as u64,
                 asset_id: note.note.asset_id,
                 value: note.note.value,
-                address: map_wallet(note.address.encode())?,
+                diversifier_index: note.diversifier_index,
             });
         }
     }
@@ -544,19 +585,10 @@ fn cmd_init(args: InitArgs) -> Result<()> {
     };
     let mode = store.mode()?;
     println!("wallet initialized: mode={mode:?}");
-    let first = if mode == WalletMode::Full {
-        store
-            .derived_keys()?
-            .and_then(|keys| keys.address(0).ok())
-            .map(|mat| mat.shielded_address())
+    if mode == WalletMode::Full {
+        println!("first address: {}", store.primary_address()?.encode()?);
     } else {
-        store
-            .incoming_key()
-            .ok()
-            .and_then(|ivk| ivk.shielded_address(0).ok())
-    };
-    if let Some(address) = first {
-        println!("first address: {}", map_wallet(address.encode())?);
+        println!("Watch-only wallet. Receive and mining addresses are unavailable.");
     }
     Ok(())
 }
@@ -609,6 +641,9 @@ fn cmd_status(args: StatusArgs) -> Result<()> {
         })?;
     }
 
+    if args.no_sync {
+        println!("Showing the last saved wallet snapshot without syncing.");
+    }
     // Re-open to get synced state
     let store = WalletStore::open_read_only(&args.store, &passphrase)?;
     let metadata = if metadata_map.is_empty() {
@@ -627,14 +662,75 @@ fn cmd_reset_sync(args: StoreArgs) -> Result<()> {
     Ok(())
 }
 
+fn native_balance_summary(balance: &PrivateSpendBalance) -> String {
+    let mut lines = vec![format!(
+        "PrivateSpend balance at synced block #{}",
+        balance.synced_height
+    )];
+    for (label, amount) in [
+        ("Ordinary available", balance.ordinary_available),
+        ("Ordinary reserved", balance.ordinary_reserved),
+        ("Immature rewards", balance.immature_coinbase),
+        ("HTLC (conditional)", balance.htlc),
+        ("Policy (conditional)", balance.policy),
+        ("Treasury value", balance.treasury_value),
+    ] {
+        lines.push(format!(
+            "  {label}: {}.{:08} HGN (atoms={}, notes={})",
+            amount.atoms / 100_000_000,
+            amount.atoms % 100_000_000,
+            amount.atoms,
+            amount.notes
+        ));
+    }
+    if let Some(height) = balance.next_maturity_height {
+        lines.push(format!("  Next reward maturity at block #{height}"));
+    }
+    if balance.accumulator_notes > 0 {
+        lines.push(format!(
+            "  Accumulator notes (bookkeeping only): {}",
+            balance.accumulator_notes
+        ));
+    }
+    for (asset, amount) in &balance.non_native {
+        lines.push(format!(
+            "  Asset {asset}: {} atomic units (notes={})",
+            amount.atoms, amount.notes
+        ));
+    }
+    lines.join("\n")
+}
+
+fn native_balance_status(store: &WalletStore) -> Result<String> {
+    if store.mode()? == WalletMode::WatchOnly {
+        return Ok("PrivateSpend balance unavailable for a watch-only wallet.".into());
+    }
+    let Some(genesis) = store.poseidon2_v8_canonical_hash(0)? else {
+        return Ok("PrivateSpend balance unavailable until the wallet syncs.".into());
+    };
+    // A historical mirror can be initialized without a PrivateSpend network.
+    match store.launch_context() {
+        Ok(context) if context.genesis_hash() == genesis => (),
+        Ok(_) => anyhow::bail!("wallet mirror differs from the pinned genesis"),
+        Err(WalletError::InvalidState(reason)) => {
+            return Ok(format!("PrivateSpend balance unavailable ({reason})."));
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(native_balance_summary(&store.private_spend_balance()?))
+}
+
 fn show_status(store: &WalletStore, metadata: Option<&BTreeMap<u64, String>>) -> Result<()> {
     println!("\n═══════════════════════════════════════");
     println!("            WALLET STATUS");
     println!("═══════════════════════════════════════\n");
 
-    // Show primary shielded address (stable, for mining)
-    if let Ok(addr) = store.primary_address() {
-        println!("Shielded Address: {}", addr.encode().unwrap_or_default());
+    println!("{}\n", native_balance_status(store)?);
+
+    if store.mode()? == WalletMode::Full {
+        println!("Shielded Address: {}", store.primary_address()?.encode()?);
+    } else {
+        println!("Watch-only wallet. Receive and mining addresses are unavailable.");
     }
 
     println!();
@@ -645,10 +741,8 @@ fn show_status(store: &WalletStore, metadata: Option<&BTreeMap<u64, String>>) ->
     asset_ids.extend(balances.keys().copied());
     asset_ids.extend(pending_balances.keys().copied());
 
-    if asset_ids.is_empty() {
-        println!("Balance: 0 HGM");
-    } else {
-        println!("Balances:");
+    if !asset_ids.is_empty() {
+        println!("Legacy balances:");
         for asset_id in asset_ids.iter() {
             let spendable = balances.get(asset_id).copied().unwrap_or(0);
             let locked = pending_balances.get(asset_id).copied().unwrap_or(0);
@@ -718,7 +812,9 @@ fn show_status(store: &WalletStore, metadata: Option<&BTreeMap<u64, String>>) ->
 
     // Show sync status
     let synced_height = store.last_synced_height()?;
-    println!("Last synced: block #{}", synced_height);
+    if synced_height != 0 || store.last_synced_block_hash()?.is_some() {
+        println!("Legacy sync height: block #{}", synced_height);
+    }
 
     // Show genesis hash (chain identity)
     if let Some(genesis) = store.genesis_hash()? {
@@ -1365,6 +1461,10 @@ async fn submit_bundle_with_fallback(
 
 /// Send transaction using native node RPC
 fn cmd_node_send(args: NodeSendArgs) -> Result<()> {
+    let specs: Vec<RecipientSpec> = read_json(&args.recipients)?;
+    let randomized_specs = randomize_recipient_specs(&specs, args.randomize_memo_order);
+    let recipients = parse_recipients(&randomized_specs).map_err(|e| anyhow!(e.to_string()))?;
+    let metadata = transfer_recipients_from_specs(&randomized_specs);
     let passphrase = get_passphrase("Enter wallet passphrase: ")?;
     let store = WalletStore::open(&args.store, &passphrase)?;
     if store.mode()? == WalletMode::WatchOnly {
@@ -1398,11 +1498,6 @@ fn cmd_node_send(args: NodeSendArgs) -> Result<()> {
                 .map_err(|e| anyhow!("Sync failed: {}", e))?;
         }
 
-        // Parse recipients (use store_arc for read operations)
-        let specs: Vec<RecipientSpec> = read_json(&args.recipients)?;
-        let randomized_specs = randomize_recipient_specs(&specs, args.randomize_memo_order);
-        let recipients = parse_recipients(&randomized_specs).map_err(|e| anyhow!(e.to_string()))?;
-        let metadata = transfer_recipients_from_specs(&randomized_specs);
         let output_asset = recipients
             .first()
             .map(|recipient| recipient.asset_id)
@@ -1670,6 +1765,7 @@ fn cmd_node_send(args: NodeSendArgs) -> Result<()> {
 }
 
 fn cmd_stablecoin_mint(args: StablecoinMintArgs) -> Result<()> {
+    let recipient_address = ShieldedAddress::decode(&args.recipient)?;
     let passphrase = get_passphrase("Enter wallet passphrase: ")?;
     let store = WalletStore::open(&args.store, &passphrase)?;
     if store.mode()? == WalletMode::WatchOnly {
@@ -1703,7 +1799,6 @@ fn cmd_stablecoin_mint(args: StablecoinMintArgs) -> Result<()> {
             .await
             .map_err(|e| anyhow!("Sync failed: {}", e))?;
 
-        let recipient_address = ShieldedAddress::decode(&args.recipient)?;
         let memo = MemoPlaintext::new(args.memo.clone().unwrap_or_default().into_bytes());
         let recipients = vec![Recipient {
             address: recipient_address,
@@ -1935,11 +2030,18 @@ fn map_wallet<T>(value: std::result::Result<T, wallet::WalletError>) -> Result<T
     value.map_err(|err| anyhow!(err.to_string()))
 }
 
-fn print_sync_outcome(outcome: &wallet::SyncOutcome) {
-    println!(
-        "synced: {} commitments, {} ciphertexts, {} notes, {} spent",
+fn sync_summary(outcome: &wallet::SyncOutcome) -> String {
+    format!(
+        "Native sync this pass: {} blocks, {} detached, {} commitments, {} ciphertexts, {} notes recovered, {} spent\nLegacy synced: {} commitments, {} ciphertexts, {} notes, {} spent",
+        outcome.poseidon2_v8_blocks, outcome.poseidon2_v8_detached_blocks,
+        outcome.poseidon2_v8_commitments, outcome.poseidon2_v8_ciphertexts,
+        outcome.poseidon2_v8_recovered, outcome.poseidon2_v8_spent,
         outcome.commitments, outcome.ciphertexts, outcome.recovered, outcome.spent
-    );
+    )
+}
+
+fn print_sync_outcome(outcome: &wallet::SyncOutcome) {
+    println!("{}", sync_summary(outcome));
 }
 
 pub(crate) fn randomize_recipient_specs(
@@ -1987,7 +2089,7 @@ impl WalletExport {
         let ovk = OutgoingViewingKey::from_keys(keys);
         let mut addresses = Vec::new();
         for index in 0..count {
-            let shield = map_wallet(keys.address(index))?.shielded_address();
+            let shield = map_wallet(keys.poseidon2_v8_address(index))?.shielded_address();
             let encoded = map_wallet(shield.encode())?;
             addresses.push(AddressExport {
                 index,
@@ -2014,13 +2116,87 @@ struct NoteSummary {
     index: u64,
     asset_id: u64,
     value: u64,
-    address: String,
+    diversifier_index: u32,
 }
 
 #[derive(Serialize)]
 struct BalanceReport {
     totals: BTreeMap<u64, u64>,
     recovered: Vec<NoteSummary>,
+}
+
+#[cfg(test)]
+mod wallet_display_tests {
+    use super::*;
+    use wallet::store::BalanceAmount;
+
+    #[test]
+    fn recovered_payment_is_available_separate_from_other_categories() {
+        let balance = PrivateSpendBalance {
+            synced_height: 1491,
+            ordinary_available: BalanceAmount {
+                atoms: 219_940_000,
+                notes: 1,
+            },
+            ordinary_reserved: BalanceAmount { atoms: 1, notes: 1 },
+            immature_coinbase: BalanceAmount {
+                atoms: 400_000_000,
+                notes: 1,
+            },
+            htlc: BalanceAmount {
+                atoms: 10,
+                notes: 1,
+            },
+            policy: BalanceAmount { atoms: 5, notes: 1 },
+            ..Default::default()
+        };
+        let output = native_balance_summary(&balance);
+        assert!(output.contains("synced block #1491"));
+        assert!(output.contains("Ordinary available: 2.19940000 HGN (atoms=219940000, notes=1)"));
+        assert!(output.contains("Ordinary reserved: 0.00000001 HGN"));
+        assert!(output.contains("Immature rewards: 4.00000000 HGN"));
+        assert!(output.contains("HTLC (conditional): 0.00000010 HGN"));
+        assert!(output.contains("Policy (conditional): 0.00000005 HGN"));
+    }
+
+    #[test]
+    fn unsynced_historical_and_watch_only_snapshots_do_not_claim_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.wallet");
+        let store = WalletStore::create_full(&path, "test").unwrap();
+        let snapshot = WalletStore::open_read_only(&path, "test").unwrap();
+        let watch = WalletStore::import_viewing_key(
+            dir.path().join("view.wallet"),
+            "test",
+            store.incoming_key().unwrap(),
+        )
+        .unwrap();
+        store.ensure_poseidon2_v8_genesis([1; 32]).unwrap();
+        for wallet in [&snapshot, &store, &watch] {
+            let output = native_balance_status(wallet).unwrap();
+            assert!(output.contains("unavailable"));
+            assert!(!output.contains(" HGN"));
+        }
+    }
+
+    #[test]
+    fn sync_summary_keeps_native_and_legacy_deltas_separate() {
+        let summary = sync_summary(&wallet::SyncOutcome {
+            poseidon2_v8_blocks: 5,
+            poseidon2_v8_detached_blocks: 1,
+            poseidon2_v8_commitments: 8,
+            poseidon2_v8_ciphertexts: 6,
+            poseidon2_v8_recovered: 2,
+            poseidon2_v8_spent: 1,
+            commitments: 3,
+            ..Default::default()
+        });
+        assert!(summary.contains(
+            "5 blocks, 1 detached, 8 commitments, 6 ciphertexts, 2 notes recovered, 1 spent"
+        ));
+        assert!(summary.contains("Legacy synced: 3 commitments, 0 ciphertexts, 0 notes, 0 spent"));
+        assert!(!summary.contains("HGN"));
+    }
 }
 
 #[cfg(test)]

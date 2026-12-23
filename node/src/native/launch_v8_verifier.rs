@@ -30,6 +30,29 @@ use transaction_circuit::{
 };
 use transaction_core::hashing_pq::ciphertext_hash_bytes;
 
+#[cfg(test)]
+mod historical_smzl;
+
+/// Framing alone conveys no authority. The full tuple is checked by the
+/// registry at startup and for each action. Never try multiple relations.
+pub(super) fn wire_relation(chain: [u8; 32]) -> Result<[u8; 64], String> {
+    #[cfg(all(
+        test,
+        feature = "combined-upgrade-rehearsal",
+        feature = "development-candidate"
+    ))]
+    if chain == consensus_light_client::COMBINED_REHEARSAL_CHAIN_ID {
+        return historical_smzl::wire_relation();
+    }
+    if consensus_light_client::is_provisional_smzl(&chain) {
+        #[cfg(test)]
+        return historical_smzl::wire_relation();
+        #[cfg(not(test))]
+        return Err("CPU rehearsal identity is not enabled".into());
+    }
+    Ok(private_spend::relation_digest())
+}
+
 /// Startup data derives from the exact validated network and source registry.
 /// No caller interval, historical capability, or manifest enables this value.
 #[derive(Clone, Copy, Debug)]
@@ -72,6 +95,29 @@ impl LaunchStartup {
         };
         Self::from_source_identity(network.chain_id(), actual_genesis_hash, manifest_digest)
     }
+    /// Never open an unsupported known SMZL store or silently forfeit its mint.
+    /// This is an early check only. Canonical replay still checks the stored H0.
+    pub(crate) fn require_smzl_source(
+        network: &NativeNetworkIdentity,
+        genesis: [u8; 32],
+    ) -> Result<(), String> {
+        let source = Self::from_source(network, genesis)?
+            .filter(|s| s.has_ongoing_hgn_authority() && s.activation_height() == 1)
+            .ok_or("no compatible SMZL source for this network, genesis and manifest")?;
+        source.require_route_authority(
+            1,
+            launch_candidate::ALLOCATED_REWARD_ACTION_ID,
+            ProofAuthorityClass::MintSource,
+            0,
+        )?;
+        source.require_route_authority(
+            1,
+            launch_candidate::PRIVATE_SPEND_ACTION_ID,
+            ProofAuthorityClass::Transaction,
+            private_spend_transport::MAX_CARRIER_BYTES,
+        )
+    }
+
     pub(crate) fn from_source_identity(
         chain_id: [u8; 32],
         genesis_hash: [u8; 32],
@@ -81,8 +127,11 @@ impl LaunchStartup {
             return Err("launch startup has a zero network/genesis/manifest identity".into());
         }
         let rp06_relation = rp06_program_identity_sha512();
-        let htlc_relation = smallwood_htlc::relation_digest();
-        let private_spend_relation = private_spend::relation_digest();
+        // The digest covers only immutable embedded source. Keep network,
+        // genesis, proof authority and lifetime validation per call.
+        static HTLC_RELATION: std::sync::OnceLock<[u8; 64]> = std::sync::OnceLock::new();
+        let htlc_relation = *HTLC_RELATION.get_or_init(smallwood_htlc::relation_digest);
+        let private_spend_relation = wire_relation(chain_id)?;
         // The common spend source is independently authorized. Its startup
         // lifetime, roots and budgets must not depend on historical split-route
         // capabilities, even when those also exist for this exact network.
@@ -145,7 +194,9 @@ impl LaunchStartup {
         {
             return Err("launch source capabilities disagree on lifetime or genesis roots".into());
         }
-        if rp06.deactivation_height_exclusive().is_none() || htlc.deactivation_height_exclusive().is_none() {
+        if rp06.deactivation_height_exclusive().is_none()
+            || htlc.deactivation_height_exclusive().is_none()
+        {
             return Err("historical paired routes require finite source expiry".into());
         }
         let startup = Self {
@@ -165,7 +216,14 @@ impl LaunchStartup {
                 .max_proof_actions_per_block()
                 .min(htlc.max_proof_actions_per_block()),
             // Charge every accepted launch proof against both budgets, conservatively.
-            max_total_proofs: Some(rp06.max_total_proofs().ok_or("historical RP06 proof limit absent")?.min(htlc.max_total_proofs().ok_or("historical HTLC proof limit absent")?)),
+            max_total_proofs: Some(
+                rp06.max_total_proofs()
+                    .ok_or("historical RP06 proof limit absent")?
+                    .min(
+                        htlc.max_total_proofs()
+                            .ok_or("historical HTLC proof limit absent")?,
+                    ),
+            ),
             max_proof_bytes: rp06.max_proof_bytes().min(htlc.max_proof_bytes()),
             development_candidate: false,
             private_spend_only: false,
@@ -192,14 +250,27 @@ impl LaunchStartup {
             .manifest_digest()
             .ok_or("development candidate requires an explicit manifest")?;
         source
-            .validate_private_spend_source()
+            .validate_private_spend_source(
+                #[cfg(all(test, feature = "combined-upgrade-rehearsal"))]
+                network.manifest(),
+            )
             .map_err(|e| e.to_string())?;
+        #[cfg(all(test, feature = "combined-upgrade-rehearsal"))]
+        if network.chain_id() == consensus_light_client::COMBINED_REHEARSAL_CHAIN_ID
+            && hex::encode(actual_genesis_hash)
+                != "699b1ae50930ac9f0c37ba9ad3d88804f6300aef21ac16bca6c9196c52688e82"
+        {
+            return Err("combined rehearsal genesis mismatch".into());
+        }
         let mut startup = Self {
             chain_id: network.chain_id(),
             genesis_hash: actual_genesis_hash,
             manifest_digest,
             rp06_relation: rp06_program_identity_sha512(),
             htlc_relation: smallwood_htlc::relation_digest(),
+            #[cfg(all(test, feature = "combined-upgrade-rehearsal"))]
+            private_spend_relation: wire_relation(network.chain_id())?,
+            #[cfg(not(all(test, feature = "combined-upgrade-rehearsal")))]
             private_spend_relation: private_spend::relation_digest(),
             activation: source.activation_height,
             end: Some(source.deactivation_height_exclusive),
@@ -257,10 +328,11 @@ impl LaunchStartup {
         Ok(())
     }
     pub(crate) const fn active_at(self, height: u64) -> bool {
-        height >= self.activation && match self.end {
-            Some(end) => height < end,
-            None => self.has_ongoing_hgn_authority(),
-        }
+        height >= self.activation
+            && match self.end {
+                Some(end) => height < end,
+                None => self.has_ongoing_hgn_authority(),
+            }
     }
     pub(crate) const fn activation_height(self) -> u64 {
         self.activation
@@ -287,8 +359,10 @@ impl LaunchStartup {
         self.max_proof_bytes
     }
     pub(crate) const fn has_ongoing_hgn_authority(self) -> bool {
-        self.private_spend_only && !self.development_candidate
-            && self.end.is_none() && self.max_total_proofs.is_none()
+        self.private_spend_only
+            && !self.development_candidate
+            && self.end.is_none()
+            && self.max_total_proofs.is_none()
     }
     pub(crate) const fn is_development_candidate(self) -> bool {
         self.development_candidate
@@ -444,6 +518,10 @@ impl LaunchStartup {
             }
             _ => return Err("unknown launch source route".into()),
         };
+        if kind == LaunchProofKind::PrivateSpend && relation_digest != wire_relation(self.chain_id)?
+        {
+            return Err("launch relation differs from selected verifier profile".into());
+        }
         let correct_class = match action_id {
             launch_candidate::RP06_ACTION_ID
             | launch_candidate::HTLC_ACTION_ID
@@ -661,7 +739,8 @@ impl LaunchStartup {
         genesis_hash: [u8; 32],
         stable_root: Poseidon2V8Root,
     ) -> Result<Self, String> {
-        let mut startup = Self::qualification_for_test(network, genesis_hash, stable_root, 1, 2, 1)?;
+        let mut startup =
+            Self::qualification_for_test(network, genesis_hash, stable_root, 1, 2, 1)?;
         startup.private_spend_only = true;
         startup.end = None;
         startup.max_total_proofs = None;
@@ -1182,11 +1261,13 @@ pub(crate) struct NativeLaunchVerifier {
     references: Option<CanonicalLaunchReferences>,
 }
 impl Poseidon2V8ExactLeafVerifier for NativeLaunchVerifier {
-    fn exact_leaf_proof_units(&self, exact: &[u8]) -> Result<usize,String> {
+    fn exact_leaf_proof_units(&self, exact: &[u8]) -> Result<usize, String> {
         use transaction_circuit::asset_recovery_wire_v1 as wire;
         if exact.starts_with(&wire::MAGIC) {
-            if wire::decode_spend_ref(exact).is_ok() { return Ok(wire::PROOF_UNITS); }
-            wire::decode_admin_ref(exact).map_err(|e|e.to_string())?;
+            if wire::decode_spend_ref(exact).is_ok() {
+                return Ok(wire::PROOF_UNITS);
+            }
+            wire::decode_admin_ref(exact).map_err(|e| e.to_string())?;
         }
         Ok(1)
     }
@@ -1317,10 +1398,72 @@ impl Poseidon2V8ExactLeafVerifier for NativeLaunchVerifier {
         self.references = Some(references);
         Ok(())
     }
+    fn verify_exact_v8_leaf_window(
+        &mut self,
+        block: Poseidon2V8BlockContext,
+        first_leaf_index: usize,
+        leaves: &[&[u8]],
+    ) -> Option<Vec<Result<Poseidon2V8PublicTransition, String>>> {
+        use super::poseidon2_v8_state::POSEIDON2_V8_PROOF_VERIFICATION_WINDOW;
+        use super::poseidon2_v8_verifier::poseidon2_v8_proof_verification_pool;
+
+        // Only private spends share an immutable reference set for this
+        // window. Leave mixed, asset and single-leaf batches on their
+        // original path, including their exact error ordering.
+        if !(2..=POSEIDON2_V8_PROOF_VERIFICATION_WINDOW).contains(&leaves.len())
+            || !leaves
+                .iter()
+                .all(|leaf| leaf.starts_with(&private_spend_transport::MAGIC))
+        {
+            return None;
+        }
+        let pool = poseidon2_v8_proof_verification_pool()?;
+        if pool.current_thread_index().is_some() {
+            return None;
+        }
+
+        // Scope the borrows to this block. Each worker has one distinct
+        // output slot. The state planner consumes them in canonical order,
+        // including reference, root, lifetime and nullifier checks.
+        let verifier = &*self;
+        let mut results = vec![None; leaves.len()];
+        pool.in_place_scope_fifo(|scope| {
+            for (offset, (&leaf, slot)) in leaves.iter().zip(&mut results).enumerate() {
+                scope.spawn_fifo(move |_| {
+                    *slot = Some(
+                        std::panic::catch_unwind(|| verifier.verify_launch_leaf(block, leaf))
+                            .unwrap_or_else(|_| {
+                                Err(format!(
+                                    "launch proof worker panicked at leaf {}",
+                                    first_leaf_index + offset
+                                ))
+                            }),
+                    );
+                });
+            }
+        });
+        Some(
+            results
+                .into_iter()
+                .map(|r| r.expect("joined proof worker"))
+                .collect(),
+        )
+    }
+
     fn verify_exact_v8_leaf(
         &mut self,
         block: Poseidon2V8BlockContext,
         _leaf_index: usize,
+        exact: &[u8],
+    ) -> Result<Poseidon2V8PublicTransition, String> {
+        self.verify_launch_leaf(block, exact)
+    }
+}
+
+impl NativeLaunchVerifier {
+    fn verify_launch_leaf(
+        &self,
+        block: Poseidon2V8BlockContext,
         exact: &[u8],
     ) -> Result<Poseidon2V8PublicTransition, String> {
         if !self.startup.active_at(block.height()) {
@@ -1462,6 +1605,7 @@ mod tests {
             funding_address: Some(recipient),
             funding_subsidy_numerator: 1,
             funding_subsidy_denominator: 5,
+            genesis_message_sha256: None,
             development_candidate: Some(DevelopmentCandidateManifest {
                 assets: None,
                 recovery: None,
@@ -1772,9 +1916,14 @@ mod tests {
         assert_eq!(startup.connector().launch_proof_lifetime_limit(), None);
         for height in [100, 100_001, 621_730_875, (1_u64 << 48) - 1] {
             assert!(startup.active_at(height));
-            assert!(startup.require_route_authority(height,
-                launch_candidate::PRIVATE_SPEND_ACTION_ID,
-                ProofAuthorityClass::Transaction, 1).is_ok());
+            assert!(startup
+                .require_route_authority(
+                    height,
+                    launch_candidate::PRIVATE_SPEND_ACTION_ID,
+                    ProofAuthorityClass::Transaction,
+                    1
+                )
+                .is_ok());
         }
         let mut bad = startup;
         bad.development_candidate = true;
@@ -1793,7 +1942,10 @@ mod tests {
         assert!(bad.validate().is_err());
         // Qualification permits route checks only, never invalid proof bytes.
         let block = Poseidon2V8BlockContext::new(100_000, [7; 32], 100_001, [8; 32]).unwrap();
-        assert!(startup.connector().verify_exact_v8_leaf(block, 0, b"invalid proof").is_err());
+        assert!(startup
+            .connector()
+            .verify_exact_v8_leaf(block, 0, b"invalid proof")
+            .is_err());
     }
 
     #[test]
@@ -2221,6 +2373,48 @@ mod tests {
             .verify_exact_v8_leaf(stale, 0, view.exact_native_leaf())
             .unwrap_err();
         assert!(error.contains("stale for the selected application parent"));
+    }
+
+    #[test]
+    fn launch_private_spend_window_preserves_rejections_and_serial_fallbacks() {
+        use super::super::poseidon2_v8_verifier::poseidon2_v8_proof_verification_pool;
+        let (startup, _) = fixture();
+        let mut verifier = startup.connector();
+        verifier
+            .set_launch_references(reference_fixture(startup, 0))
+            .unwrap();
+        let block =
+            Poseidon2V8BlockContext::new(0, startup.activation_genesis_hash(), 1, [3; 32]).unwrap();
+        let short = private_spend_transport::MAGIC.as_slice();
+        let mut invalid = [0u8; 568];
+        invalid[..short.len()].copy_from_slice(short);
+        let leaves: [&[u8]; 4] = [short, &invalid, short, &invalid];
+        for excluded in [
+            &leaves[..0],
+            &leaves[..1],
+            &[short; 5][..],
+            &[short, b"unknown".as_slice()][..],
+            &[short, &transaction_circuit::asset_recovery_wire_v1::MAGIC][..],
+        ] {
+            assert!(verifier
+                .verify_exact_v8_leaf_window(block, 0, excluded)
+                .is_none());
+        }
+        let serial: Vec<_> = leaves
+            .iter()
+            .enumerate()
+            .map(|(i, leaf)| verifier.verify_exact_v8_leaf(block, 11 + i, leaf))
+            .collect();
+        assert!(serial.iter().all(Result::is_err));
+        let actual = verifier.verify_exact_v8_leaf_window(block, 11, &leaves);
+        if let Some(pool) = poseidon2_v8_proof_verification_pool() {
+            assert_eq!(actual.unwrap(), serial);
+            assert!(pool
+                .install(|| verifier.verify_exact_v8_leaf_window(block, 11, &leaves))
+                .is_none());
+        } else {
+            assert!(actual.is_none());
+        }
     }
 
     #[test]

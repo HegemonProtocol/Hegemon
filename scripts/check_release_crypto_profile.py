@@ -279,24 +279,222 @@ PRIVATE_LAUNCH_SCOPE = "source-owned-current86-private-spend-launch"
 
 
 CURRENT_NEW_VERSION = '0.11.2'
-V011_AUTHORITY_SHA256 = {'config/v011-release-successor.json': '52b087f28bd036acf542dead1fab11d7537e595f7d3645ac08a9c463e4bba233',
+V011_AUTHORITY_SHA256 = {'config/v011-release-successor.json': '94bd9591a8232292d1928198b3d4778a27f7cc4c8fc560c0ff87ac3bfa22fadb',
  'release-evidence/v0.11-current-proof-fixture/manifest.json': '50a1c137b7d8d7d03181b7b9e1d353d98cfd26e708e178c75dd7925dff271a8c',
- 'release-evidence/v0.11-dependency-proof-fixture/manifest.json': 'ffdbdb1fb7cbea3114804a530182a3e8254c2bc831a9cc1934938dcec472dc77',
  'release-evidence/v0.11-predecessor/manifest.json': 'dbec7e35d7402e687c3a3aa19f70c45425a127a915c74185eb0054ed57aa76fc',
  'release-evidence/v0.11-public-chain-fixture/manifest.json': '16ce37d08a3bcfecca0f8dbe4c323f1f319d1da565ea5473d695a5c13c4676c0',
  'release-evidence/v0.11-public-chain-fixture/native-chain.sled.tar.gz': '6ea33e96e3279d992475f7f1434b2d5c6ca161575c52ab4b675203ba3466f2c1',
  'scripts/check_private_spend_launch_authorization.py': '7f5265e5ddc8ec947bbc93df31df276c0fae787bfdcbc7b1e5a2547958ae60ab',
  'scripts/check_release_launcher_policy.py': '51700e93ac457574f262bff05f48e5e55fa328e37da30f665721a312de9d826e',
- 'scripts/check_v011_current_binary_proofs.py': '42aac2ade5bd08983b05239fc3b82a8d69fc01be27d1a6e91784e0d74329e3a7',
+ 'scripts/check_v011_current_binary_proofs.py': 'd2f0fae819828482093676f831a5d6c621013c02368cdddafcdf491d294eb2f2',
  'scripts/check_v011_public_chain_replay.py': '29c6655f1d8ced3ffa5a042e3c66f0567fc0ef465eda70de473e7a35054159dc',
- 'scripts/check_v011_release_successor.py': '0b0264a2c0da9cb5dcc618a3792182018189363d150647a4c279ca0819358bc7',
+ 'scripts/check_v011_release_successor.py': '390f5cbc69e877e29302db4af7b7382bbf6db9bdeccada01942ccba384b0fc67',
  'scripts/materialize_v011_predecessor.py': '0dc2b129332bf1276e5790a2db2682946e54f5af6b6850eaca50ca9e17b4dee5',
  'scripts/release_artifact_manifest.py': '0f41da8be0536335978ed42d2f93f930b2c9ee078f3ecbeb6293e44ce20c42cb',
- 'scripts/security-audit.sh': '776b819fc7ad79715914257aeda140d1268e60cb548b455ecac31a030979c370'}
+ 'scripts/security-audit.sh': 'f338b9f1df3fa2be259fc714bb99710eec28869e5c6fcda3a9648381202d53b1'}
+
+SYNC_IMPORT_SCOPE = 'exact_sync_import_source_current_binary_backend_and_h0'
+SYNC_IMPORT_AUTHORITY_SHA256 = {
+    'config/v011-sync-import-successor-20261106.json': '9cc53dc52975d3f9cd5edd3caaaf11d971a77f773430b637377e64561aecd9d6',
+    'scripts/check_v011_sync_import_successor.py': 'ceceb9f281343f9c730422684b44819ab8e9c2ed973a551de641992153303f0f',
+}
+
+V0113_SCOPE = 'exact_v0113_premainnet_source_current_binary_backend_and_h0'
+V0113_AUTHORITY_SHA256 = {
+    'config/v0113-release-successor.json': 'a8ca68b402ef5db13caee27c6e3e4f384549f5286f6fa2798b2d8542854bd76f',
+    'scripts/check_v0113_release_successor.py': 'af04798400fd70c11b934a743961b271bd9db16a729210d73641b600737df61c',
+    'scripts/security-audit.sh': '3fb4e33b60b5d3b681ff2a5a6ab13dc10982b02d56f42fd35bbf38cf63a7112d',
+}
+
+
+COMBINED_CONFIG = 'config/combined-upgrade-candidate-20261108.json'
+COMBINED_SCOPE = 'combined_upgrade_source_proofs_h0_and_fresh_affected_lifecycle'
+NTIME_CONFIG = 'config/ntime-rolling-candidate-v0115.json'
+NTIME_CHECKER = 'scripts/check_ntime_rolling_candidate.py'
+NTIME_SCOPE = 'exact-v0115-premainnet-source-proof-h0-and-ntime-lifecycle'
+NTIME_FALSE_BOUNDARIES = (
+    'production_authorized', 'deployment_verified', 'mainnet_authorized',
+    'physical_asic_qualified', 'public_cutover_authorized', 'activation_authorized',
+)
+NTIME_ADDITIONAL_FALSE_BOUNDARIES = (
+    'production_authority', 'private_spend_launch_authority',
+    'current_network_G8_qualified', 'cryptographic_security_approved',
+)
+
+
+def ntime_helper(root: Path):
+    """Authenticate the explicit v0.11.5 source/review before fresh execution."""
+    import importlib.util
+    path = root / NTIME_CHECKER
+    if not path.is_file() or path.is_symlink():
+        fail('ntime candidate checker missing or linked')
+    spec = importlib.util.spec_from_file_location('_ntime_candidate_predicate', path)
+    if spec is None or spec.loader is None:
+        fail('cannot import ntime candidate predicate')
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    try:
+        config = helper.load_config(root)
+        helper.source_check(root, config)
+        helper.review_check(root, config)
+    except (OSError, ValueError, helper.CandidateError) as error:
+        fail('ntime candidate is not qualified: ' + str(error))
+    return helper
+
+
+def validate_ntime_receipt_boundary(receipt, manifest, manifest_digest):
+    """A software receipt must never acquire any historical launch authority."""
+    artifacts = manifest.get('artifacts') if isinstance(manifest, dict) else None
+    if (not isinstance(artifacts, list) or len(artifacts) != 4
+            or not all(isinstance(row, dict) for row in artifacts)
+            or tuple((row.get('package'), row.get('binary')) for row in artifacts) != PRIVATE_LAUNCH_ARTIFACTS):
+        fail('ntime final receipt requires exactly node/wallet/walletd/private-spend')
+    expected = {
+        'software_version': '0.11.5',
+        'status': 'PASS_SOFTWARE_CANDIDATE_ARTIFACTS_AND_AFFECTED_LIFECYCLE',
+        'final_artifact_scope': NTIME_SCOPE,
+        'artifact_manifest_sha256': manifest_digest,
+        'target_triple': manifest['target_triple'],
+        'actual_new_binary_proof_verification': True,
+        'affected_lifecycle_verified': True,
+        **{field: False for field in NTIME_FALSE_BOUNDARIES},
+    }
+    if (not isinstance(receipt, dict)
+            or not all(type(receipt.get(key)) is type(value) and receipt[key] == value
+                       for key, value in expected.items())):
+        fail('ntime final receipt execution, identity or authority boundary differs')
+    if any(field in receipt and receipt[field] is not False
+           for field in NTIME_ADDITIONAL_FALSE_BOUNDARIES):
+        fail('ntime final receipt adds a contradictory authority claim')
+    for field in ('candidate_binding_sha256', 'source_inventory_sha256',
+                  'artifact_manifest_sha256'):
+        if not isinstance(receipt.get(field), str) or not re.fullmatch('[0-9a-f]{64}', receipt[field]):
+            fail('ntime final receipt digest malformed: ' + field)
+    expected_artifacts = {row['binary']: row['sha256'] for row in artifacts}
+    if (set(expected_artifacts) != {name for _, name in PRIVATE_LAUNCH_ARTIFACTS}
+            or receipt.get('artifact_sha256') != expected_artifacts
+            or not all(isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value)
+                       for value in expected_artifacts.values())):
+        fail('ntime final receipt artifact set differs')
+
+
+def ntime_execution_receipt(raw: str) -> dict:
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                fail('ntime execution returned duplicate receipt key: ' + key)
+            result[key] = value
+        return result
+    try:
+        receipt = json.loads(raw, object_pairs_hook=pairs,
+                             parse_constant=lambda value: fail('non-finite ntime receipt value'))
+    except (ValueError, TypeError) as error:
+        fail('ntime execution returned malformed receipt: ' + str(error))
+    if not isinstance(receipt, dict):
+        fail('ntime execution must return one receipt object')
+    return receipt
+
+def combined_helper(root: Path):
+    """Explicit source-selected candidate path; never a production fallback."""
+    import importlib.util
+    path = root / 'scripts/check_combined_upgrade_candidate.py'
+    if not path.is_file() or path.is_symlink():
+        fail('combined candidate checker missing or linked')
+    spec = importlib.util.spec_from_file_location('_combined_candidate_predicate', path)
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    try:
+        config = helper.load_config(root)
+        helper.source_check(root, config)
+        helper.review_check(root, config)
+    except (OSError, ValueError, helper.CandidateError) as error:
+        fail('combined candidate is not qualified: ' + str(error))
+    return helper
+
+
+def v0113_helper(root: Path):
+    """Authenticate the distinct pre-mainnet adapter before any execution."""
+    import importlib.util
+    for name, expected in V0113_AUTHORITY_SHA256.items():
+        path = root / name
+        if not path.is_file() or path.is_symlink() or sha256_file(path) != expected:
+            fail('v0.11.3 reviewed authority changed: ' + name)
+    path = root / 'scripts/check_v0113_release_successor.py'
+    spec = importlib.util.spec_from_file_location('_v0113_premainnet_final_predicate', path)
+    if spec is None or spec.loader is None:
+        fail('cannot import reviewed v0.11.3 successor predicate')
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    return helper
+
+
+def sync_import_helper(root: Path):
+    """Authenticate the additive source adapter before executing its predicates."""
+    import importlib.util
+    for name, expected in SYNC_IMPORT_AUTHORITY_SHA256.items():
+        if not (root / name).is_file() or sha256_file(root / name) != expected:
+            fail('sync/import reviewed authority changed: ' + name)
+    path = root / 'scripts/check_v011_sync_import_successor.py'
+    spec = importlib.util.spec_from_file_location('_v011_sync_import_final_predicate', path)
+    if spec is None or spec.loader is None:
+        fail('cannot import reviewed sync/import successor predicate')
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    return helper
 
 
 def sha256_file(file: Path) -> str:
     return hashlib.sha256(file.read_bytes()).hexdigest()
+
+
+V012_CONTROLS = (
+    "scripts/v012_maintenance.py", "scripts/v012_reward.py", "scripts/v012_blake3.py",
+    "scripts/maintenance/digest/Cargo.toml", "scripts/maintenance/digest/Cargo.lock",
+    "scripts/maintenance/digest/src/main.rs",
+    "scripts/v012_authorization.py", "config/mainnet/0.12/production-registry.json",
+    "scripts/check_v012_scope.py", "scripts/check_v012_inherited.py",
+    "scripts/check_release_crypto_profile.py", "scripts/security-audit.sh",
+    "scripts/check_private_spend_launch_authorization.py", "scripts/check_v012_release.py",
+    "scripts/release_artifact_manifest.py", "protocol/versioning/src/lib.rs",
+    "config/mainnet/0.12/release-candidate.json", "config/mainnet/0.12/smzl-build-inputs.sha256",
+    "config/mainnet/0.12/smzl.json", "config/mainnet/0.12/smzl.pins.json",
+)
+
+
+def v012_selected(root: Path) -> bool:
+    # Match the public authorizer even if one of its selection inputs is missing.
+    product = root / "protocol/versioning/src/lib.rs"
+    return ((root / "config/mainnet/0.12").exists()
+            or (root / "scripts/check_v012_release.py").exists()
+            or (product.is_file() and 'RELEASE_VERSION: &str = "0.12.' in product.read_text()))
+
+
+def v012_snapshot(root: Path, path: Path, manifest: dict) -> tuple:
+    relative = path.relative_to(root)
+    if relative.as_posix() not in (
+        "target/release/hegemon-release-artifacts.json",
+        "target/x86_64-apple-darwin/release/hegemon-release-artifacts.json",
+    ):
+        fail("v0.12 requires the standard native artifact manifest")
+    controls = []
+    for name in V012_CONTROLS:
+        file = root / name
+        if file.is_symlink() or not file.is_file() or file.resolve() != file:
+            fail("v0.12 missing or linked release control: " + name)
+        controls.append((name, sha256_file(file)))
+    # Reuse the full manifest verifier, including checkout and native format checks,
+    # before running any product and when rechecking the evidence.
+    command = [sys.executable, "-I", "-B", str(root / "scripts/release_artifact_manifest.py"),
+               "verify", "--manifest", relative.as_posix()]
+    suffix = ".exe" if "windows" in manifest["target_triple"] else ""
+    for package, binary in PRIVATE_LAUNCH_ARTIFACTS:
+        expected = (relative.parent / (binary + suffix)).as_posix()
+        command.extend(["--expect", f"{package}:{binary}:{expected}"])
+    result = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=600)
+    if result.returncode or result.stderr or json.loads(result.stdout) != manifest:
+        fail("v0.12 manifest verification failed: " + result.stderr.strip())
+    return tuple(controls)
 
 
 def private_launch_snapshot(root: Path, manifest_path: Path) -> tuple:
@@ -323,11 +521,44 @@ def private_launch_snapshot(root: Path, manifest_path: Path) -> tuple:
         binary_paths.append(binary)
     if len(set(binary_paths)) != 4:
         fail("private launch artifact paths must be distinct")
+    if v012_selected(root):
+        authority = v012_snapshot(root, manifest_path, manifest)
+        return manifest, hashlib.sha256(manifest_bytes).hexdigest(), tuple(binary_paths), authority
+    if (root / NTIME_CONFIG).is_file():
+        helper = ntime_helper(root)
+        config = helper.load_config(root)
+        authority = tuple((str(file), sha256_file(file)) for file in (
+            root / NTIME_CONFIG, root / NTIME_CHECKER,
+            root / 'scripts/check_release_crypto_profile.py',
+            root / 'scripts/security-audit.sh',
+            root / config['independent_review']['path']))
+        return manifest, hashlib.sha256(manifest_bytes).hexdigest(), tuple(binary_paths), authority
+    if (root / COMBINED_CONFIG).is_file():
+        helper = combined_helper(root)
+        config = helper.load_config(root)
+        authority = tuple((str(file), sha256_file(file)) for file in (
+            root / COMBINED_CONFIG, root / 'scripts/check_combined_upgrade_candidate.py',
+            root / 'scripts/check_release_crypto_profile.py',
+            root / config['independent_review']['path']))
+        return manifest, hashlib.sha256(manifest_bytes).hexdigest(), tuple(binary_paths), authority
+    v0113 = (root / 'config/v0113-release-successor.json').is_file()
+    if v0113:
+        v0113_helper(root)
     if (root / "config/v011-release-successor.json").is_file():
         for name, expected in V011_AUTHORITY_SHA256.items():
+            if v0113 and name == 'scripts/security-audit.sh':
+                expected = V0113_AUTHORITY_SHA256[name]
             if not (root / name).is_file() or sha256_file(root / name) != expected:
                 fail("v0.11 reviewed authority changed: " + name)
     authority_files = [root / "scripts/check_release_crypto_profile.py", *(root / name for name in V011_AUTHORITY_SHA256)] if (root / "config/v011-release-successor.json").is_file() else []
+    if (root / 'config/v011-sync-import-successor-20261106.json').is_file():
+        sync_import_helper(root)
+        authority_files.extend(root / name for name in SYNC_IMPORT_AUTHORITY_SHA256)
+    if v0113:
+        authority_files.extend(root / name for name in V0113_AUTHORITY_SHA256)
+        helper = v0113_helper(root)
+        helper.validate_review(root)
+        authority_files.append(root / helper.SOURCE_REVIEW_PATH)
     authority = tuple((str(file), sha256_file(file)) for file in (*authority_files,
         root / "scripts/check_private_spend_launch_authorization.py",
         root / "scripts/private_spend_launch_authorized_registry.json",
@@ -354,7 +585,6 @@ def validate_v011_current_successor_receipt(receipt, manifest, manifest_digest, 
         'runtime_files_compared':598, 'new_version':CURRENT_NEW_VERSION,
         'artifact_manifest_sha256':manifest_digest,
         'cargo_lock_sha256':config['reviewed_runtime_deltas']['Cargo.lock']['after_sha256'],
-        'source_relation_digest':config['source_relation_digest'],
         'network_manifest_sha256':config['current_network_manifest_sha256'],
         'current_binary_backend_artifacts_verified':True,
         'actual_new_binary_proof_verification':True,
@@ -413,8 +643,7 @@ def validate_v011_current_successor_receipt(receipt, manifest, manifest_digest, 
     spec.loader.exec_module(helper)
     try:
         helper.validate_current_binary_proofs(receipt.get('current_binary_proof_verification'),
-            artifacts['hegemon-node'], manifest_digest, identity['relation_digest'],
-            config['source_relation_digest'], helper.CURRENT_FIXTURE_SHA256)
+            artifacts['hegemon-node'], manifest_digest, identity['relation_digest'], helper.CURRENT_FIXTURE_SHA256)
     except (ValueError, KeyError, TypeError, helper.SuccessorError) as error:
         fail('current successor final-node proof checks rejected: '+str(error))
     return identity
@@ -457,7 +686,40 @@ def validate_v011_successor_receipt(receipt, manifest, manifest_digest, registry
     return identity
 
 
+def validate_v011_sync_import_successor_receipt(receipt, manifest, manifest_digest, registry):
+    helper = sync_import_helper(SOURCE_ROOT)
+    try:
+        projected = helper.project_parent_receipt(receipt, SOURCE_ROOT)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+        fail('sync/import final source attribution rejected: ' + str(error))
+    # The adapter validates the new source scope before changing only source
+    # fields on a detached object. This unchanged predicate still checks every
+    # artifact, proof, negative control, H0, network and no-authority boundary.
+    return validate_v011_current_successor_receipt(projected, manifest, manifest_digest, registry)
+
+
 def validate_private_launch_receipt(receipt: object, manifest: dict, manifest_digest: str, registry: dict) -> dict:
+    if isinstance(receipt, dict) and receipt.get('final_artifact_scope') == NTIME_SCOPE:
+        validate_ntime_receipt_boundary(receipt, manifest, manifest_digest)
+        helper = ntime_helper(SOURCE_ROOT)
+        try:
+            return helper.validate_final_receipt(receipt, manifest, manifest_digest, SOURCE_ROOT)
+        except (OSError, ValueError, helper.CandidateError) as error:
+            fail('ntime candidate final receipt rejected: ' + str(error))
+    if isinstance(receipt, dict) and receipt.get('final_artifact_scope') == COMBINED_SCOPE:
+        helper = combined_helper(SOURCE_ROOT)
+        try:
+            return helper.validate_final_receipt(receipt, manifest, manifest_digest, SOURCE_ROOT)
+        except (OSError, ValueError, helper.CandidateError) as error:
+            fail('combined candidate final receipt rejected: ' + str(error))
+    if isinstance(receipt, dict) and receipt.get('final_artifact_scope') == V0113_SCOPE:
+        helper = v0113_helper(SOURCE_ROOT)
+        try:
+            return helper.validate_final_receipt(receipt, manifest, manifest_digest, registry, SOURCE_ROOT)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+            fail('v0.11.3 final source/backend/H0 attribution rejected: ' + str(error))
+    if isinstance(receipt,dict) and receipt.get('final_artifact_scope') == SYNC_IMPORT_SCOPE:
+        return validate_v011_sync_import_successor_receipt(receipt, manifest, manifest_digest, registry)
     if isinstance(receipt,dict) and receipt.get("final_artifact_scope") == "exact_current_source_current_binary_backend_and_h0":
         return validate_v011_current_successor_receipt(receipt, manifest, manifest_digest, registry)
     if isinstance(receipt,dict) and receipt.get("final_artifact_scope") == "version_and_exact_platform_shutdown_successor_public_proof_replay":
@@ -503,29 +765,122 @@ def private_launch_profile(root: Path, manifest_path: Path) -> dict:
         manifest_path.relative_to(root)
     except ValueError:
         fail("private launch manifest escapes source root")
+    v012 = v012_selected(root)
     before = private_launch_snapshot(root, manifest_path)
     manifest, manifest_digest, binaries, _ = before
     for item, binary in zip(manifest["artifacts"], binaries, strict=True):
         validate_binary_profile_markers(binary, item["binary"])
         if run_profile(binary, item["binary"], allow_unapproved_profile=True) is not None:
             fail("private launch requires every legacy profile to refuse exactly")
-    command = [sys.executable, "-I", "-B", str(root / "scripts/check_private_spend_launch_authorization.py"),
-               "--require-authorized", "--artifact-manifest", manifest_path.relative_to(root).as_posix()]
-    completed = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=1300 if (root / "config/v011-release-successor.json").is_file() else 180)
+    if v012 != v012_selected(root):
+        fail("release selection changed during validation")
+    if v012:
+        command = [sys.executable, "-I", "-B",
+                   str(root / "scripts/check_private_spend_launch_authorization.py"),
+                   "--require-authorized", "--artifact-manifest", manifest_path.relative_to(root).as_posix()]
+        completed = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=1300)
+        if not v012_selected(root) or private_launch_snapshot(root, manifest_path) != before:
+            fail("v0.12 manifest, artifacts or authority changed during validation")
+        if completed.returncode or completed.stderr:
+            fail("v0.12 private launch authorization failed: "
+                 + (completed.stderr.strip() or str(completed.returncode)))
+        # Do not trust the child's exit status, exported booleans or legacy scope.
+        # Reconstruct the only allowed result against this checkout and manifest.
+        try:
+            value = json.loads(completed.stdout)
+            if not isinstance(value, dict) or value.get("schema") not in (
+                    "hegemon.smzl.authorization.v1", "hegemon.smzl.maintenance-authorization.v1"):
+                fail("v0.12 requires a reviewed production receipt verifier and exact receipt")
+            import types
+            checker = types.ModuleType("_smzl_release")
+            checker.__file__ = str(root / "scripts/check_v012_release.py")
+            exec(compile(Path(checker.__file__).read_bytes(), checker.__file__, "exec"), checker.__dict__)
+            expected = checker.authorize(["--require-authorized", "--artifact-manifest", command[-1]])
+            gate = checker.load_module("v012_authorization")
+            if (gate.encode(gate.parse(completed.stdout.encode())) != gate.encode(expected)
+                    or expected["artifact_manifest_sha256"] != manifest_digest
+                    or private_launch_snapshot(root, manifest_path) != before):
+                fail("v0.12 authorization receipt or native products changed")
+            return checker.checked_profile(expected)
+        except (ValueError, TypeError, KeyError, OSError, AttributeError, NameError, RuntimeError) as exc:
+            fail("v0.12 reviewed production receipt verifier rejected evidence: " + str(exc))
+    ntime_selected = (root / NTIME_CONFIG).is_file()
+    if ntime_selected:
+        ntime_helper(root)
+        command = [sys.executable, '-I', '-B', str(root / NTIME_CHECKER),
+                   '--require-authorized', '--artifact-manifest', manifest_path.relative_to(root).as_posix(),
+                   '--require-final-artifact']
+    elif (root / COMBINED_CONFIG).is_file():
+        combined_helper(root)
+        command = [sys.executable, '-I', '-B', str(root / 'scripts/check_combined_upgrade_candidate.py'),
+                   '--require-authorized', '--artifact-manifest', manifest_path.relative_to(root).as_posix(),
+                   '--require-final-artifact']
+    else:
+        command = [sys.executable, "-I", "-B", str(root / "scripts/check_private_spend_launch_authorization.py"),
+                   "--require-authorized", "--artifact-manifest", manifest_path.relative_to(root).as_posix()]
+        if (root / 'config/v011-sync-import-successor-20261106.json').is_file():
+            sync_import_helper(root)
+            command = [sys.executable, '-I', '-B', str(root / 'scripts/check_v011_sync_import_successor.py'),
+                       '--require-authorized', '--artifact-manifest', manifest_path.relative_to(root).as_posix(),
+                       '--require-final-artifact']
+        if (root / 'config/v0113-release-successor.json').is_file():
+            v0113_helper(root)
+            command = [sys.executable, '-I', '-B', str(root / 'scripts/check_v0113_release_successor.py'),
+                       '--require-authorized', '--artifact-manifest', manifest_path.relative_to(root).as_posix(),
+                       '--require-final-artifact']
+    completed = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=44400 if ntime_selected or (root / COMBINED_CONFIG).is_file() else (1300 if (root / "config/v011-release-successor.json").is_file() else 180))
     if completed.returncode != 0 or completed.stderr:
         fail("private launch source authorization failed: " + (completed.stderr.strip() or str(completed.returncode)))
     lines = completed.stdout.splitlines()
-    receipt = json.loads(completed.stdout)
-    if len(lines) != 1 and receipt.get("final_artifact_scope") not in ("version_and_exact_platform_shutdown_successor_public_proof_replay", "exact_current_source_current_binary_backend_and_h0"):
+    receipt = ntime_execution_receipt(completed.stdout) if ntime_selected else json.loads(completed.stdout)
+    if ntime_selected and receipt.get('final_artifact_scope') != NTIME_SCOPE:
+        fail('ntime execution returned another source scope; historical fallback is forbidden')
+    if len(lines) != 1 and receipt.get("final_artifact_scope") not in ("version_and_exact_platform_shutdown_successor_public_proof_replay", "exact_current_source_current_binary_backend_and_h0", SYNC_IMPORT_SCOPE, V0113_SCOPE, COMBINED_SCOPE, NTIME_SCOPE):
         fail("private launch source authorization must return one JSON receipt")
     registry = json.loads((root / "scripts/private_spend_launch_authorized_registry.json").read_text())
     identity = validate_private_launch_receipt(receipt, manifest, manifest_digest, registry)
     if private_launch_snapshot(root, manifest_path) != before:
         fail("private launch manifest, artifacts or authority changed during validation")
-    if receipt.get("final_artifact_scope") == "exact_current_source_current_binary_backend_and_h0":
-        return {"passed":True, "mode":"executed-exact-source-backend-h0",
+    if receipt.get('final_artifact_scope') == NTIME_SCOPE:
+        return {'passed': True, 'mode': 'executed-ntime-rolling-software-candidate',
+                'authorization_scope': NTIME_SCOPE,
+                'software_version': '0.11.5',
+                'target_triple': manifest['target_triple'], 'production_authority': False,
+                'private_spend_launch_authority': False, 'current_network_G8_qualified': False,
+                'cryptographic_security_approved': False,
+                **{field: False for field in NTIME_FALSE_BOUNDARIES},
+                'identity': identity, 'artifact_manifest_sha256': manifest_digest,
+                'artifact_sha256': receipt['artifact_sha256'],
+                'actual_new_binary_proof_verification': True,
+                'affected_lifecycle_verified': True, 'fresh_ntime_lifecycle_verified': True,
+                'candidate_binding_sha256': receipt['candidate_binding_sha256'],
+                'source_inventory_sha256': receipt['source_inventory_sha256']}
+    if receipt.get('final_artifact_scope') == COMBINED_SCOPE:
+        return {'passed': True, 'mode': 'executed-combined-upgrade-software-candidate',
+                'target_triple': manifest['target_triple'], 'production_authority': False,
+                'private_spend_launch_authority': False, 'current_network_G8_qualified': False,
+                'public_cutover_authorized': False, 'mainnet_authorized': False,
+                'activation_authorized': False, 'physical_asic_qualified': False,
+                'identity': identity, 'artifact_manifest_sha256': manifest_digest,
+                'actual_new_binary_proof_verification': True,
+                'affected_lifecycle_verified': True,
+                'candidate_binding_sha256': receipt['candidate_binding_sha256']}
+    if receipt.get('final_artifact_scope') == V0113_SCOPE:
+        return {'passed': True, 'mode': 'executed-exact-v0113-premainnet-source-backend-h0',
+            'target_triple': manifest['target_triple'], 'production_authority': False,
+            'authorization_scope': 'exact-v0113-premainnet-source-current-binary-backend-and-h0-only',
+            'private_spend_launch_authority': False, 'current_network_G8_qualified': False,
+            'fresh_network_lifecycle_verified': False, 'state_admission_verified': False,
+            'public_cutover_authorized': False, 'identity': identity,
+            'artifact_manifest_sha256': manifest_digest,
+            'actual_new_binary_proof_verification': True,
+            'historical_G8_reused': True, 'predecessor_lifecycle_reexecuted': False,
+            'independent_source_review': receipt['independent_source_review']}
+    if receipt.get("final_artifact_scope") in ("exact_current_source_current_binary_backend_and_h0", SYNC_IMPORT_SCOPE):
+        sync_import = receipt.get('final_artifact_scope') == SYNC_IMPORT_SCOPE
+        return {"passed":True, "mode":"executed-exact-sync-import-source-backend-h0" if sync_import else "executed-exact-source-backend-h0",
             "target_triple":manifest["target_triple"], "production_authority":False,
-            "authorization_scope":"exact-current-source-current-binary-backend-and-h0-only",
+            "authorization_scope":"exact-sync-import-source-current-binary-backend-and-h0-only" if sync_import else "exact-current-source-current-binary-backend-and-h0-only",
             "private_spend_launch_authority":False, "current_network_G8_qualified":False,
             "fresh_network_lifecycle_verified":False, "state_admission_verified":False,
             "public_cutover_authorized":False, "identity":identity,
@@ -539,6 +894,12 @@ def private_launch_profile(root: Path, manifest_path: Path) -> dict:
             "receipt_mode": receipt.get("final_artifact_scope", "full_current86_composite_lifecycle"),
             "actual_new_binary_proof_verification": receipt.get("actual_new_binary_proof_verification", False),
             "predecessor_lifecycle_reexecuted": receipt.get("predecessor_lifecycle_reexecuted", True)}
+
+
+def require_launch(result):
+    if (result.get("private_spend_launch_authority") is not True
+            or result.get("receipt", {}).get("schema") != "hegemon.smzl.authorization.v1"):
+        fail("maintenance distribution does not authorize private launch")
 
 
 def main() -> None:
@@ -562,13 +923,19 @@ def main() -> None:
         "--private-spend-launch", action="store_true",
         help="require exact current86 source-owned final-artifact authorization and closed legacy profiles",
     )
+    parser.add_argument("--smzl-distribution", action="store_true",
+                        help="replay a reviewed v0.12 native release or maintenance decision")
     args = parser.parse_args()
     root = args.root.resolve()
-    if args.private_spend_launch:
+    if args.smzl_distribution and (args.private_spend_launch or root != SOURCE_ROOT or not v012_selected(root)):
+        fail("SMZL distribution requires the local release checkout and an unambiguous scope")
+    if args.private_spend_launch or (root == SOURCE_ROOT and v012_selected(root)):
         if args.allow_unapproved_profile:
             fail("private launch cannot use review-only unapproved-profile mode")
         try:
             result = private_launch_profile(root, args.manifest)
+            if args.private_spend_launch and v012_selected(root):
+                require_launch(result)
         except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired) as error:
             fail("private launch attestation failed: " + str(error))
         print(json.dumps(result, sort_keys=True))
