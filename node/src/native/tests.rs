@@ -1,6 +1,12 @@
 use super::node_impl::load_native_sync_response_prefix_with;
 use super::node_impl::validate_poseidon2_v8_replay_window;
 use super::*;
+#[path = "fork_recovery_qualification_tests.rs"]
+mod fork_recovery_qualification_tests;
+#[path = "mining_recovery_qualification_tests.rs"]
+mod mining_recovery_qualification_tests;
+#[path = "sync_liveness_tests.rs"]
+mod sync_liveness_tests;
 use protocol_shielded_pool::types::{
     ReceiptRootMetadata, ReceiptRootProofPayload, TxValidityReceipt,
 };
@@ -2399,6 +2405,8 @@ struct LeanRpcAdmissionVectorFile {
     policy_cases: Vec<LeanRpcPolicyCase>,
     method_gate_cases: Vec<LeanRpcMethodGateCase>,
     method_list_cases: Vec<LeanRpcMethodListCase>,
+    resource_cases: Vec<LeanRpcResourceCase>,
+    ownership_cases: Vec<super::public_rpc_formal_tests::LeanRpcOwnershipCase>,
     timestamp_range_cases: Vec<LeanRpcTimestampRangeCase>,
     byte_parse_cases: Vec<LeanRpcByteParseCase>,
     batch_cases: Vec<LeanRpcBatchCase>,
@@ -2421,6 +2429,7 @@ struct LeanRpcPolicyCase {
 struct LeanRpcMethodGateCase {
     name: String,
     policy: String,
+    feature_enabled: bool,
     method: String,
     is_unsafe_method: bool,
     expected_valid: bool,
@@ -2432,7 +2441,22 @@ struct LeanRpcMethodGateCase {
 struct LeanRpcMethodListCase {
     name: String,
     policy: String,
-    expected_unsafe_methods_visible: bool,
+    method: String,
+    feature_enabled: bool,
+    available: bool,
+    expected_registered: bool,
+    expected_visible: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LeanRpcResourceCase {
+    kind: String,
+    first: usize,
+    second: usize,
+    flag: bool,
+    expected_count: Option<usize>,
+    expected_bool: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2985,6 +3009,7 @@ fn historical_consensus_tx_from_action_for_deep_tests(
 fn mining_test_work(pow_bits: u32) -> NativeWork {
     let da = test_native_da_metadata(&[]);
     NativeWork {
+        mining_version: consensus_light_client::BITCOIN80_VERSION,
         height: 1,
         parent_hash: [0u8; 32],
         pre_hash: [0u8; 32],
@@ -3057,12 +3082,14 @@ fn submit_action_returns_exact_rejection_response() {
         rpc_methods: "unsafe".to_string(),
         rpc_external: false,
         rpc_cors: None,
+        public_rpc_limits: Default::default(),
         seeds: Vec::new(),
         max_peers: 0,
         mine: false,
         mine_threads: 1,
         bootstrap_mining_authoring: false,
         miner_address: None,
+        solo_payout_schedule: None,
         pow_bits: 0x207f_ffff,
     };
     let node = NativeNode::open(config).expect("node");
@@ -3093,12 +3120,14 @@ fn submit_action_rejects_invalid_shielded_transfer_before_persistence() {
         rpc_methods: "unsafe".to_string(),
         rpc_external: false,
         rpc_cors: None,
+        public_rpc_limits: Default::default(),
         seeds: Vec::new(),
         max_peers: 0,
         mine: false,
         mine_threads: 1,
         bootstrap_mining_authoring: false,
         miner_address: None,
+        solo_payout_schedule: None,
         pow_bits: test_pow_bits,
     };
     let node = NativeNode::open(config).expect("node");
@@ -3902,6 +3931,294 @@ fn canonical_commits_wait_for_the_epoch_then_revalidate_without_deadlock() {
             .is_none(),
         "the quarantined test-only row must be removed durably"
     );
+}
+
+// Deterministic single-thread interleavings at the real writer boundaries.
+thread_local! {
+    static DURING_STORED_REPLAY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static AFTER_CANONICAL_UNLOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    // Armed for a specific committed hash and consumed only at the poison store.
+    static V8_READBACK_FAULT: std::cell::Cell<Option<[u8; 32]>> =
+        const { std::cell::Cell::new(None) };
+    static CHANGE_GENERATION_ON_READBACK: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn observe_stored_replay() {
+    let hook = DURING_STORED_REPLAY.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+pub(super) fn inject_v8_readback_fault(
+    node: &NativeNode,
+    store: &poseidon2_v8_state::Poseidon2V8StateStore,
+) {
+    let Some(hash) = V8_READBACK_FAULT.with(|slot| slot.get()) else {
+        return;
+    };
+    // Confirm both parts of the real shared transaction before removing
+    // just the disposable V8 tip. Let the normal readback detect its loss.
+    node.ensure_native_storage_healthy().unwrap();
+    let tip = store.tip().unwrap();
+    assert_eq!(tip.block_hash(), hash);
+    assert_eq!(node.hash_by_height(tip.height()).unwrap(), Some(hash));
+    assert!(node
+        .poseidon2_v8_tree
+        .remove(b"canonical_tip_v1")
+        .unwrap()
+        .is_some());
+}
+
+pub(super) fn check_poison_before_unlock(node: &NativeNode) {
+    if V8_READBACK_FAULT.with(|slot| slot.take().is_some())
+        || AFTER_CANONICAL_UNLOCK.with(|slot| slot.borrow().is_some())
+    {
+        assert!(node.native_storage_poisoned.load(Ordering::Acquire));
+        assert!(node.block_publication.try_read().is_none());
+        assert!(node.block_store_persistence_lock.try_lock().is_none());
+        assert!(node.pending_action_persistence_lock.try_lock().is_none());
+    }
+}
+
+pub(super) fn observe_canonical_unlock() {
+    let hook = AFTER_CANONICAL_UNLOCK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+pub(super) fn inject_generation_change_on_readback() -> bool {
+    CHANGE_GENERATION_ON_READBACK.with(|flag| flag.replace(false))
+}
+
+fn publication_chunk_request(node: &Arc<NativeNode>, hash: &[u8; 32]) -> Value {
+    dispatch_rpc_request(
+        node,
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "chain_getBlockActionsChunk",
+            "params": [hex32(hash), 0],
+        }),
+    )
+}
+
+#[test]
+fn canonical_publication_failure_poisoned_at_first_unlock() {
+    let mut exposed = Vec::new();
+    for writer in ["mined", "announced", "stored", "suffix"] {
+        for change_generation in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let bits = 0x207f_ffff;
+            let node = NativeNode::open(test_config(tmp.path(), bits, "unsafe", false)).unwrap();
+            let genesis = node.best_meta();
+            let work = node.prepare_work().unwrap();
+            let seal = mine_native_round(work.clone(), 0).unwrap();
+            let block = mined_empty_child(&genesis, 1, bits, 1);
+            let hash = if writer == "mined" {
+                seal.work_hash
+            } else {
+                block.hash
+            };
+            if writer == "stored" {
+                node.validate_and_persist_noncanonical_sync_batch(
+                    genesis.hash,
+                    std::slice::from_ref(&block),
+                )
+                .unwrap();
+            }
+            node.fail_next_canonical_readback
+                .store(!change_generation, Ordering::Release);
+            CHANGE_GENERATION_ON_READBACK.with(|flag| flag.set(change_generation));
+            let waiter = Arc::clone(&node);
+            let observed = std::rc::Rc::new(std::cell::Cell::new(None));
+            let result = std::rc::Rc::clone(&observed);
+            AFTER_CANONICAL_UNLOCK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    assert!(waiter.block_publication.try_write().is_some());
+                    assert!(waiter.block_store_persistence_lock.try_lock().is_some());
+                    assert!(waiter.pending_action_persistence_lock.try_lock().is_some());
+                    assert_eq!(waiter.best_meta().hash, hash);
+                    let response = publication_chunk_request(&waiter, &hash);
+                    result.set(Some((
+                        waiter.native_storage_poisoned.load(Ordering::Acquire),
+                        response.get("result").is_none(),
+                        response["error"]["message"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("fail-stop")),
+                    )));
+                }));
+            });
+            let error = match writer {
+                "mined" => node.import_mined_block(&work, seal).unwrap_err(),
+                "announced" => node.import_announced_block(block).unwrap_err(),
+                "stored" => node
+                    .reorganize_stored_chain_to_best(hash, 1)
+                    .unwrap_err()
+                    .into(),
+                "suffix" => node.commit_sync_tip_extension_batch(&[block]).unwrap_err(),
+                _ => unreachable!(),
+            };
+            let fault = if change_generation {
+                "state changed"
+            } else {
+                "readback"
+            };
+            assert!(error.to_string().contains(fault), "{writer}: {error:#}");
+            let at_unlock = observed.take().expect("writer reached the unlock boundary");
+            if at_unlock != (true, true, true) {
+                exposed.push((writer, fault, at_unlock));
+            }
+            assert!(node.ensure_native_storage_healthy().is_err());
+        }
+    }
+    assert!(
+        exposed.is_empty(),
+        "unprotected unlocks (poisoned, no result, fail-stop): {exposed:?}"
+    );
+}
+
+fn assert_v8_readback_failure_poisoned_before_unlock(mined: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let bits = 0x207f_ffff;
+    let genesis = genesis_meta(bits).unwrap();
+    let binding = test_poseidon2_v8_binding_for_genesis(genesis.hash);
+    let _binding = poseidon2_v8_verifier::install_poseidon2_v8_test_binding(binding);
+    let node = NativeNode::open(test_config(tmp.path(), bits, "safe", false)).unwrap();
+    let (hash, error, context) = if mined {
+        let work = node.prepare_work().unwrap();
+        let seal = mine_native_round(work.clone(), 0).unwrap();
+        let hash = seal.work_hash;
+        V8_READBACK_FAULT.with(|slot| slot.set(Some(hash)));
+        (
+            hash,
+            node.import_mined_block(&work, seal).unwrap_err(),
+            "native V8 mined commit readback failed",
+        )
+    } else {
+        let child = mined_empty_child(&genesis, 1, bits, 1);
+        V8_READBACK_FAULT.with(|slot| slot.set(Some(child.hash)));
+        (
+            child.hash,
+            node.commit_sync_tip_extension_batch(&[child]).unwrap_err(),
+            "native V8 reorg commit readback failed",
+        )
+    };
+    assert_eq!(
+        error.to_string(),
+        format!("{context}: missing V8 stablecoin canonical tip")
+    );
+    assert!(V8_READBACK_FAULT.with(|slot| slot.get().is_none()));
+    assert!(node.block_publication.try_write().is_some());
+    assert!(node.block_store_persistence_lock.try_lock().is_some());
+    assert!(node.pending_action_persistence_lock.try_lock().is_some());
+
+    // These exits precede the outer flush and RAM publication. Neither the
+    // old in-memory head nor the newly written height may serve a chunk.
+    assert_eq!(node.best_meta().hash, genesis.hash);
+    assert_eq!(node.hash_by_height(1).unwrap(), Some(hash));
+    for requested in [genesis.hash, hash] {
+        let response = publication_chunk_request(&node, &requested);
+        assert!(response.get("result").is_none(), "{response}");
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("fail-stop poisoned")),
+            "{response}"
+        );
+    }
+}
+
+#[test]
+fn v8_mined_readback_failure_poisoned_before_unlock() {
+    assert_v8_readback_failure_poisoned_before_unlock(true);
+}
+
+#[test]
+fn v8_suffix_readback_failure_poisoned_before_unlock() {
+    assert_v8_readback_failure_poisoned_before_unlock(false);
+}
+
+#[test]
+fn canonical_publication_chunk_reads_during_side_branch_replay() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bits = 0x207f_ffff;
+    let node = NativeNode::open(test_config(tmp.path(), bits, "safe", false)).unwrap();
+    let common = vec![node.best_meta(), mine_empty_native_block(&node)];
+    let tip = mine_empty_native_block(&node);
+    let fork = mined_empty_child_for_chain_at(&common, bits, 17, tip.timestamp_ms + 1_000);
+    assert_ne!(fork.hash, tip.hash);
+
+    // Execute the real dispatcher while the validating writer still owns
+    // the long block-store epoch. It cannot make progress until we return.
+    let reader = Arc::clone(&node);
+    let hash = tip.hash;
+    DURING_STORED_REPLAY.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            assert!(reader.block_store_persistence_lock.try_lock().is_none());
+            let start = Instant::now();
+            let response = publication_chunk_request(&reader, &hash);
+            eprintln!("chunk during side-branch replay: {:?}", start.elapsed());
+            assert_eq!(response["result"]["block_hash"], hex32(&hash), "{response}");
+            assert_eq!(response["result"]["chunk"], "0x00");
+            assert!(reader.block_store_persistence_lock.try_lock().is_none());
+        }));
+    });
+    assert_eq!(
+        node.validate_and_persist_noncanonical_sync_batch(common[1].hash, &[fork])
+            .unwrap(),
+        1
+    );
+    assert!(DURING_STORED_REPLAY.with(|slot| slot.borrow().is_none()));
+    assert_eq!(node.best_meta(), tip);
+}
+
+#[test]
+fn canonical_publication_chunk_waits_are_bounded_and_fail_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let node = NativeNode::open(test_config(tmp.path(), 0x207f_ffff, "safe", false)).unwrap();
+    let block = mine_empty_native_block(&node);
+
+    // Hold the publication lock beyond each wait budget. No sleep, worker,
+    // network request or scheduling race is needed to force either outcome.
+    let mut writer = Some(node.block_publication.write());
+    let start = Instant::now();
+    let busy = publication_chunk_request(&node, &block.hash);
+    let initial = start.elapsed();
+    assert_eq!(busy["error"]["code"], -32058, "{busy}");
+    assert!(busy.get("result").is_none());
+    drop(writer.take());
+    let start = Instant::now();
+    let err = node
+        .canonical_action_body_chunk_with_recheck(block.hash, 0, || {
+            writer = Some(node.block_publication.write());
+        })
+        .unwrap_err();
+    let final_check = start.elapsed();
+    drop(writer.take());
+    assert!(err.is::<node_impl::NativeChunkPublicationBusy>(), "{err:#}");
+    eprintln!("held publication lock: initial={initial:?}, final={final_check:?}");
+    assert!(initial < Duration::from_secs(5) && final_check < Duration::from_secs(5));
+    assert_eq!(
+        publication_chunk_request(&node, &block.hash)["result"]["chunk"],
+        "0x00"
+    );
+
+    // Even if the requested hash remains canonical, a failed publication
+    // of its child invalidates a response already built for the parent.
+    let work = node.prepare_work().unwrap();
+    let seal = mine_native_round(work.clone(), 0).unwrap();
+    let err = node
+        .canonical_action_body_chunk_with_recheck(block.hash, 0, || {
+            node.fail_next_canonical_readback
+                .store(true, Ordering::Release);
+            node.import_mined_block(&work, seal).unwrap_err();
+        })
+        .unwrap_err();
+    assert_eq!(node.hash_by_height(block.height).unwrap(), Some(block.hash));
+    assert!(err.to_string().contains("fail-stop poisoned"), "{err:#}");
 }
 
 #[test]
@@ -5011,12 +5328,14 @@ fn side_branch_with_more_work_reorganizes_canonical_chain() {
         rpc_methods: "unsafe".to_string(),
         rpc_external: false,
         rpc_cors: None,
+        public_rpc_limits: Default::default(),
         seeds: Vec::new(),
         max_peers: 0,
         mine: false,
         mine_threads: 1,
         bootstrap_mining_authoring: false,
         miner_address: None,
+        solo_payout_schedule: None,
         pow_bits: test_pow_bits,
     };
     let node = NativeNode::open(config).expect("node");
@@ -9002,12 +9321,14 @@ fn manual_coinbase_action_submission_is_rejected() {
         rpc_methods: "unsafe".to_string(),
         rpc_external: false,
         rpc_cors: None,
+        public_rpc_limits: Default::default(),
         seeds: Vec::new(),
         max_peers: 0,
         mine: false,
         mine_threads: 1,
         bootstrap_mining_authoring: false,
         miner_address: None,
+        solo_payout_schedule: None,
         pow_bits: test_pow_bits,
     };
     let node = NativeNode::open(config).expect("node");
@@ -11537,6 +11858,7 @@ fn mined_work_rejects_height_overflow() {
     }
     let da = test_native_da_metadata(&[]);
     let work = NativeWork {
+        mining_version: consensus_light_client::BITCOIN80_VERSION,
         height: u64::MAX,
         parent_hash: best.hash,
         pre_hash: [0u8; 32],
@@ -11685,6 +12007,7 @@ fn announced_block_proof_authority_precedes_replay_and_payload_validation() {
         block.tx_count,
     );
     let work = NativeWork {
+        mining_version: consensus_light_client::BITCOIN80_VERSION,
         height: block.height,
         parent_hash: block.parent_hash,
         pre_hash: pre_header.pre_hash(),
@@ -11755,6 +12078,7 @@ fn announced_block_action_root_mismatch_precedes_payload_materialization() {
         block.tx_count,
     );
     let work = NativeWork {
+        mining_version: consensus_light_client::BITCOIN80_VERSION,
         height: block.height,
         parent_hash: block.parent_hash,
         pre_hash: pre_header.pre_hash(),
@@ -11845,6 +12169,104 @@ fn replay_rejects_counterfeit_message_commitment() {
         .replay_state_to_hash(block.hash)
         .expect_err("replay must reject counterfeit message commitment");
     assert!(err.to_string().contains("message_count_mismatch"));
+}
+
+fn wallet_rpc_config(flags: &[&str]) -> Result<NativeConfig> {
+    let cli = NativeCli::try_parse_from(
+        ["hegemon-node", "--dev", "--tmp"]
+            .into_iter()
+            .chain(flags.iter().copied()),
+    )?;
+    NativeConfig::from_cli(cli)
+}
+
+#[test]
+fn wallet_rpc_is_loopback_public_submit_with_separate_admission_caps() {
+    use public_admission::PublicAdmissionRejection;
+
+    let config = wallet_rpc_config(&["--wallet-rpc", "--rpc-port=19888"]).unwrap();
+    assert!(config.public_rpc_limits.wallet_rpc);
+    assert_eq!(config.rpc_addr, SocketAddr::from(([127, 0, 0, 1], 19888)));
+    assert!(!config.rpc_external && config.rpc_cors.is_none());
+    let policy = rpc_method_policy(&config.rpc_methods, config.rpc_external).unwrap();
+    assert_eq!(policy, RpcMethodPolicy::PublicSubmit);
+    let mut expected = native_rpc_methods(RpcMethodPolicy::Safe);
+    expected.push("hegemon_submitAction");
+    expected.sort_unstable();
+    assert_eq!(native_rpc_methods(policy), expected);
+
+    assert_eq!(config.public_rpc_limits.request_concurrency, 4);
+    let admission = PublicRpcAdmission::new(config.public_rpc_limits).unwrap();
+    let ip = config.rpc_addr.ip();
+    for _ in 0..6000 {
+        admission.charge_request(ip).unwrap();
+    }
+    assert_eq!(
+        admission.charge_request(ip),
+        Err(PublicAdmissionRejection::RequestRate)
+    );
+    for _ in 0..6 {
+        admission.charge_submission(ip).unwrap();
+    }
+    assert_eq!(
+        admission.charge_submission(ip),
+        Err(PublicAdmissionRejection::ClientRate)
+    );
+    let _permit = admission.try_submit().unwrap();
+    assert!(matches!(
+        admission.try_submit(),
+        Err(PublicAdmissionRejection::SubmissionCapacity)
+    ));
+}
+
+#[test]
+fn wallet_rpc_honors_explicit_limits_and_preserves_ordinary_defaults() {
+    let default = wallet_rpc_config(&[]).unwrap();
+    assert!(!default.public_rpc_limits.wallet_rpc);
+    assert_eq!(default.rpc_methods, "safe");
+    assert_eq!(default.public_rpc_limits.requests_per_minute, 60);
+    let public = wallet_rpc_config(&["--rpc-methods=public-submit", "--rpc-external"]).unwrap();
+    assert!(!public.public_rpc_limits.wallet_rpc);
+    assert!(public.rpc_external);
+    assert_eq!(public.public_rpc_limits.requests_per_minute, 60);
+    for limit in [1, 60, 1000] {
+        let config = wallet_rpc_config(&[
+            &format!("--rpc-public-requests-per-minute={limit}"),
+            "--wallet-rpc",
+            "--rpc-public-submissions-per-minute=2",
+        ])
+        .unwrap();
+        assert_eq!(config.public_rpc_limits.requests_per_minute, limit);
+        assert_eq!(config.public_rpc_limits.submissions_per_minute, 2);
+    }
+}
+
+#[test]
+fn wallet_rpc_rejects_conflicting_policy_exposure_and_excess_limits() {
+    for conflict in [
+        "--rpc-methods=auto",
+        "--rpc-methods=safe",
+        "--rpc-methods=pool",
+        "--rpc-methods=unsafe",
+        "--rpc-methods=public-submit",
+        "--rpc-external",
+        "--rpc-cors=https://example.org",
+    ] {
+        let error = NativeCli::try_parse_from(["hegemon-node", "--wallet-rpc", conflict])
+            .expect_err(conflict);
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+    for invalid in [
+        "--rpc-public-requests-per-minute=0",
+        "--rpc-public-requests-per-minute=6001",
+        "--rpc-public-submissions-per-minute=7",
+        "--rpc-public-submission-concurrency=2",
+    ] {
+        wallet_rpc_config(&["--wallet-rpc", invalid]).expect_err(invalid);
+    }
+    let mut direct = NativeCli::try_parse_from(["hegemon-node", "--wallet-rpc"]).unwrap();
+    direct.rpc_external = true;
+    assert!(NativeConfig::from_cli(direct).is_err());
 }
 
 #[test]
@@ -15789,6 +16211,7 @@ fn native_fork_choice_meta(
 ) -> NativeBlockMeta {
     let da = test_native_da_metadata(&[]);
     NativeBlockMeta {
+        mining_version: None,
         chain_id: HEGEMON_CHAIN_ID_V1,
         rules_hash: HEGEMON_LIGHT_CLIENT_RULES_HASH_ACTIVE,
         height,
@@ -21748,6 +22171,7 @@ fn evaluate_native_block_action_replay_publication_case(
         height: case.replay_height,
         fee_total: case.replay_fee_total,
         has_coinbase: case.replay_has_coinbase,
+        issued_coinbase_amount: None,
         claimed_supply: parse_u128(&case.replay_claimed_supply),
         tx_count_matches: case.replay_tx_count_matches,
         state_root_matches: case.replay_state_root_matches,
@@ -23369,6 +23793,7 @@ fn verify_lean_block_replay_refinement_case(case: &LeanBlockReplayRefinementCase
         height: case.height,
         fee_total: case.fee_total,
         has_coinbase: case.has_coinbase,
+        issued_coinbase_amount: None,
         claimed_supply: parse_u128(&case.claimed_supply),
         tx_count_matches: case.tx_count_matches,
         state_root_matches: case.state_root_matches,
@@ -24766,7 +25191,7 @@ async fn lean_generated_rpc_admission_vectors_match_production() {
     let raw = std::fs::read_to_string(&path).expect("read generated Lean RPC admission vectors");
     let vectors: LeanRpcAdmissionVectorFile =
         serde_json::from_str(&raw).expect("parse generated Lean RPC admission vectors");
-    assert_eq!(vectors.schema_version, 1);
+    assert_eq!(vectors.schema_version, 2);
     assert!(
         !vectors.policy_cases.is_empty(),
         "Lean RPC policy cases must not be empty"
@@ -24792,6 +25217,21 @@ async fn lean_generated_rpc_admission_vectors_match_production() {
         "Lean RPC batch cases must not be empty"
     );
 
+    assert!(
+        !vectors.resource_cases.is_empty(),
+        "Lean public resource cases must not be empty"
+    );
+    for case in &vectors.resource_cases {
+        verify_lean_rpc_resource_case(case);
+    }
+    assert_eq!(vectors.policy_cases.len(), 14);
+    assert_eq!(vectors.method_gate_cases.len(), 168);
+    assert_eq!(vectors.method_list_cases.len(), 336);
+    assert_eq!(vectors.resource_cases.len(), 183);
+    assert_eq!(vectors.ownership_cases.len(), 4);
+    for case in &vectors.ownership_cases {
+        super::public_rpc_formal_tests::verify_lean_rpc_ownership_case(case).await;
+    }
     let mut names = BTreeSet::new();
     for case in &vectors.policy_cases {
         assert!(names.insert(case.name.clone()));
@@ -24820,101 +25260,133 @@ async fn lean_generated_rpc_admission_vectors_match_production() {
 }
 
 fn verify_lean_rpc_policy_case(case: &LeanRpcPolicyCase) {
-    assert!(
-        matches!(
-            case.raw_tag.as_str(),
-            "safe" | "unsafe" | "auto" | "empty" | "invalid"
-        ),
-        "{} unknown Lean RPC raw policy tag {}",
-        case.name,
-        case.raw_tag
-    );
+    assert!(matches!(
+        case.raw_tag.as_str(),
+        "safe" | "pool" | "unsafe" | "public-submit" | "auto" | "empty" | "invalid"
+    ));
     let actual = rpc_method_policy(&case.raw, case.rpc_external);
     let actual_policy = actual.as_ref().ok().map(|policy| policy.label().to_owned());
     let actual_rejection = actual.as_ref().err().map(|err| {
-        if err
-            .to_string()
-            .contains("cannot be combined with --rpc-external")
-        {
-            "external_unsafe_policy".to_string()
+        let message = err.to_string();
+        if message.contains("--rpc-methods=pool requires a loopback listener") {
+            "external_pool_policy"
+        } else if message.contains("cannot be combined with --rpc-external") {
+            "external_unsafe_policy"
         } else {
-            "invalid_policy".to_string()
+            "invalid_policy"
         }
+        .to_owned()
     });
     assert_eq!(
         actual.is_ok(),
         case.expected_valid,
-        "{} RPC policy validity drifted from Lean spec",
+        "{} policy validity",
         case.name
     );
     assert_eq!(
         actual_policy, case.expected_policy,
-        "{} RPC policy resolution drifted from Lean spec",
+        "{} policy resolution",
         case.name
     );
     assert_eq!(
         actual_rejection, case.expected_rejection,
-        "{} RPC policy rejection drifted from Lean spec",
+        "{} policy rejection",
         case.name
     );
 }
 
 fn verify_lean_rpc_method_gate_case(case: &LeanRpcMethodGateCase) {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let node =
-        NativeNode::open(test_config(tmp.path(), 0x207f_ffff, &case.policy, false)).expect("node");
-    let params = rpc_test_params_for_method(&case.method);
-    let actual = dispatch_rpc_method(&node, &case.method, params);
-    let actual_rejection = actual
-        .as_ref()
-        .err()
-        .and_then(|err| rpc_method_gate_rejection_label(&err.to_string()));
+    // Both feature configurations are emitted by Lean. Each actual binary checks
+    // its compiled configuration; release qualification also runs the feature build.
+    if case.feature_enabled != cfg!(feature = "development-candidate") {
+        return;
+    }
+    let policy = rpc_policy_from_label(&case.policy);
+    let allowed = rpc_method_allowed(policy, &case.method);
+    let rejection = (!allowed).then(|| "unsafe_method_disabled".to_owned());
     assert_eq!(
         is_unsafe_rpc_method(&case.method),
         case.is_unsafe_method,
-        "{} RPC unsafe-method classification drifted from Lean spec",
+        "{} unsafe classifier",
         case.name
     );
     assert_eq!(
-        actual.is_ok(),
-        case.expected_valid,
-        "{} RPC method gate validity drifted from Lean spec",
+        allowed, case.expected_valid,
+        "{} policy permission",
         case.name
     );
     assert_eq!(
-        actual_rejection, case.expected_rejection,
-        "{} RPC method gate rejection drifted from Lean spec",
+        rejection, case.expected_rejection,
+        "{} policy rejection",
         case.name
     );
 }
 
 fn verify_lean_rpc_method_list_case(case: &LeanRpcMethodListCase) {
+    if case.feature_enabled != cfg!(feature = "development-candidate") {
+        return;
+    }
     let policy = rpc_policy_from_label(&case.policy);
-    let methods = native_rpc_methods(policy);
-    let unsafe_methods = [
-        "da_submitCiphertexts",
-        "da_submitProofs",
-        "hegemon_exportBridgeWitness",
-        "hegemon_peerGraph",
-        "hegemon_peerList",
-        "hegemon_startMining",
-        "hegemon_stopMining",
-        "hegemon_submitAction",
-        "system_peers",
-    ];
-    for method in unsafe_methods {
+    assert_eq!(
+        rpc_method_registered(&case.method),
+        case.expected_registered,
+        "{} registration",
+        case.name
+    );
+    assert_eq!(
+        rpc_method_dispatch_allowed(policy, &case.method, case.available),
+        case.expected_visible,
+        "{} registered available dispatch",
+        case.name
+    );
+    // The static catalog uses available=true; actual per-node discovery is
+    // separately checked against rpc_method_available in public_rpc_formal_tests.
+    if case.available {
         assert_eq!(
-            methods.contains(&method),
-            case.expected_unsafe_methods_visible,
-            "{} RPC method-list unsafe visibility drifted for {method}",
+            native_rpc_methods(policy).contains(&case.method.as_str()),
+            case.expected_visible,
+            "{} static catalog",
             case.name
         );
     }
-    assert!(
-        methods.contains(&"system_health"),
-        "{} RPC method-list must keep safe health method visible",
-        case.name
-    );
+}
+
+fn verify_lean_rpc_resource_case(case: &LeanRpcResourceCase) {
+    use super::public_admission::{
+        public_capacity_release, public_capacity_reserve, public_client_charge,
+        public_client_table_insert_allowed, public_submit_action_route_allowed,
+    };
+    let actual = match case.kind.as_str() {
+        "reserve" => public_capacity_reserve(case.first, case.second),
+        "release" => public_capacity_release(case.first),
+        "charge" => public_client_charge(
+            u32::try_from(case.first).unwrap(),
+            u32::try_from(case.second).unwrap(),
+            case.flag,
+        )
+        .map(|value| value as usize),
+        "route" => {
+            assert_eq!(
+                public_submit_action_route_allowed(
+                    u16::try_from(case.first).unwrap(),
+                    u16::try_from(case.second).unwrap()
+                ),
+                case.expected_bool,
+                "{case:?}"
+            );
+            None
+        }
+        "table" => {
+            assert_eq!(
+                public_client_table_insert_allowed(case.first, case.second, case.flag),
+                case.expected_bool,
+                "{case:?}"
+            );
+            None
+        }
+        other => panic!("unknown resource vector {other}"),
+    };
+    assert_eq!(actual, case.expected_count, "{case:?}");
 }
 
 fn verify_lean_rpc_timestamp_range_case(case: &LeanRpcTimestampRangeCase) {
@@ -25073,6 +25545,8 @@ async fn verify_lean_rpc_batch_case(case: &LeanRpcBatchCase) {
 fn rpc_policy_from_label(label: &str) -> RpcMethodPolicy {
     match label {
         "safe" => RpcMethodPolicy::Safe,
+        "pool" => RpcMethodPolicy::Pool,
+        "public-submit" => RpcMethodPolicy::PublicSubmit,
         "unsafe" => RpcMethodPolicy::Unsafe,
         other => panic!("unknown RPC method policy label {other}"),
     }
@@ -27431,6 +27905,7 @@ fn live_mining_requires_shared_seeds_or_explicit_bootstrap_authoring() {
         #[cfg(feature = "development-candidate")]
         development_recovery_json: None,
         print_crypto_profile: false,
+        solo_payout_schedule: None,
         dev: false,
         tmp: false,
         base_path: Some(base_path),
@@ -27438,6 +27913,7 @@ fn live_mining_requires_shared_seeds_or_explicit_bootstrap_authoring() {
         rpc_external: false,
         rpc_methods: "safe".to_string(),
         rpc_cors: None,
+        public_rpc_limits: Default::default(),
         port: 30333,
         listen_addr: Some("127.0.0.1:0".to_string()),
         name: Some("test-live-miner".to_string()),
@@ -33245,12 +33721,14 @@ fn block_replay_refinement_rejects_unmaterialized_sidecar_ciphertext() {
         None,
         &state,
         &[transfer, candidate],
+        consensus::treasury::TreasuryRewardPolicy::disabled(),
         NativeBlockReplayRefinementInput {
             leaf_start: state.commitment_tree.leaf_count(),
             parent_supply: 0,
             height: 1,
             fee_total: 0,
             has_coinbase: false,
+            issued_coinbase_amount: None,
             claimed_supply: 0,
             tx_count_matches: true,
             state_root_matches: true,
@@ -36003,6 +36481,7 @@ fn announced_block_proof_policy_rejects_v2_v3_before_tx_leaf_decode() {
             block.tx_count,
         );
         let work = NativeWork {
+            mining_version: consensus_light_client::BITCOIN80_VERSION,
             height: block.height,
             parent_hash: block.parent_hash,
             pre_hash: pre_header.pre_hash(),
@@ -37153,6 +37632,7 @@ fn announced_block_rejects_inactive_v3_bridge_before_payload_or_persistence() {
         tx_count,
     );
     let work = NativeWork {
+        mining_version: consensus_light_client::BITCOIN80_VERSION,
         height,
         parent_hash: parent.hash,
         pre_hash: pre_header.pre_hash(),
@@ -37178,6 +37658,7 @@ fn announced_block_rejects_inactive_v3_bridge_before_payload_or_persistence() {
     };
     let seal = mine_native_round(work, 0).expect("malformed announced bridge seal");
     let meta = active_test_block_meta(NativeBlockMeta {
+        mining_version: None,
         chain_id: HEGEMON_CHAIN_ID_V1,
         rules_hash: HEGEMON_LIGHT_CLIENT_RULES_HASH_ACTIVE,
         height,
@@ -37304,6 +37785,7 @@ fn mined_empty_block_rejects_phantom_bridge_message_root() {
         0,
     );
     let work = NativeWork {
+        mining_version: consensus_light_client::BITCOIN80_VERSION,
         height: 1,
         parent_hash: parent.hash,
         pre_hash: pre_header.pre_hash(),
@@ -37664,6 +38146,7 @@ fn bridge_witness_latest_backscan_rejects_malformed_outbound_payload() {
         tx_count,
     );
     let work = NativeWork {
+        mining_version: consensus_light_client::BITCOIN80_VERSION,
         height,
         parent_hash: older_bridge.hash,
         pre_hash: pre_header.pre_hash(),
@@ -37689,6 +38172,7 @@ fn bridge_witness_latest_backscan_rejects_malformed_outbound_payload() {
     };
     let seal = mine_native_round(work, 0).expect("malformed bridge child seal");
     let malformed_meta = active_test_block_meta(NativeBlockMeta {
+        mining_version: None,
         chain_id: HEGEMON_CHAIN_ID_V1,
         rules_hash: HEGEMON_LIGHT_CLIENT_RULES_HASH_ACTIVE,
         height,
@@ -37984,7 +38468,7 @@ fn mined_empty_child_for_chain(
     )
 }
 
-fn mined_empty_child_for_chain_at(
+pub(super) fn mined_empty_child_for_chain_at(
     chain: &[NativeBlockMeta],
     genesis_pow_bits: u32,
     round: u64,
@@ -38050,6 +38534,7 @@ fn empty_child_work_for_chain(chain: &[NativeBlockMeta], genesis_pow_bits: u32) 
         0,
     );
     NativeWork {
+        mining_version: consensus_light_client::BITCOIN80_VERSION,
         height,
         parent_hash: parent.hash,
         pre_hash: pre_header.pre_hash(),
@@ -38077,6 +38562,7 @@ fn empty_child_work_for_chain(chain: &[NativeBlockMeta], genesis_pow_bits: u32) 
 
 fn signed_empty_child_meta_from_work(work: &NativeWork, seal: NativeSeal) -> NativeBlockMeta {
     active_test_block_meta(NativeBlockMeta {
+        mining_version: None,
         chain_id: HEGEMON_CHAIN_ID_V1,
         rules_hash: HEGEMON_LIGHT_CLIENT_RULES_HASH_ACTIVE,
         height: work.height,
@@ -38159,6 +38645,7 @@ fn mined_empty_child_at(
     );
     let pre_hash = pre_header.pre_hash();
     let work = NativeWork {
+        mining_version: consensus_light_client::BITCOIN80_VERSION,
         height,
         parent_hash: parent.hash,
         pre_hash,
@@ -38184,6 +38671,7 @@ fn mined_empty_child_at(
     };
     let seal = mine_native_round(work, round).expect("side seal");
     active_test_block_meta(NativeBlockMeta {
+        mining_version: None,
         chain_id: HEGEMON_CHAIN_ID_V1,
         rules_hash: HEGEMON_LIGHT_CLIENT_RULES_HASH_ACTIVE,
         height,
@@ -38283,6 +38771,7 @@ fn mined_empty_child_with_commitment_mutation(
     );
     let pre_hash = pre_header.pre_hash();
     let work = NativeWork {
+        mining_version: consensus_light_client::BITCOIN80_VERSION,
         height,
         parent_hash: parent.hash,
         pre_hash,
@@ -38308,6 +38797,7 @@ fn mined_empty_child_with_commitment_mutation(
     };
     let seal = mine_native_round(work, round).expect("mutated seal");
     active_test_block_meta(NativeBlockMeta {
+        mining_version: None,
         chain_id: HEGEMON_CHAIN_ID_V1,
         rules_hash: HEGEMON_LIGHT_CLIENT_RULES_HASH_ACTIVE,
         height,
@@ -38337,7 +38827,7 @@ fn mined_empty_child_with_commitment_mutation(
     })
 }
 
-fn mined_child_with_actions(
+pub(super) fn mined_child_with_actions(
     parent: &NativeBlockMeta,
     height: u64,
     pow_bits: u32,
@@ -38391,6 +38881,7 @@ fn mined_child_with_actions(
     );
     let pre_hash = pre_header.pre_hash();
     let work = NativeWork {
+        mining_version: consensus_light_client::BITCOIN80_VERSION,
         height,
         parent_hash: parent.hash,
         pre_hash,
@@ -38416,6 +38907,7 @@ fn mined_child_with_actions(
     };
     let seal = mine_native_round(work, round).expect("action child seal");
     active_test_block_meta(NativeBlockMeta {
+        mining_version: None,
         chain_id: HEGEMON_CHAIN_ID_V1,
         rules_hash: HEGEMON_LIGHT_CLIENT_RULES_HASH_ACTIVE,
         height,
@@ -38496,6 +38988,7 @@ fn mined_child_with_actions_for_chain(
         tx_count,
     );
     let work = NativeWork {
+        mining_version: consensus_light_client::BITCOIN80_VERSION,
         height,
         parent_hash: parent.hash,
         pre_hash: pre_header.pre_hash(),
@@ -38521,6 +39014,7 @@ fn mined_child_with_actions_for_chain(
     };
     let seal = mine_native_round(work, round).expect("action-chain seal");
     active_test_block_meta(NativeBlockMeta {
+        mining_version: None,
         chain_id: HEGEMON_CHAIN_ID_V1,
         rules_hash: HEGEMON_LIGHT_CLIENT_RULES_HASH_ACTIVE,
         height,
@@ -38550,7 +39044,12 @@ fn mined_child_with_actions_for_chain(
     })
 }
 
-fn test_config(path: &Path, pow_bits: u32, rpc_methods: &str, rpc_external: bool) -> NativeConfig {
+pub(super) fn test_config(
+    path: &Path,
+    pow_bits: u32,
+    rpc_methods: &str,
+    rpc_external: bool,
+) -> NativeConfig {
     NativeConfig {
         network: NativeNetworkIdentity::legacy(),
         dev: true,
@@ -38563,12 +39062,14 @@ fn test_config(path: &Path, pow_bits: u32, rpc_methods: &str, rpc_external: bool
         rpc_methods: rpc_methods.to_string(),
         rpc_external,
         rpc_cors: None,
+        public_rpc_limits: Default::default(),
         seeds: Vec::new(),
         max_peers: 0,
         mine: false,
         mine_threads: 1,
         bootstrap_mining_authoring: false,
         miner_address: None,
+        solo_payout_schedule: None,
         pow_bits,
     }
 }
@@ -38621,7 +39122,7 @@ fn mine_empty_native_block(node: &NativeNode) -> NativeBlockMeta {
 /// header is probabilistic: the canonical hash can rank last in that sample.
 /// Ordering two valid forks guarantees a distinct losing sibling without
 /// changing work, fabricating hashes, or altering the production comparator.
-fn mine_ordered_empty_native_fork(
+pub(super) fn mine_ordered_empty_native_fork(
     node: &NativeNode,
     pow_bits: u32,
     depth: usize,
@@ -39433,7 +39934,7 @@ fn test_sidecar_transfer_action_with_stablecoin(
     action
 }
 
-fn test_outbound_bridge_action(payload: &[u8]) -> PendingAction {
+pub(super) fn test_outbound_bridge_action(payload: &[u8]) -> PendingAction {
     let args = OutboundBridgeArgsV1 {
         destination_chain_id: [42u8; 32],
         app_family_id: FAMILY_BRIDGE,
@@ -40536,4 +41037,841 @@ fn lean_generated_genesis_monetary_policy_vectors_match_production() {
             case["expected_genesis_subsidy"].as_str().expect("subsidy")
         );
     }
+}
+
+// The historical 48-byte nullifier contract is observable at the state/index
+// boundary. It is not a proof-authority grant for a retired inline action.
+#[test]
+fn reorg_pending_legacy_conflict_preserves_first_index_owner_but_authorizes_neither() {
+    let canonical = test_state(genesis_meta(0x207f_ffff).expect("genesis"));
+    let anchor = canonical.commitment_tree.root();
+    let shared = [73u8; 48];
+    let a = test_inline_transfer_action(anchor, shared, [74u8; 48], 0);
+    let b = test_inline_transfer_action(anchor, shared, [75u8; 48], 0);
+    assert_ne!(a.tx_hash, b.tx_hash);
+    assert_ne!(
+        pending_action_semantic_hash(&a),
+        pending_action_semantic_hash(&b)
+    );
+
+    let admission = |state: &NativeState, action: &PendingAction| {
+        evaluate_native_transfer_state_admission(native_transfer_state_admission_input_for_mempool(
+            state, action,
+        ))
+    };
+    for (existing, orphan) in [(&a, &b), (&b, &a)] {
+        // Neither hash order nor a duplicate semantic ID can explain the rejection.
+        let mut staged = test_state(canonical.best.clone());
+        assert_eq!(admission(&staged, existing), Ok(()));
+        assert_eq!(admission(&staged, orphan), Ok(()));
+        assert!(
+            insert_pending_action_into_state(&mut staged, existing.clone())
+                .expect("initial index owner")
+                .is_none()
+        );
+        let bytes = staged.pending_mempool_bytes;
+        let order = staged.pending_action_order_index.clone();
+        let semantic = staged.pending_action_semantic_index.clone();
+        assert_eq!(
+            admission(&staged, orphan),
+            Err(NativeTransferStateAdmissionRejection::NullifierAlreadyPending)
+        );
+        let error = insert_pending_action_into_state(&mut staged, orphan.clone())
+            .expect_err("the competing action cannot displace the original index owner");
+        assert!(error
+            .to_string()
+            .contains("duplicate nullifier across native pending actions"));
+        assert_eq!(staged.pending_actions.len(), 1);
+        assert_eq!(
+            staged.pending_actions[&existing.tx_hash].encode(),
+            existing.encode()
+        );
+        assert_eq!(staged.pending_mempool_bytes, bytes);
+        assert_eq!(staged.pending_action_order_index, order);
+        assert_eq!(staged.pending_action_semantic_index, semantic);
+        assert_eq!(staged.pending_nullifiers, BTreeSet::from([shared]));
+        let removed = remove_pending_action_from_state(&mut staged, &existing.tx_hash)
+            .expect("remove original owner");
+        assert_eq!(removed.encode(), existing.encode());
+        assert_eq!(admission(&staged, orphan), Ok(()));
+        assert!(
+            insert_pending_action_into_state(&mut staged, orphan.clone())
+                .expect("released nullifier can be indexed again")
+                .is_none()
+        );
+
+        // Exercise the full reorg gate separately. Neither historical action may
+        // be resurrected merely because the index alone would accept it.
+        let denied = validate_pending_action_against_mempool_state(&canonical, existing)
+            .expect_err("the old fixture must lack fresh proof authority");
+        assert!(
+            denied.to_string().contains("fresh proof authority"),
+            "{denied}"
+        );
+        let retained = revalidate_reorg_pending_actions(
+            &canonical,
+            BTreeMap::from([(existing.tx_hash, existing.clone())]),
+            vec![orphan.clone()],
+        );
+        assert!(retained.is_empty());
+    }
+}
+
+#[test]
+fn restarted_reorg_rejects_both_mixed_route_orders_without_sidecar_or_bridge_writes() {
+    let dir = tempfile::tempdir().expect("isolated node");
+    let bits = 0x207f_ffff;
+    let config = test_config(dir.path(), bits, "safe", false);
+    let (best, sibling) = {
+        let node = NativeNode::open(config.clone()).expect("open");
+        let (canonical, side) = mine_ordered_empty_native_fork(&node, bits, 1);
+        assert!(!node
+            .import_announced_block(side[1].clone())
+            .expect("store losing sibling"));
+        node.db.flush().expect("durable competing parent");
+        (canonical[1].clone(), side[1].clone())
+    };
+    let node = NativeNode::open(config.clone()).expect("restart before replacement");
+    assert_eq!(node.best_meta(), best);
+    assert_eq!(
+        node.header_by_hash(&sibling.hash).unwrap(),
+        Some(sibling.clone())
+    );
+
+    let nullifier = [90u8; 48];
+    let sidecar = test_sidecar_transfer_action(sibling.state_root, nullifier, [92u8; 48], 0);
+    let ciphertext = sidecar.ciphertext_hashes[0];
+    stage_test_sidecar_ciphertext(&node, &sidecar);
+    let bridge = test_disabled_risc0_inbound_bridge_action(b"restarted sibling inbound");
+    let replay = bridge_inbound_replay_key_from_action(&bridge)
+        .unwrap()
+        .unwrap();
+    let assert_unpublished = |node: &NativeNode| {
+        assert_eq!(node.best_meta(), best);
+        assert_eq!(node.hash_by_height(1).unwrap(), Some(best.hash));
+        assert_eq!(node.hash_by_height(2).unwrap(), None);
+        assert!(node
+            .bridge_inbound_tree
+            .get(replay.as_slice())
+            .unwrap()
+            .is_none());
+        assert!(node
+            .nullifier_tree
+            .get(nullifier.as_slice())
+            .unwrap()
+            .is_none());
+        assert!(node
+            .ciphertext_index_tree
+            .get(ciphertext.as_slice())
+            .unwrap()
+            .is_none());
+        assert!(node
+            .action_tree
+            .get(sidecar.tx_hash.as_ref())
+            .unwrap()
+            .is_none());
+        let state = node.state.read();
+        assert!(!state.nullifiers.contains(&nullifier));
+        assert!(!state.consumed_bridge_messages.contains(&replay));
+        assert!(state.staged_ciphertexts.contains_key(&hex48(&ciphertext)));
+    };
+    assert_unpublished(&node);
+    let before = snapshot_native_database_trees(&node.db);
+
+    // Isolate the replay-effect predicate from the inactive import routes.
+    // A second payload for the same source and nonce has a different ID.
+    let duplicate = test_disabled_risc0_inbound_bridge_action(b"other sibling payload");
+    assert_ne!(bridge.tx_hash, duplicate.tx_hash);
+    assert_eq!(
+        bridge_inbound_replay_key_from_action(&duplicate).unwrap(),
+        Some(replay)
+    );
+    let duplicate_error = preview_pending_roots(
+        &node.da_ciphertext_tree,
+        &node.state.read(),
+        &[bridge.clone(), duplicate],
+    )
+    .expect_err("duplicate replay effect must fail before deriving roots");
+    assert!(
+        duplicate_error
+            .to_string()
+            .contains("bridge_replay_duplicate"),
+        "{duplicate_error}"
+    );
+
+    let mut rejected = Vec::new();
+    for (round, actions, expected) in [
+        (
+            129,
+            vec![sidecar.clone(), bridge.clone()],
+            "sidecar transfer route",
+        ),
+        (
+            130,
+            vec![bridge.clone(), sidecar.clone()],
+            "bridge action routes",
+        ),
+    ] {
+        let tip = mined_child_with_actions(&sibling, 2, bits, round, actions);
+        assert!(native_meta_better_than(&tip, &best));
+        let error = node
+            .import_announced_block(tip.clone())
+            .expect_err("inactive route");
+        let rendered = format!("{error:?}");
+        assert!(
+            rendered.contains(expected) && rendered.contains("inactive under native V3"),
+            "{rendered}"
+        );
+        node.db.flush().expect("flush after rejected replacement");
+        assert_unpublished(&node);
+        assert!(node.header_by_hash(&tip.hash).unwrap().is_none());
+        assert_eq!(snapshot_native_database_trees(&node.db), before);
+        rejected.push(tip.hash);
+    }
+    drop(node);
+    let reopened = NativeNode::open(config).expect("restart after both failures");
+    assert_unpublished(&reopened);
+    assert_eq!(
+        reopened.header_by_hash(&sibling.hash).unwrap(),
+        Some(sibling)
+    );
+    for hash in rejected {
+        assert!(reopened.header_by_hash(&hash).unwrap().is_none());
+    }
+}
+
+#[test]
+fn startup_rejects_retired_sidecar_without_repairing_hash_drifted_archive() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bits = 0x207f_ffff;
+    let config = test_config(tmp.path(), bits, "safe", false);
+    let before_failed_open = {
+        let node = NativeNode::open(config.clone()).expect("open empty node");
+        let parent = node.best_meta();
+        let action = test_sidecar_transfer_action(parent.state_root, [69; 48], [70; 48], 0);
+        let hash = action.ciphertext_hashes[0];
+        let expected = test_transfer_ciphertext_bytes();
+        assert_eq!(ciphertext_hash_bytes(&expected), hash);
+        insert_test_sidecar_ciphertext(&node.da_ciphertext_tree, &action);
+
+        // Construct a historical storage fixture, without enabling retired admission.
+        let actions = vec![action];
+        let state = test_state(parent.clone());
+        let planned = plan_materialized_action_effects(&node.da_ciphertext_tree, &state, &actions)
+            .expect("plan historical archive writes");
+        let mut meta = mined_child_with_actions(&parent, 1, bits, 0, actions.clone());
+        let mut next = state.nullifier_accumulator.clone();
+        next.append_all(actions[0].nullifiers.iter().copied())
+            .expect("append nullifiers");
+        let rows = test_mined_checkpoint_rows(&parent, &mut meta, &actions, &planned);
+        node.commit_mined_block_atomically(
+            &actions,
+            &planned,
+            &meta,
+            &state.nullifier_accumulator,
+            &next,
+            &rows,
+            &[],
+        )
+        .expect("commit historical archive fixture");
+
+        // Staged data takes precedence over the archive. Prove the fallback is exercised.
+        assert!(!node.da_ciphertext_tree.contains_key(hash).unwrap());
+        let chain = [parent, meta];
+        let rebuild = || {
+            plan_canonical_index_rebuild(
+                &chain,
+                &node.da_ciphertext_tree,
+                Some(&node.ciphertext_archive_tree),
+            )
+        };
+        assert_eq!(
+            rebuild().expect("clean archive").ciphertext_archive_entries,
+            vec![(0, expected.clone())]
+        );
+        let mut damaged = expected.clone();
+        damaged[0] ^= 1;
+        let changed_hash = ciphertext_hash_bytes(&damaged);
+        assert_ne!(hash, changed_hash);
+        let original = node
+            .ciphertext_archive_tree
+            .insert(0u64.to_be_bytes(), damaged)
+            .expect("change only the archived payload")
+            .expect("archive row zero already exists");
+        assert_eq!(original.as_ref(), expected.as_slice());
+        node.db.flush().expect("persist same-size archive drift");
+        let err = rebuild().expect_err("archive fallback must verify the declared hash");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("canonical DA ciphertext hash mismatch")
+                && message.contains(&hex48(&hash))
+                && message.contains(&hex48(&changed_hash)),
+            "{message}"
+        );
+        snapshot_native_database_trees(&node.db)
+    };
+
+    // Startup verifies route eligibility before the index plan. Check both obligations
+    // independently rather than treating the route error as proof of a hash check.
+    let err = match NativeNode::reopen_after_sled_release_for_test(config.clone()) {
+        Ok(_) => panic!("startup accepted a retired transfer with archive drift"),
+        Err(err) => format!("{err:#}"),
+    };
+    assert!(
+        err.contains("sidecar transfer route") && err.contains("inactive under native V3"),
+        "{err}"
+    );
+    assert!(
+        !err.contains("canonical DA ciphertext hash mismatch"),
+        "{err}"
+    );
+    let db = sled::open(&config.db_path).expect("inspect failed startup");
+    assert_eq!(
+        snapshot_native_database_trees(&db),
+        before_failed_open,
+        "failed startup must leave the damaged row and all other persisted rows unchanged"
+    );
+}
+
+#[test]
+fn heavier_reorg_preserves_hash_bound_staging_without_reviving_retired_sidecar() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bits = 0x207f_ffff;
+    let config = test_config(tmp.path(), bits, "unsafe", false);
+    let node = NativeNode::open(config.clone()).expect("open node");
+    let genesis = node.best_meta();
+    let (canonical, side) = mine_ordered_empty_native_fork(&node, bits, 1);
+    let side_one = &side[1];
+    assert_eq!(node.hash_by_height(1).unwrap(), Some(canonical[1].hash));
+    assert_ne!(canonical[1].hash, side_one.hash);
+
+    let action = test_sidecar_transfer_action(genesis.state_root, [82; 48], [83; 48], 0);
+    let bytes = test_transfer_ciphertext_bytes();
+    let hash = ciphertext_hash_bytes(&bytes);
+    assert_eq!(action.ciphertext_hashes, vec![hash]);
+    let mut other = bytes.clone();
+    other[0] ^= 1;
+    let other_hash = ciphertext_hash_bytes(&other);
+    assert_ne!(hash, other_hash);
+    node.submit_ciphertexts(json!({
+        "ciphertexts": [format!("0x{}", hex::encode(&bytes)), format!("0x{}", hex::encode(&other))]
+    }))
+    .expect("stage two independently hash-bound rows");
+    assert!(node
+        .validate_action_state(&action)
+        .expect_err("staging cannot authorize a retired route")
+        .to_string()
+        .contains("sidecar transfer route"));
+
+    // Simulate stale persisted mempool state with all its secondary indexes.
+    persist_pending_action_for_startup(&node, &action);
+    {
+        let mut state = node.state.write();
+        insert_pending_action_into_state(&mut state, action.clone()).expect("install stale row");
+        assert!(state.pending_nullifiers.contains(&action.nullifiers[0]));
+        assert_eq!(state.pending_action_semantic_index.len(), 1);
+        assert_eq!(state.pending_action_order_index.len(), 1);
+        assert!(state.pending_mempool_bytes > 0);
+    }
+    persist_block_record(&node.block_tree, side_one).expect("persist side parent");
+    let winner = mined_empty_child_for_chain(&side, bits, 129);
+    assert_eq!(
+        compare_work(&winner.cumulative_work, &canonical[1].cumulative_work),
+        std::cmp::Ordering::Greater
+    );
+    assert!(node.import_announced_block(winner.clone()).expect("reorg"));
+
+    let check_winner = |n: &NativeNode| {
+        assert_eq!(n.best_meta().hash, winner.hash);
+        assert_eq!(n.hash_by_height(1).unwrap(), Some(side_one.hash));
+        assert_eq!(n.hash_by_height(2).unwrap(), Some(winner.hash));
+        assert!(n.action_tree.is_empty());
+        assert!(n.ciphertext_index_tree.is_empty());
+        assert!(n.ciphertext_archive_tree.is_empty());
+        let staged = n.da_ciphertext_tree.get(hash).unwrap().expect("valid row");
+        assert_eq!(staged.as_ref(), bytes.as_slice());
+        let state = n.state.read();
+        assert_eq!(
+            state.staged_ciphertexts.get(&hex48(&hash)),
+            Some(&action.ciphertext_sizes[0])
+        );
+        assert!(state.pending_actions.is_empty());
+        assert!(state.pending_nullifiers.is_empty());
+        assert!(state.pending_action_semantic_index.is_empty());
+        assert!(state.pending_action_order_index.is_empty());
+        assert_eq!(state.pending_mempool_bytes, 0);
+    };
+    check_winner(&node);
+    assert_eq!(node.state.read().staged_ciphertexts.len(), 2);
+    // A same-length substitution in only the unrelated row must be pruned on reload.
+    let previous = node
+        .da_ciphertext_tree
+        .insert(other_hash, bytes.as_slice())
+        .expect("inject staged hash drift")
+        .expect("unrelated row survived reorg");
+    assert_eq!(previous.as_ref(), other.as_slice());
+    node.db.flush().expect("persist staged drift");
+    drop(node);
+    let reopened = NativeNode::reopen_after_sled_release_for_test(config).expect("reopen winner");
+    check_winner(&reopened);
+    assert_eq!(reopened.state.read().staged_ciphertexts.len(), 1);
+    assert_eq!(reopened.da_ciphertext_tree.len(), 1);
+    assert!(!reopened
+        .da_ciphertext_tree
+        .contains_key(other_hash)
+        .unwrap());
+    assert!(reopened
+        .validate_action_state(&action)
+        .expect_err("reloaded staging cannot reactivate the sidecar")
+        .to_string()
+        .contains("sidecar transfer route"));
+}
+
+#[test]
+fn announced_smzl_replay_state_root_mismatch_precedes_private_spend_metadata_binding() {
+    // This public CPU fixture has a real H1 spend route. The legacy coinbase
+    // fixture instead stops at its closed proof-authority gate.
+    use protocol_shielded_pool::private_spend_transport as wire;
+    use protocol_versioning::launch_candidate::PRIVATE_SPEND_VERSION_BINDING;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let network = NativeNetworkIdentity::load(
+        Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../config/mainnet/0.12/smzl-PROVISIONAL.json"
+        )),
+        NativeNetworkProfile::Mainnet,
+    )
+    .unwrap();
+    assert!(consensus_light_client::is_provisional_smzl(
+        &network.chain_id()
+    ));
+    let mut config = test_config(
+        tmp.path(),
+        network.manifest().unwrap().pow_bits,
+        "safe",
+        false,
+    );
+    config.dev = false;
+    config.network = network;
+    let node = NativeNode::open(config).unwrap();
+    let parent = node.best_meta();
+    assert_eq!(parent.height, 0);
+
+    // Parseable carrier for the exact historical CPU chain. The four-byte
+    // marker exercises transport only. No proof is constructed or accepted.
+    let source = launch_v8_verifier::LaunchStartup::from_source(&node.config.network, parent.hash)
+        .unwrap()
+        .unwrap();
+    let digest = launch_v8_verifier::wire_relation(parent.chain_id).unwrap();
+    let ciphertexts = [[3; wire::CIPHERTEXT_BYTES], [4; wire::CIPHERTEXT_BYTES]];
+    let public = wire::PublicStatement {
+        relation_digest: digest[..48].try_into().unwrap(),
+        chain_id: parent.chain_id,
+        reference_parent_hash: parent.hash,
+        reference_parent_height: 0,
+        merkle_root: source.note_genesis_root().limbs(),
+        fee: 0,
+        nullifiers: [[1; 7], [2; 7]],
+        commitments: [[3; 7], [4; 7]],
+        secret_release: 0,
+        released_secret: [0; 32],
+        ciphertext_commitments: ciphertexts
+            .each_ref()
+            .map(|c| transaction_core::hashing_pq::ciphertext_hash_bytes(c)),
+    };
+    let mut spend = test_empty_action(FAMILY_SHIELDED_POOL, PRIVATE_SPEND_ACTION_ID, 0);
+    spend.binding = PRIVATE_SPEND_VERSION_BINDING.into();
+    spend.ciphertext_hashes = public.ciphertext_commitments.to_vec();
+    spend.ciphertext_sizes = vec![u32::try_from(wire::CIPHERTEXT_BYTES).unwrap(); 2];
+    spend.public_args = wire::encode(&public, [&ciphertexts[0], &ciphertexts[1]], b"SMZL").unwrap();
+    spend.tx_hash = pending_action_hash(&spend);
+    launch_v8_verifier::NativeLaunchActionView::from_pending(source, 1, &spend).unwrap();
+
+    // Keep the parseable body and corrupt just one outer ciphertext hash.
+    // The view rejects the mismatch after generic shape and wire preflight.
+    spend.ciphertext_hashes[0][0] ^= 1;
+    spend.tx_hash = pending_action_hash(&spend);
+    assert!(transfer_action_scope_valid(&spend));
+    assert_eq!(
+        launch_v8_verifier::NativeLaunchActionView::from_pending(source, 1, &spend)
+            .err()
+            .expect("outer hash must disagree with the carrier"),
+        "launch exact public fee/ciphertext metadata mismatch"
+    );
+    let actions = [spend];
+    node.validate_network_coinbase_accounting(&actions, 1)
+        .unwrap();
+    node.validate_network_block_proof_policy(0, 1, &actions)
+        .unwrap();
+    validate_block_actions_locked(&node.state.read(), &actions).unwrap();
+    preview_pending_roots(&node.da_ciphertext_tree, &node.state.read(), &actions).unwrap();
+    let payload_error =
+        "native V8 block action rejected: launch exact public fee/ciphertext metadata mismatch";
+
+    // No reward at H1. The V8 action contributes no legacy state rows.
+    let mut work = empty_child_work_for_chain(std::slice::from_ref(&parent), parent.pow_bits);
+    work.timestamp_ms = parent.timestamp_ms + 60_000;
+    work.extrinsics_root = actions_extrinsics_root(&actions);
+    work.tx_count = 1;
+    let mut child = parent.clone();
+    child.height = 1;
+    child.parent_hash = parent.hash;
+    child.timestamp_ms = work.timestamp_ms;
+    child.rules_hash = consensus_light_client::native_rules_hash(&parent.chain_id, 1);
+    child.mining_version = Some(work.mining_version);
+    child.cumulative_work = work.cumulative_work;
+    child.header_mmr_root = work.header_mmr_root;
+    child.header_mmr_len = work.header_mmr_len;
+    child.extrinsics_root = work.extrinsics_root;
+    child.tx_count = work.tx_count;
+    child.action_bytes = vec![actions[0].encode()];
+
+    // The restored root must expose the same contextual metadata error.
+    // Recompute both seals so bad proof of work cannot mask either error.
+    for (flip, expected) in [
+        (
+            1,
+            "announced block replay refinement failed: state_root_mismatch",
+        ),
+        (0, payload_error),
+    ] {
+        child.state_root = parent.state_root;
+        child.state_root[0] ^= flip;
+        work.state_root = child.state_root;
+        work.pre_hash = pow_header_from_meta(&child).pre_hash();
+        let seal = mine_native_rounds(work.clone(), 0, 2048)
+            .seal
+            .expect("bounded CPU fixture seal");
+        child.nonce = seal.nonce;
+        child.hash = seal.work_hash;
+        child.work_hash = seal.work_hash;
+        verify_native_pow_meta(&parent, &child, parent.pow_bits).unwrap();
+        let error = node.import_announced_block(&child).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(node.best_meta(), parent);
+        assert!(node.header_by_hash(&child.hash).unwrap().is_none());
+    }
+}
+
+#[test]
+fn historical_candidate_binding_checks_encoded_inline_da_chunk_count() {
+    // The historical candidate route is closed. Exercise the production
+    // binding predicate directly on the actual encoded inline transfer.
+    use NativeCandidateArtifactBindingAdmissionRejection as Rejection;
+
+    let state = test_state(genesis_meta(0x207f_ffff).unwrap());
+    let transfer = test_inline_transfer_action(state.commitment_tree.root(), [13; 48], [14; 48], 0);
+    let (_db, tree) = test_da_ciphertext_tree();
+    let payloads = materialize_native_action_payloads(&tree, std::slice::from_ref(&transfer))
+        .expect("materialize inline transfer");
+    let (tx, _) = consensus_tx_and_artifact_from_action(&transfer, &payloads[0])
+        .expect("project the inline transaction for DA");
+    let transactions = [tx];
+    let params = native_da_params_for_transactions(&transactions).unwrap();
+    let encoding = consensus::encode_da_blob(&transactions, params).unwrap();
+    let count = u32::try_from(encoding.chunks().len()).unwrap();
+    assert!(count > 0);
+
+    let mut candidate = test_candidate_artifact_action(1, 24);
+    for (flip, supplied, expected) in [
+        (0, count, Ok(())),
+        (
+            0,
+            count.checked_add(1).unwrap(),
+            Err(Rejection::DaChunkCount),
+        ),
+        (1, count.checked_add(1).unwrap(), Err(Rejection::DaRoot)),
+    ] {
+        let artifact = candidate.candidate_artifact.as_mut().unwrap();
+        artifact.da_root = encoding.root();
+        artifact.da_root[0] ^= flip;
+        artifact.da_chunk_count = supplied;
+        candidate.public_args = SubmitCandidateArtifactArgs {
+            payload: artifact.clone(),
+        }
+        .encode();
+        candidate.tx_hash = pending_action_hash(&candidate);
+        let wire: SubmitCandidateArtifactArgs =
+            decode_scale_exact(&candidate.public_args, "candidate fixture").unwrap();
+        assert_eq!(wire.payload.tx_count, 1);
+        assert_eq!(wire.payload.da_chunk_count, supplied);
+        let actual = evaluate_native_candidate_artifact_binding_admission(
+            NativeCandidateArtifactBindingAdmissionInput {
+                da_root_matches: encoding.root() == wire.payload.da_root,
+                da_chunk_count_matches: count == wire.payload.da_chunk_count,
+                tx_statements_commitment_matches: true,
+                recursive_state_root_matches: true,
+            },
+        );
+        assert_eq!(actual, expected);
+        if let Err(Rejection::DaChunkCount) = actual {
+            assert_eq!(
+                native_candidate_artifact_binding_admission_error(Rejection::DaChunkCount)
+                    .to_string(),
+                "candidate artifact DA chunk count mismatch"
+            );
+        }
+        assert!(ensure_native_v3_active_action_route(&candidate, true)
+            .unwrap_err()
+            .to_string()
+            .contains("candidate artifact route"));
+    }
+}
+
+#[test]
+fn announced_empty_block_da_count_rejected_before_publication_and_corrected_body_imports() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bits = 0x207f_ffff;
+    let node = NativeNode::open(test_config(tmp.path(), bits, "safe", false)).unwrap();
+    let parent = node.best_meta();
+    let child = mined_empty_child(&parent, 1, bits, 0);
+    let mut changed = child.clone();
+    changed.da_chunk_count = child.da_chunk_count.checked_add(1).unwrap();
+    // Header binds the root. The metadata count requires recomputing the DA encoding.
+    verify_native_pow_meta(&parent, &changed, bits).unwrap();
+    let error = node.import_announced_block(&changed).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "native block DA metadata mismatch: da_chunk_count_mismatch"
+    );
+    assert_eq!(node.best_meta(), parent);
+    assert!(node.header_by_hash(&child.hash).unwrap().is_none());
+    assert!(node.import_announced_block(&child).unwrap());
+    assert_eq!(node.best_meta(), child);
+}
+
+#[test]
+fn inactive_sidecar_submission_preserves_staged_bytes_across_reopen() {
+    use base64::Engine;
+
+    let tmp = tempfile::tempdir().expect("temporary database");
+    let open = || {
+        NativeNode::open(test_config(tmp.path(), 0x207f_ffff, "unsafe", false))
+            .expect("open isolated node")
+    };
+    let node = open();
+    let anchor = node.state.read().commitment_tree.root();
+    let action = test_sidecar_transfer_action(anchor, [71; 48], [72; 48], 0);
+    let mut args: ShieldedTransferSidecarArgs =
+        decode_scale_exact(&action.public_args, "sidecar args").expect("decode fixture");
+    let proof = std::mem::take(&mut args.proof);
+    let binding = args.binding_hash;
+    let ciphertext = test_transfer_ciphertext_bytes();
+    let hash = ciphertext_hash_bytes(&ciphertext);
+    let size = u32::try_from(ciphertext.len()).expect("ciphertext fits");
+    assert_eq!(action.ciphertext_hashes, vec![hash]);
+    assert_eq!(action.ciphertext_sizes, vec![size]);
+    assert!(native_tx_leaf_artifact_binding_hash_matches_key(
+        binding, &proof
+    ));
+
+    node.submit_ciphertexts(json!({
+        "ciphertexts": [format!("0x{}", hex::encode(&ciphertext))]
+    }))
+    .expect("stage ciphertext");
+    node.submit_proofs(json!({
+        "proofs": [{"binding_hash": hex64(&binding), "proof": format!("0x{}", hex::encode(&proof))}]
+    }))
+    .expect("stage proof");
+
+    let unchanged = |node: &NativeNode| {
+        {
+            let state = node.state.read();
+            assert_eq!(state.staged_proofs.len(), 1);
+            assert_eq!(state.staged_proofs.get(&hex64(&binding)), Some(&proof));
+            assert_eq!(state.staged_ciphertexts.len(), 1);
+            assert_eq!(state.staged_ciphertexts.get(&hex48(&hash)), Some(&size));
+            assert!(state.pending_actions.is_empty());
+            assert!(state.pending_action_semantic_index.is_empty());
+            assert!(state.pending_action_order_index.is_empty());
+            assert!(state.pending_nullifiers.is_empty());
+            assert_eq!(state.pending_mempool_bytes, 0);
+            assert_eq!(state.commitment_tree.root(), anchor);
+        }
+        assert!(node.action_tree.is_empty());
+        assert_eq!(node.da_proof_tree.len(), 1);
+        assert_eq!(node.da_ciphertext_tree.len(), 1);
+        assert_eq!(
+            node.da_proof_tree
+                .get(binding)
+                .expect("read proof")
+                .as_deref(),
+            Some(proof.as_slice())
+        );
+        assert_eq!(
+            node.da_ciphertext_tree
+                .get(hash)
+                .expect("read ciphertext")
+                .as_deref(),
+            Some(ciphertext.as_slice())
+        );
+    };
+    unchanged(&node);
+    let generation = node.pending_action_generation.load(Ordering::Acquire);
+    let attempts = node
+        .independent_proof_backend_invocations
+        .load(Ordering::Relaxed);
+    // The retired route must reject both lookup and embedded-proof requests.
+    for public_args in [args.encode(), action.public_args.clone()] {
+        let error = node
+            .validate_and_stage_action(json!({
+                "binding_circuit": action.binding.circuit,
+                "binding_crypto": action.binding.crypto,
+                "family_id": action.family_id,
+                "action_id": action.action_id,
+                "new_nullifiers": action.nullifiers.iter().map(hex48).collect::<Vec<_>>(),
+                "public_args": base64::engine::general_purpose::STANDARD.encode(public_args),
+            }))
+            .expect_err("sidecar submission must stay inactive");
+        assert!(error
+            .to_string()
+            .contains("sidecar transfer route is decode-compatible but inactive under native V3"));
+        unchanged(&node);
+    }
+    let error = node
+        .stage_relayed_pending_action(action)
+        .expect_err("peer ingress must also reject the retired route");
+    assert!(error
+        .to_string()
+        .contains("sidecar transfer route is decode-compatible but inactive under native V3"));
+    unchanged(&node);
+    assert_eq!(
+        node.pending_action_generation.load(Ordering::Acquire),
+        generation
+    );
+    assert_eq!(
+        node.independent_proof_backend_invocations
+            .load(Ordering::Relaxed),
+        attempts
+    );
+    drop(node);
+    unchanged(&open());
+}
+
+#[test]
+fn sidecar_observer_rejects_timestamped_wires_and_preserves_canonical_projection() {
+    let state = test_state(genesis_meta(0x207f_ffff).expect("genesis"));
+    let original =
+        test_sidecar_transfer_action(state.commitment_tree.root(), [80; 48], [81; 48], 0);
+    let canonical = original.encode();
+    let identity = validate_pending_action_identity(&original).expect("known fixture identity");
+    let expected_ciphertext = test_transfer_ciphertext_bytes();
+    let mut expected_blob = Vec::new();
+    expected_blob.extend_from_slice(&1u32.to_le_bytes());
+    expected_blob.extend_from_slice(&1u32.to_le_bytes());
+    let length = u32::try_from(expected_ciphertext.len()).expect("ciphertext length");
+    expected_blob.extend_from_slice(&length.to_le_bytes());
+    expected_blob.extend_from_slice(&expected_ciphertext);
+    let expected_root =
+        state_da::da_root(&expected_blob, native_da_params()).expect("fixture root");
+
+    // The active grammar has no timestamp. Test complete, recognizable V2
+    // messages rather than appending arbitrary junk to a transaction.
+    let through_envelope = |action: Vec<u8>| {
+        let message = NativeSyncMessage::PendingAction { action };
+        let bytes = encode_sync_message(&message).expect("serialize pending message");
+        let NativeSyncMessage::PendingAction { action } =
+            decode_sync_message(&bytes).expect("decode pending message")
+        else {
+            panic!("wrong envelope");
+        };
+        action
+    };
+    for received_ms in [0u64, 987_654_321, u64::MAX] {
+        let mut raw = canonical.clone();
+        raw.extend_from_slice(&received_ms.to_le_bytes());
+        let raw = through_envelope(raw);
+        let retired: LegacyPendingActionV2 =
+            decode_scale_exact(&raw, "legacy sidecar").expect("complete V2 encoding");
+        assert_eq!(retired.received_ms, received_ms);
+        assert_eq!(retired.tx_hash, original.tx_hash);
+        assert_eq!(retired.encode(), raw);
+        let err = decode_pending_action_v3_exact(&raw, "sidecar observer")
+            .expect_err("timestamped body must never be normalized into V3");
+        assert!(err
+            .to_string()
+            .contains("retired native V2 action grammar with consensus received_ms"));
+    }
+
+    // Materialize independent direct and transport decodes in separate
+    // temporary stores. This checks projection only, never route acceptance.
+    let project = |raw: &[u8]| {
+        let action = decode_pending_action_v3_exact(raw, "sidecar projection").expect("exact V3");
+        assert_eq!(action.encode(), canonical);
+        assert_eq!(validate_pending_action_identity(&action).unwrap(), identity);
+        assert_eq!(
+            action_order_key_preimage(&action),
+            action_order_key_preimage(&original)
+        );
+        assert_eq!(action.ciphertext_sizes, vec![length]);
+        validate_transfer_action_payload(&action).expect("valid sidecar representation");
+        let (_db, tree) = test_da_ciphertext_tree();
+        let actions = std::slice::from_ref(&action);
+        assert!(materialize_native_action_payloads(&tree, actions).is_err());
+        insert_test_sidecar_ciphertext(&tree, &action);
+        let plans = plan_materialized_action_effects(&tree, &state, actions).expect("effects");
+        let payloads = materialize_native_action_payloads(&tree, actions).expect("payload");
+        assert_eq!((plans.len(), payloads.len()), (1, 1));
+        assert_eq!(
+            plans[0].commitment_start,
+            state.commitment_tree.leaf_count()
+        );
+        assert_eq!(plans[0].ciphertexts, payloads[0].ciphertexts);
+        assert_eq!(plans[0].replay_key, None);
+        assert_eq!(payloads[0].replay_key, None);
+        let (tx, _) = consensus_tx_and_artifact_from_action(&action, &payloads[0]).expect("tx");
+        assert_eq!(tx.nullifiers, original.nullifiers);
+        assert_eq!(tx.commitments, original.commitments);
+        assert_eq!(tx.version, original.binding.into());
+        assert_eq!(tx.ciphertext_hashes, original.ciphertext_hashes);
+        assert_eq!(tx.ciphertexts, vec![expected_ciphertext.clone()]);
+        assert_eq!(tx.hash(), tx.id);
+        let txs = std::slice::from_ref(&tx);
+        assert_eq!(consensus::types::build_da_blob(txs), expected_blob);
+        assert_eq!(
+            consensus::types::da_root(txs, native_da_params()).unwrap(),
+            expected_root
+        );
+        (tx.id, tx.balance_tag)
+    };
+    assert_eq!(
+        project(&canonical),
+        project(&through_envelope(canonical.clone()))
+    );
+    let mut changed = original;
+    changed.fee += 1;
+    assert!(validate_pending_action_identity(&changed).is_err());
+}
+
+#[test]
+fn wallet_rpc_mainnet_keeps_the_p2p_listener_separate_from_rpc() {
+    let manifest = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../config/mainnet/0.12/smzl.json"
+    );
+    let cli = NativeCli::try_parse_from([
+        "hegemon-node",
+        "--network",
+        "mainnet",
+        "--network-manifest",
+        manifest,
+        "--tmp",
+        "--listen-addr",
+        "0.0.0.0:30334",
+        "--port",
+        "30334",
+        "--wallet-rpc",
+        "--rpc-port",
+        "9945",
+    ])
+    .unwrap();
+    let config = NativeConfig::from_cli(cli).unwrap();
+    assert_eq!(
+        config.network.chain_id(),
+        consensus_light_client::SMZL_CHAIN_ID
+    );
+    assert_eq!(config.rpc_addr, SocketAddr::from(([127, 0, 0, 1], 9945)));
+    assert_eq!(config.rpc_methods, "public-submit");
+    assert!(!config.rpc_external && config.rpc_cors.is_none());
 }

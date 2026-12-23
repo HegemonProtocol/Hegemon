@@ -9,46 +9,6 @@
       "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
-      "after_checksum": "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e",
-      "after_version": "1.2.3",
-      "before_checksum": "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf",
-      "before_version": "1.2.2",
-      "name": "form_urlencoded",
-      "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-      "after_checksum": "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe",
-      "after_version": "0.2.19",
-      "before_checksum": "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd",
-      "before_version": "0.2.17",
-      "name": "pin-project-lite",
-      "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-      "after_checksum": "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe",
-      "after_version": "0.11.19",
-      "before_checksum": "a9746dbde176634f4f2f1faf2404e30a31b2bc1e9cafb5329c95d8177a18c9fc",
-      "before_version": "0.11.18",
-      "name": "quinn-proto",
-      "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-      "after_checksum": "af66907df18639dcf4db56ca65490cabc4b27a97dbadd96f2926cca73298f016",
-      "after_version": "0.5.16",
-      "before_checksum": "35a133f956daabe89a61a685c2649f13d82d5aa4bd5d12d1277e1072a21c0694",
-      "before_version": "0.5.15",
-      "name": "quinn-udp",
-      "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-      "after_checksum": "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa",
-      "after_version": "1.1.6",
-      "before_checksum": "b6fe4565b9518b83ef4f91bb47ce29620ca828bd32cb7e408f0062e9930ba190",
-      "before_version": "1.1.4",
-      "name": "rustix",
-      "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
       "after_checksum": "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf",
       "after_version": "0.23.46",
       "before_checksum": "0d41d731c7d2f962d1ccc364cec258de3c0e93b38c2fb3ba97ac74513048d634",
@@ -65,27 +25,11 @@
       "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
-      "after_checksum": "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc",
-      "after_version": "1.0.157",
-      "before_checksum": "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9",
-      "before_version": "1.0.150",
-      "name": "serde_json",
-      "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
       "after_checksum": "ce3335fa71841cda333a58d7615b03901380ecf09d59b3296d21f8bbac0dde4e",
       "after_version": "1.53.3",
       "before_checksum": "8fc7f01b389ac15039e4dc9531aa973a135d7a4135281b12d7c1bc79fd57fffe",
       "before_version": "1.52.3",
       "name": "tokio",
-      "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-      "after_checksum": "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a",
-      "after_version": "2.5.9",
-      "before_checksum": "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed",
-      "before_version": "2.5.8",
-      "name": "url",
       "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
@@ -164,7 +108,7 @@
   "limitations": [
     "The five public proof fixtures use disposable synthetic chain/reference/root values; their verification is cryptographic backend evidence, not canonical state admission on the new network.",
     "The original G8 maturity, reorg, restart and P2P lifecycle ran predecessor binaries and identity; it is reused as historical evidence only.",
-    "The candidate retains the current deployed PrivateSpend relation digest and network manifest while independently binding the changed relation source and exact dependency lockfile. Unchanged PR205/source/compiler/F1/primitive/QRO assumptions remain conditional.",
+    "The current network identity and five dependency updates are explicitly different. Unchanged PR205/source/compiler/F1/primitive/QRO assumptions remain conditional.",
     "Fresh-network full lifecycle, current-network G8, production, public cutover and testnet shutdown are not authorized by this receipt."
   ],
   "new_version": "0.11.2",
@@ -227,16 +171,8 @@
   },
   "reviewed_runtime_deltas": {
     "Cargo.lock": {
-      "after_sha256": "3e5268de82d2f7aa9e052c8ab175d5e86de341eaca2a61f5cc67c569cc25f7dc",
+      "after_sha256": "1c243bf3858f4ee22fa4441c7a2ee6d49b16d264147b0f3a2de845e760821719",
       "before_sha256": "bae447660a12610766620cb7e2afacb6b0ad92a3370dd5f15db18e12e753b7ec"
-    },
-    "circuits/transaction/src/asset_policy_admin_v1.rs": {
-      "after_sha256": "6ce1f4722ec91db3c50edabb1abcc730a8d84b8773367817468682d69bf7d229",
-      "before_sha256": "a2175e1b8b5ee103fd06d35e86393e55da484500fda9f110857ecb19d30b8965"
-    },
-    "circuits/transaction/src/asset_recovery_admin_v1.rs": {
-      "after_sha256": "9e8e6d95611ca60cdc29e4ac05609c373cb8bc8fde27fecfe06d930bfa57f63d",
-      "before_sha256": "9da5ed49ae4aba77986d090251c0af803a194d0786334ed41d525eb072caad13"
     },
     "circuits/transaction/src/asset_recovery_chacha_v1.rs": {
       "after_sha256": "d9d051780a338cacf43fefb3ab3ba39d050fa921b4b0559094ed456d09d8f719",
@@ -245,10 +181,6 @@
     "circuits/transaction/src/asset_recovery_geometry_v1.rs": {
       "after_sha256": "03de9a894015dac1e594c8e632beb025cb593b7b26c036f91cadf5469ee14807",
       "before_sha256": "912d6469374a9a3c9e8805c3374e26dbdbda67b7534e6799f169aa30173c040a"
-    },
-    "circuits/transaction/src/asset_spend_v1.rs": {
-      "after_sha256": "f4a4320b6fbd6a5388053eccfc570449b2011013baf2015ddf91cd4682f75d42",
-      "before_sha256": "a520c0bd1562c3082d83e03f0e816670d2b12a0de1bfeebbfb0075166b59f75a"
     },
     "circuits/transaction/src/asset_spend_v1/tests.rs": {
       "after_sha256": "5b1b01c2ee7f91a9538096e7b5f592e1246d3cfe7505e717cef2a66603996124",
@@ -265,14 +197,6 @@
     "circuits/transaction/src/asset_spend_v1_wire.rs": {
       "after_sha256": "81d11e1a46de076d2501a90d1f91bfafa8ff14047c9d2e9292cf6047a52f22a2",
       "before_sha256": "f72252f8c8e3297c115b745bde7130a3af47c011b21b46b2d04344fcac042d3d"
-    },
-    "circuits/transaction/src/lib.rs": {
-      "after_sha256": "d6dbc8c96e4e8e3b3c656d5f085576989be1f9ac3ecc6dc999c56278dc78893e",
-      "before_sha256": "20ccee3de87ec7b9f9526f19ccd43d639a20d268cb069b3b0d88f6b79481fce7"
-    },
-    "circuits/transaction/src/private_spend.rs": {
-      "after_sha256": "a96bc4d7c32a9c17681e77de6a61632c7ac7b45bb87ead96611848f7e848e3df",
-      "before_sha256": "dc23fb178a9bda8327a140b1bb0ea0a2c68f886189da855fd8f68f7c29500e1d"
     },
     "circuits/transaction/src/smallwood_htlc/source_cse.rs": {
       "after_sha256": "9e573c5a8579a516f9cff092abdce06a7a04a49f212fccc14138b088b20f0be6",
@@ -293,6 +217,18 @@
     "network/src/lib.rs": {
       "after_sha256": "a3776bf15654a5a3e7c2acc3e29acde25de0f157d8c534b191414e5be2a6ef3f",
       "before_sha256": "d930d38df3cb5c09684e7196d60d1f4b4e3b17caff36e98fc0e03267566b9682"
+    },
+    "network/src/p2p.rs": {
+      "after_sha256": "2e3d5766f25a4f7bc2d8e626a7c96056ad7aeb5af68665cec3260e61b824b927",
+      "before_sha256": "e691907c5abbf68d77d750bc87237ff81bd078bcbd1aebd40c51eb6939941816"
+    },
+    "network/src/peer_manager.rs": {
+      "after_sha256": "8f4165b5c3cd46102280aec9be4287d918ef3ff56167c8f79dc414164110f15e",
+      "before_sha256": "0ecf977d52c41340cfce4d09abaebdcc6e25bdca5e37211e5113c812de51e984"
+    },
+    "network/src/service.rs": {
+      "after_sha256": "a438de3e70e6dd648b5df281b6307c9772dffb81939d54fb6e64f361838b1587",
+      "before_sha256": "85dfaa5b7e5fd44837313050478f47dc39758c9ca704aa0310f8a6cc8354ec7b"
     },
     "node/src/bin/native_node.rs": {
       "after_sha256": "1b8382135f934f82191357d4e783f81779885bf51499ea5cd6a96229fdb3ff41",
@@ -326,8 +262,12 @@
       "after_sha256": "70c59140f1f51d09383276d7c2eabd0b0c4b990109c6403dffcef84e61fb96d8",
       "before_sha256": "cc650ad4fd11d582c78382d1de2cf27289310ccc5719393dd5df6d750e7bdb95"
     },
+    "node/src/native/mining.rs": {
+      "after_sha256": "2432be6e8e4c49d3f3c29945d6596d263a748d8e3f712227fba00479e36af93d",
+      "before_sha256": "2442d53d868de9c4e24bee24fd43b331f9ffa2bdcb65883aea0adb0f84deaf1b"
+    },
     "node/src/native/mod.rs": {
-      "after_sha256": "b98f9c404570836faf3cace7f67b4528158c1f92667c844a5acd593721ddf409",
+      "after_sha256": "216495b34c27c4530ec985def5bca1c5edb0884233bd7b2fab64d72a1a263294",
       "before_sha256": "6be69238c26189dd48d921a5a9c8b2aa2a9057af05060ba62edd9f7d8234bfa9"
     },
     "node/src/native/network_profile.rs": {
@@ -335,7 +275,7 @@
       "before_sha256": "d1f5276aa03bd5f591a8fcb185761ca2edc26515b60ee1104f94127c9db33a7c"
     },
     "node/src/native/node_impl.rs": {
-      "after_sha256": "5aa59dd107444416232f4889b5441801bd55a1a00a8dccfebc05d430b6016b8d",
+      "after_sha256": "d1b451214cec69435049cce237e8863a84e62f0522038424091034bd30691fe6",
       "before_sha256": "05f84c22738c43c937201470a27649a3d73e4b8ce9dfbc87c7d6e95abd462e3c"
     },
     "node/src/native/poseidon2_v8_pending.rs": {
@@ -350,8 +290,12 @@
       "after_sha256": "74a599d7234621925bddbc9709ecdab37927b9d7e428eaa38590c428b7a435b0",
       "before_sha256": "0250f8b5548f9e718d1f2b3fb60c39dc0c171fe31615442628c1af274cb8cd8c"
     },
+    "node/src/native/service.rs": {
+      "after_sha256": "107b18ca430f3fb8dcebf407ed8c1d31d33f623139cce19504f79307a3af5ba3",
+      "before_sha256": "6a495fc0d0adb765800df9b3ee5d84b0be362843f0e03ef816bff6dd78dd55e0"
+    },
     "node/src/native/tests.rs": {
-      "after_sha256": "ed9e6fd04eaa017f2875464a9753931aa6501bd190f7859d9874d519df31f155",
+      "after_sha256": "87d7cc3f27d285ae547a05ba0fe96d589e1adc9f640ab88e7a71f13f05d02f19",
       "before_sha256": "9ce2b15b592f82403f451f9fc76974c98cc7bdf74f6c421c7bf91228bc1b0e31"
     },
     "node/src/native/util.rs": {
@@ -369,10 +313,6 @@
     "scripts/check_transaction_proof_successor_authorization.py": {
       "after_sha256": "13b4e38045f80b6425db94300c1d245c6a03a1b6e35651799b5fa07ad5b81639",
       "before_sha256": "e01c8dfd9f8bd256c2b7de065986bf46b78d773e62017601a64937127ffba821"
-    },
-    "scripts/hegemon_formal_core/Cargo.lock": {
-      "after_sha256": "6eab7a9e47e605f3a37a44d608ae36b6cb5c0ac3ad147659967caf05137f090f",
-      "before_sha256": "61aea8d4accd2e1858abb4c7e25c766628222233d3ad61613a0b21a6a23974a9"
     },
     "scripts/hegemon_formal_core/src/lib.rs": {
       "after_sha256": "4987f1a5634898eae53bcc0103af21e48b775546884af84488399923b87773d3",
@@ -416,13 +356,25 @@
     }
   },
   "reviewed_source_additions": {
-    "circuits/transaction/src/qualified_relation.rs": {
-      "bytes": 9347,
-      "sha256": "ff3f6cf6878b1fb113cc162e338ce21ab8b0e9b3e16637cfa4dbf867c2d25b27"
-    },
     "node/src/native/asset_recovery_profile/geometry_catalog.rs": {
       "bytes": 41029,
       "sha256": "31175e46be0807ee25880070780417e0a6e26e6ba613a57ed5254449dec7ea6f"
+    },
+    "node/src/native/fork_recovery_qualification_tests.rs": {
+      "bytes": 12180,
+      "sha256": "d17db4c80a6d195745e92d695fb6db9fa7eead48fc955fda63a9ba4125dd0f45"
+    },
+    "node/src/native/mining_recovery_qualification_tests.rs": {
+      "bytes": 23851,
+      "sha256": "2c35c77c770c2870d8496816f990903d2db6916e5de9dfaaf88552705841e8e5"
+    },
+    "node/src/native/sync_liveness_tests.rs": {
+      "bytes": 19458,
+      "sha256": "dc7da2b06aa5dcb3a227bcc2e20aaae5f6fad796272015207f64ad916c0dd5a1"
+    },
+    "node/src/native/sync_queue_qualification_tests.rs": {
+      "bytes": 13570,
+      "sha256": "f92f65e53cec13459bcd213e87d0dec41d098334b953d083c644022dc08ec523"
     },
     "wallet/src/private_spend_balance.rs": {
       "bytes": 10268,
@@ -431,7 +383,6 @@
   },
   "schema": "hegemon.release.exact-source-successor.v2",
   "scope": "Exact reviewed current source, final artifact cryptographic backend verification and isolated H0 only. The immutable predecessor G8 and PR205 evidence remain historical, conditional evidence. This is not current-network full lifecycle or deployment authority.",
-  "source_relation_digest": "88a843da2f12b458634876aca92f1e4bc15f5d1319b75ac2667edbdfb3694b79feb773669b502efe0dfc8acac3d48b3c7705366a2ce8d0ebc2cd4d4e32615d53",
   "unchanged_cargo_manifests": [
     "node/Cargo.toml",
     "wallet/Cargo.toml",

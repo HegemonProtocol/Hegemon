@@ -21,6 +21,10 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           persist-credentials: false
+          fetch-depth: 0
+
+      - name: Verify v0.12 source inventory and ancestry
+        run: python3 -I -B scripts/check_v012_ntime_inventory.py
 
       - name: Install retained-artifact verifier build dependencies
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libclang-dev clang lld
@@ -65,7 +69,7 @@ jobs:
           ELAN_INIT_SHA256: a620ff1641616222c8d37c54845492004bb84d6877cdbc944dd65c1aa685bf53
         run: |
           ELAN_INIT="$RUNNER_TEMP/elan-init.sh"
-          curl --proto '=https' --tlsv1.2 --fail --location --show-error https://elan.lean-lang.org/elan-init.sh -o "$ELAN_INIT"
+          curl --proto '=https' --tlsv1.2 --fail --location --show-error https://raw.githubusercontent.com/leanprover/elan/36ddaff586712bd1b667caf5ee2a55137eb5a89a/elan-init.sh -o "$ELAN_INIT"
           printf '%s  %s\n' "$ELAN_INIT_SHA256" "$ELAN_INIT" | sha256sum -c -
           sh "$ELAN_INIT" -y --default-toolchain none
 

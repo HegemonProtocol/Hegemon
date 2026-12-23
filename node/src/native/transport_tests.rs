@@ -8,6 +8,7 @@ fn sample_meta(seed: u8, action_bytes: Vec<Vec<u8>>) -> NativeBlockMeta {
     let mut cumulative_work = [0u8; 48];
     cumulative_work[47] = seed;
     NativeBlockMeta {
+        mining_version: None,
         chain_id: HEGEMON_CHAIN_ID_V1,
         rules_hash: HEGEMON_LIGHT_CLIENT_RULES_HASH_ACTIVE,
         height: u64::from(seed),
@@ -738,7 +739,7 @@ fn periodic_announce_uses_compact_tip_above_receiver_inline_body_limit() {
 }
 
 #[test]
-fn large_announce_and_locator_sync_responses_advance_one_body_at_a_time() {
+fn historical_sync_requested_body_above_announce_limit_roundtrips_inline() {
     let large = sample_meta(
         80,
         vec![vec![0x80; MAX_NATIVE_INLINE_BLOCK_ANNOUNCE_BYTES + 1]],
@@ -754,6 +755,33 @@ fn large_announce_and_locator_sync_responses_advance_one_body_at_a_time() {
             < MAX_NATIVE_SYNC_RESPONSE_TARGET_BYTES
     );
 
+    let mut next = sample_meta(81, Vec::new());
+    next.parent_hash = large.hash;
+    next.height = large.height + 1;
+    let expected = vec![large, next];
+    let response = native_sync_response_message(100, expected.clone()).unwrap();
+    let payload = encode_sync_message(&response).unwrap();
+    assert!(
+        native_sync_protocol_frame_bytes(&payload).unwrap()
+            <= MAX_NATIVE_SYNC_RESPONSE_TARGET_BYTES
+    );
+    let NativeSyncMessage::Response {
+        best_height,
+        blocks,
+    } = decode_sync_message(&payload).unwrap()
+    else {
+        panic!("the requested pair should fit in a single response");
+    };
+    assert_eq!(best_height, 100);
+    assert_eq!(blocks, expected);
+}
+
+#[test]
+fn large_announce_and_locator_sync_responses_advance_one_body_at_a_time() {
+    let large = sample_meta(
+        80,
+        vec![vec![0x80; MAX_NATIVE_SYNC_RESPONSE_TARGET_BYTES + 1]],
+    );
     let mut next = sample_meta(81, Vec::new());
     next.parent_hash = large.hash;
     next.height = large.height + 1;
@@ -1112,12 +1140,14 @@ fn withheld_unverified_locator_never_changes_native_mining_sync_gate() {
         rpc_methods: "safe".to_string(),
         rpc_external: false,
         rpc_cors: None,
+        public_rpc_limits: Default::default(),
         seeds: vec!["127.0.0.1:30333".to_string()],
         max_peers: 1,
         mine: false,
         mine_threads: 1,
         bootstrap_mining_authoring: true,
         miner_address: None,
+        solo_payout_schedule: None,
         pow_bits: NATIVE_DEV_POW_BITS,
     };
     let node = NativeNode::open(config).expect("test node");
@@ -1162,12 +1192,14 @@ fn known_taller_nonwinning_locator_never_closes_native_mining_sync_gate() {
         rpc_methods: "safe".to_string(),
         rpc_external: false,
         rpc_cors: None,
+        public_rpc_limits: Default::default(),
         seeds: vec!["127.0.0.1:30333".to_string()],
         max_peers: 1,
         mine: false,
         mine_threads: 1,
         bootstrap_mining_authoring: true,
         miner_address: None,
+        solo_payout_schedule: None,
         pow_bits: 0x207f_ffff,
     };
     let node = NativeNode::open(config).expect("test node");
@@ -1309,12 +1341,14 @@ fn transport_test_node(name: &str) -> (tempfile::TempDir, Arc<NativeNode>) {
         rpc_methods: "safe".to_string(),
         rpc_external: false,
         rpc_cors: None,
+        public_rpc_limits: Default::default(),
         seeds: vec!["127.0.0.1:30333".to_string()],
         max_peers: 1,
         mine: false,
         mine_threads: 1,
         bootstrap_mining_authoring: true,
         miner_address: None,
+        solo_payout_schedule: None,
         pow_bits: NATIVE_DEV_POW_BITS,
     };
     let node = NativeNode::open(config).expect("test node");

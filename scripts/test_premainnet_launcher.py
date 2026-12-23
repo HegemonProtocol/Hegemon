@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Exercise v0.11 launcher boundaries using a fake node, never a live peer."""
+"""Test the retired launcher and its frozen v0.11 predecessor with a fake node."""
 from __future__ import annotations
 
 import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+ADDRESS = runpy.run_path(str(ROOT / "scripts/v5_launcher_fixtures.py"))
 
 
 class PreMainnetLauncherTests(unittest.TestCase):
@@ -20,7 +22,13 @@ class PreMainnetLauncherTests(unittest.TestCase):
         self.addCleanup(self.scratch.cleanup)
         self.root = Path(self.scratch.name) / "release source"
         self.root.mkdir()
-        shutil.copyfile(ROOT / "start.sh", self.root / "start.sh")
+        # Preserve the historical v0.11 UAT without using that launcher for live joins.
+        historical = (ROOT / "scripts/tests/fixtures/v011-start.sh.txt").read_bytes()
+        self.assertEqual(hashlib.sha256(historical).hexdigest(),
+                         "0ea99804e30c61a62dc11a5b3113b2696c03ef24d4697e9e2ea72f2307f9e62b")
+        (self.root / "start.sh").write_bytes(historical)
+        (self.root / "scripts").mkdir()
+        shutil.copyfile(ROOT / "scripts/v011_join.py", self.root / "scripts/v011_join.py")
         self.release_dir = self.root / "config/testnet/0.11"
         self.release_dir.mkdir(parents=True)
         self.home = Path(self.scratch.name) / "operator home"
@@ -67,6 +75,28 @@ class PreMainnetLauncherTests(unittest.TestCase):
         self.assertEqual(result.stdout, "", "fake node must not run on rejection")
         self.assertIn(reason, result.stderr)
 
+    def test_current_launcher_never_starts_a_node_or_switches_networks(self):
+        # Even an intact, ready v0.11 configuration and executable cannot start it.
+        shutil.copyfile(ROOT / "start.sh", self.root / "start.sh")
+        for overrides, arguments in (
+            ({}, ()),
+            ({"HEGEMON_NODE_BIN": str(self.node), "HEGEMON_MINE": "1",
+              "HEGEMON_MINER_ADDRESS": ADDRESS["V5"],
+              "HEGEMON_SEEDS": ",".join(self.record["seeds"])}, ()),
+            ({}, ("--network", "mainnet")),
+            ({}, ("--network", "pre-mainnet")),
+        ):
+            with self.subTest(arguments=arguments, mining="HEGEMON_MINE" in overrides):
+                result = self.launch(overrides, arguments)
+                self.assertEqual(result.returncode, 78)
+                self.rejected(result, "pre-mainnet launcher is retired")
+                for hint in ("docs/releases/V0.12.md", "--network mainnet",
+                             "--network-manifest config/mainnet/0.12/smzl.json",
+                             "--listen-addr", "--base-path"):
+                    self.assertIn(hint, result.stderr)
+                self.assertNotIn(ADDRESS["V5"], result.stderr)
+                self.assertEqual(list(self.home.iterdir()), [])
+
     def test_default_is_manifest_bound_sync_only_with_new_state(self):
         result = self.success(self.launch({"HEGEMON_BOOTSTRAP_AUTHORING": "1"}))
         self.assertEqual(result["argv"], [
@@ -84,16 +114,67 @@ class PreMainnetLauncherTests(unittest.TestCase):
 
     def test_mining_requires_explicit_public_recipient(self):
         result = self.success(self.launch({
-            "HEGEMON_MINE": "1", "HEGEMON_MINER_ADDRESS": "public-test-recipient",
+            "HEGEMON_MINE": "1", "HEGEMON_MINER_ADDRESS": ADDRESS["V5"],
         }))
         self.assertEqual(result["env"]["HEGEMON_MINE"], "1")
-        self.assertEqual(result["env"]["HEGEMON_MINER_ADDRESS"], "public-test-recipient")
+        self.assertEqual(result["env"]["HEGEMON_MINER_ADDRESS"], ADDRESS["V5"])
+        self.assertNotIn(ADDRESS["V5"], " ".join(result["argv"]))
+        for value in ("public-test-recipient", ADDRESS["SHORT"], ADDRESS["V5"].upper()):
+            self.rejected(self.launch({"HEGEMON_MINE": "1", "HEGEMON_MINER_ADDRESS": value}),
+                          "shca1 v5")
         for value in ("", " \t "):
             self.rejected(self.launch({"HEGEMON_MINE": "1", "HEGEMON_MINER_ADDRESS": value}),
-                          "HEGEMON_MINER_ADDRESS must")
+                          "Mining requires")
+
+    def test_rotating_mining_passes_explicit_node_flag_and_rejects_conflicts(self):
+        schedule = str(self.home / "solo payouts.json")
+        mining = {"HEGEMON_MINE": "1", "HEGEMON_SOLO_PAYOUT_SCHEDULE": schedule}
+        result = self.success(self.launch(mining))
+        self.assertEqual(result["argv"][-1], "--solo-payout-schedule=" + schedule)
+        self.assertEqual(result["env"]["HEGEMON_MINER_ADDRESS"], "")
+        self.assertEqual(result["env"]["HEGEMON_SEEDS"], ",".join(self.record["seeds"]))
+        self.rejected(self.launch({**mining, "HEGEMON_MINER_ADDRESS": "fixed"}), "select only one")
+        self.rejected(self.launch({**mining, "HEGEMON_SOLO_PAYOUT_SCHEDULE": "   "}), "nonblank")
 
     def test_nonbinary_mining_flag_rejects(self):
         self.rejected(self.launch({"HEGEMON_MINE": "true"}), "HEGEMON_MINE must be 0 or 1")
+
+    def test_interactive_launcher_uses_only_validated_status_response(self):
+        # Both executables are local stubs. A fresh fake home selects create mode.
+        script = self.root / "scripts/start-mining.sh"
+        shutil.copyfile(ROOT / "scripts/start-mining.sh", script)
+        walletd = self.node.with_name("walletd")
+        walletd.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "sys.stdin.readline()\n"
+            "assert json.loads(sys.stdin.readline()) == dict(method='status.get', id=1, params={})\n"
+            "print(os.environ['FAKE_RESPONSE'])\n"
+        )
+        walletd.chmod(0o755)
+        for label, ok, address in (("legacy", True, ADDRESS["SHORT"]), ("failed", False, ADDRESS["V5"]),
+                                   ("watch", True, ADDRESS["V5"]), ("unknown", True, ADDRESS["V5"]),
+                                   ("canonical", True, ADDRESS["V5"])):
+            home = self.home / label
+            home.mkdir()
+            status = {"primaryAddress": address}
+            if label != "unknown":
+                status["walletMode"] = "watch_only" if label == "watch" else "full"
+            response = json.dumps({"id": 1, "ok": ok, "result": status})
+            run = subprocess.run(["bash", str(script)], cwd=home, input="fixture\nfixture\n",
+                                 env={"HOME": str(home), "PATH": os.environ["PATH"],
+                                      "HEGEMON_LOCAL_DEV_MINING": "1", "FAKE_RESPONSE": response},
+                                 text=True, capture_output=True, timeout=10)
+            if label == "canonical":
+                self.assertEqual(run.returncode, 0, run.stderr)
+                result = json.loads(run.stdout.splitlines()[-1])
+                self.assertEqual(result["env"]["HEGEMON_MINER_ADDRESS"], address)
+                self.assertNotIn(address, " ".join(result["argv"]))
+            else:
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn("shca1 v5", run.stderr)
+                self.assertNotIn('"argv"', run.stdout)
+                self.assertFalse((home / ".hegemon-node").exists())
 
     def test_pending_cutover_cannot_be_bypassed_by_environment(self):
         self.record["cutover_status"] = "pending"

@@ -5,8 +5,13 @@
 
 use crate::{DerivedKeys, WalletError};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    sync::OnceLock,
+};
 use synthetic_crypto::{
+    ml_kem::MlKemSecretKey,
     private_note_encryption::{PrivateNoteCiphertextRef, PrivateNoteContext},
     private_note_payload::{NoteState, PrivateNotePayload},
 };
@@ -22,6 +27,15 @@ pub struct IssuedPrivateSpendAddresses {
     /// Compact record of sequential legacy issuance; never expanded on migration.
     legacy_issued_end: u32,
     indices: BTreeSet<u32>,
+    // V22 stores this separately. Trial addresses have never been issued.
+    #[serde(skip)]
+    pub(crate) restore_search: Option<(u32, u32)>,
+    /// One explicitly selected payout child, independent of the root cursor.
+    /// The encrypted envelope stores this outside the frozen registry codec.
+    #[serde(skip)]
+    pub(crate) solo_height: Option<u64>,
+    #[serde(skip)]
+    pub(crate) solo_chain: Option<[u8; 32]>,
 }
 impl core::fmt::Debug for IssuedPrivateSpendAddresses {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -35,6 +49,9 @@ impl Default for IssuedPrivateSpendAddresses {
         Self {
             legacy_issued_end: 1,
             indices: BTreeSet::new(),
+            restore_search: None,
+            solo_height: None,
+            solo_chain: None,
         }
     }
 }
@@ -47,6 +64,9 @@ impl IssuedPrivateSpendAddresses {
         Self {
             legacy_issued_end: end.max(1),
             indices: BTreeSet::new(),
+            restore_search: None,
+            solo_height: None,
+            solo_chain: None,
         }
     }
     pub(crate) fn issued_indices(&self) -> impl Iterator<Item = u32> + '_ {
@@ -86,52 +106,206 @@ pub fn recover_private_spend_note(
     commitment: Digest,
     ciphertext: &[u8],
 ) -> Result<Option<RecoveredPrivateSpendNote>, WalletError> {
-    let mut commitment_bytes = [0u8; 56];
-    for (out, word) in commitment_bytes.chunks_exact_mut(8).zip(commitment) {
-        out.copy_from_slice(&word.to_le_bytes());
+    PrivateSpendScanner {
+        cache: None,
+        ..PrivateSpendScanner::new(keys, issued)
     }
-    let context = PrivateNoteContext::new(relation_digest, chain_id, output_slot, commitment_bytes)
-        .map_err(|_| WalletError::InvalidState("invalid private-spend output context"))?;
-    let ciphertext = PrivateNoteCiphertextRef::from_bytes_exact(ciphertext)
-        .map_err(|_| WalletError::InvalidState("invalid private-spend ciphertext width"))?;
-    // The caller passes a persisted finite set, not an attacker-controlled hint
-    // or an unbounded address search. No public recipient metadata is consumed.
-    for index in issued.issued_indices() {
-        let material = keys.poseidon2_v8_address(index)?;
-        let Ok(plaintext) = ciphertext.decrypt(material.secret_key(), &context) else {
-            continue;
-        };
-        let Ok(payload) = PrivateNotePayload::decode(&plaintext, chain_id) else {
-            continue;
-        };
-        if payload.recipient_index != index {
-            continue;
+    .recover(
+        relation_digest,
+        chain_id,
+        output_slot,
+        commitment,
+        ciphertext,
+    )
+}
+
+pub(crate) type PrivateSpendTrial = (u32, Result<RecoveredPrivateSpendNote, WalletError>);
+
+// This bounds retention only. Trials beyond this many addresses still run.
+pub(crate) const PRIVATE_SPEND_CACHE_LIMIT: usize = 256;
+
+#[derive(zeroize::ZeroizeOnDrop)]
+struct CachedTrialKey {
+    secret: MlKemSecretKey,
+    recipient: [u8; 32],
+}
+
+type TrialSlots = BTreeMap<u32, OnceLock<Box<CachedTrialKey>>>;
+
+/// Owned by one serial block or one parallel page, never by a receipt or the store.
+/// All workers share one immutable registry and one wallet identity. A payout
+/// child has its own scanner and can never use the root's address range.
+pub(crate) struct PrivateSpendScanner<'a> {
+    keys: &'a DerivedKeys,
+    issued: &'a IssuedPrivateSpendAddresses,
+    cache: Option<OnceLock<TrialSlots>>,
+    #[cfg(test)]
+    trial_derivations: std::sync::atomic::AtomicUsize,
+}
+
+impl<'a> PrivateSpendScanner<'a> {
+    pub(crate) fn new(keys: &'a DerivedKeys, issued: &'a IssuedPrivateSpendAddresses) -> Self {
+        Self {
+            keys,
+            issued,
+            cache: Some(OnceLock::new()),
+            #[cfg(test)]
+            trial_derivations: std::sync::atomic::AtomicUsize::new(0),
         }
-        let recipient = poseidon2_v8_words_from_canonical_bytes(material.pk_recipient)
-            .map_err(|_| WalletError::InvalidState("noncanonical local private-spend recipient"))?;
-        if payload.note.recipient_key != recipient {
-            continue;
-        }
-        if validate_stored_payload_owner(&payload, keys).is_err() {
-            continue;
-        }
-        let note = Note {
-            value: payload.note.value,
-            asset_id: payload.note.asset_id,
-            recipient_key: payload.note.recipient_key,
-            authorization_key: payload.note.authorization_key,
-            rho: payload.note.rho,
-            randomness: payload.note.randomness,
-        };
-        if note_commitment(note).ok() != Some(commitment) {
-            continue;
-        }
-        return Ok(Some(RecoveredPrivateSpendNote {
-            address_index: index,
-            payload,
-        }));
     }
-    Ok(None)
+
+    pub(crate) fn restoring(&self) -> bool {
+        self.issued.restore_search.is_some()
+    }
+
+    fn extra(&self) -> impl Iterator<Item = u32> + '_ {
+        self.issued
+            .restore_search
+            .into_iter()
+            .flat_map(|(start, end)| start..=end)
+            .filter(|&index| !self.issued.contains(index))
+    }
+
+    // Allocate the bounded local index map only after an output needs trials.
+    // Each secret is separately boxed so inserting it doesn't relocate other keys.
+    fn slot(&self, index: u32) -> Option<&OnceLock<Box<CachedTrialKey>>> {
+        self.cache
+            .as_ref()?
+            .get_or_init(|| {
+                self.issued
+                    .issued_indices()
+                    .chain(self.extra())
+                    .take(PRIVATE_SPEND_CACHE_LIMIT)
+                    .map(|i| (i, OnceLock::new()))
+                    .collect()
+            })
+            .get(&index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trial_stats(&self) -> (usize, usize) {
+        let entries = self.cache.as_ref().and_then(OnceLock::get).map_or(0, |m| {
+            m.values().filter(|slot| slot.get().is_some()).count()
+        });
+        (
+            entries,
+            self.trial_derivations
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    pub(crate) fn recover(
+        &self,
+        relation_digest: [u8; 48],
+        chain_id: [u8; 32],
+        output_slot: u8,
+        commitment: Digest,
+        ciphertext: &[u8],
+    ) -> Result<Option<RecoveredPrivateSpendNote>, WalletError> {
+        self.trials(
+            relation_digest,
+            chain_id,
+            output_slot,
+            commitment,
+            ciphertext,
+        )?
+        .next()
+        .map(|(_, result)| result)
+        .transpose()
+    }
+
+    /// First result matches serial recovery. Keep every possible higher priority
+    /// restore hit until the ordered pass resolves discoveries from earlier blocks.
+    pub(crate) fn trials<'s>(
+        &'s self,
+        relation_digest: [u8; 48],
+        chain_id: [u8; 32],
+        output_slot: u8,
+        commitment: Digest,
+        ciphertext: &'s [u8],
+    ) -> Result<impl Iterator<Item = PrivateSpendTrial> + 's, WalletError> {
+        let keys = self.keys;
+        let issued = self.issued;
+        let mut commitment_bytes = [0u8; 56];
+        for (out, word) in commitment_bytes.chunks_exact_mut(8).zip(commitment) {
+            out.copy_from_slice(&word.to_le_bytes());
+        }
+        let context =
+            PrivateNoteContext::new(relation_digest, chain_id, output_slot, commitment_bytes)
+                .map_err(|_| WalletError::InvalidState("invalid private-spend output context"))?;
+        let ciphertext = PrivateNoteCiphertextRef::from_bytes_exact(ciphertext)
+            .map_err(|_| WalletError::InvalidState("invalid private-spend ciphertext width"))?;
+        // The caller passes a persisted finite set, not an attacker-controlled hint
+        // or an unbounded address search. No public recipient metadata is consumed.
+        let extra = self.extra();
+        let trial = move |index| -> Result<_, WalletError> {
+            let fresh;
+            let slot = self.slot(index);
+            let (secret, recipient_bytes) = if let Some(hit) = slot.and_then(OnceLock::get) {
+                (&hit.secret, hit.recipient)
+            } else {
+                fresh = keys.poseidon2_v8_address(index)?;
+                #[cfg(test)]
+                self.trial_derivations
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(slot) = slot {
+                    // Racing workers may derive the same key. Only one copy survives,
+                    // and a losing worker drops its zeroizing copy immediately.
+                    let _ = slot.set(Box::new(CachedTrialKey {
+                        secret: fresh.secret_key().clone(),
+                        recipient: fresh.pk_recipient,
+                    }));
+                }
+                (fresh.secret_key(), fresh.pk_recipient)
+            };
+            let Ok(plaintext) = ciphertext.decrypt(secret, &context) else {
+                return Ok(None);
+            };
+            let Ok(payload) = PrivateNotePayload::decode(&plaintext, chain_id) else {
+                return Ok(None);
+            };
+            if payload.recipient_index != index {
+                return Ok(None);
+            }
+            let recipient =
+                poseidon2_v8_words_from_canonical_bytes(recipient_bytes).map_err(|_| {
+                    WalletError::InvalidState("noncanonical local private-spend recipient")
+                })?;
+            if payload.note.recipient_key != recipient {
+                return Ok(None);
+            }
+            if validate_stored_payload_owner(&payload, keys).is_err() {
+                return Ok(None);
+            }
+            let note = Note {
+                value: payload.note.value,
+                asset_id: payload.note.asset_id,
+                recipient_key: payload.note.recipient_key,
+                authorization_key: payload.note.authorization_key,
+                rho: payload.note.rho,
+                randomness: payload.note.randomness,
+            };
+            if note_commitment(note).ok() != Some(commitment) {
+                return Ok(None);
+            }
+            Ok(Some(RecoveredPrivateSpendNote {
+                address_index: index,
+                payload,
+            }))
+        };
+        // A discovery can insert a smaller index before the first issued hit
+        // (including an error), but cannot change the order of issued addresses.
+        // A lookahead address may also pass every other unissued address.
+        let first = issued
+            .issued_indices()
+            .find_map(|i| trial(i).transpose().map(|r| (i, r)));
+        let limit = first.as_ref().map(|(i, _)| *i);
+        Ok(first.into_iter().chain(
+            extra
+                .take_while(move |i| limit.is_none_or(|end| *i < end))
+                .filter_map(move |i| trial(i).transpose().map(|r| (i, r))),
+        ))
+    }
 }
 
 /// Exact authenticated payload retained only inside the encrypted wallet file.
@@ -145,6 +319,10 @@ pub struct StoredPrivateSpendNote {
     pub nullifier: Digest,
     pub spent: bool,
     payload: Vec<u8>,
+    /// Absolute payout-schedule height, independent of the payment's block.
+    /// The encrypted envelope binds this separately to the note occurrence.
+    #[serde(skip)]
+    pub(crate) solo_height: Option<u64>,
 }
 impl core::fmt::Debug for StoredPrivateSpendNote {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -168,15 +346,34 @@ impl StoredPrivateSpendNote {
             .map_err(|_| WalletError::InvalidState("private stored payload invalid"))
     }
     pub(crate) fn validate(&self, keys: &DerivedKeys) -> Result<(), WalletError> {
+        self.spending_keys(keys).map(drop)
+    }
+
+    /// Validate the occurrence against its actual spending authority. A child
+    /// marker is local metadata and never grants authority by itself.
+    pub(crate) fn spending_keys<'a>(
+        &self,
+        root: &'a DerivedKeys,
+    ) -> Result<Cow<'a, DerivedKeys>, WalletError> {
         let payload = self.opening()?;
-        validate_stored_payload_owner(&payload, keys)?;
+        let owner = match self.solo_height {
+            None => Cow::Borrowed(root),
+            Some(height)
+                if height > 0
+                    && payload.recipient_index == 0
+                    && matches!(&payload.state, NoteState::Ordinary { .. }) =>
+            {
+                Cow::Owned(root.solo_payout_keys(self.chain_id, height))
+            }
+            Some(_) => return Err(WalletError::InvalidState("invalid private payout child")),
+        };
         let recovered = RecoveredPrivateSpendNote {
             address_index: payload.recipient_index,
             payload,
         };
         let rebuilt = Self::new(
             recovered,
-            keys,
+            &owner,
             self.chain_id,
             self.commitment,
             self.position,
@@ -188,7 +385,7 @@ impl StoredPrivateSpendNote {
                 "private stored nullifier mismatch",
             ));
         }
-        Ok(())
+        Ok(owner)
     }
     pub(crate) fn new(
         recovered: RecoveredPrivateSpendNote,
@@ -236,6 +433,7 @@ impl StoredPrivateSpendNote {
             nullifier,
             spent: false,
             payload: plaintext.as_bytes().to_vec(),
+            solo_height: None,
         })
     }
 }
@@ -308,8 +506,14 @@ pub(crate) fn validate_stored_payload_owner(
             ));
         }
     } else if let NoteState::Policy(policy) = &payload.state {
-        if !policy.branches.iter().any(|branch| branch.enabled == 1 && branch.authority == authority) {
-            return Err(WalletError::InvalidState("policy payload has no local branch authority"));
+        if !policy
+            .branches
+            .iter()
+            .any(|branch| branch.enabled == 1 && branch.authority == authority)
+        {
+            return Err(WalletError::InvalidState(
+                "policy payload has no local branch authority",
+            ));
         }
     } else {
         if recipient != payload.note.recipient_key {
@@ -447,7 +651,6 @@ pub(crate) mod refund_custody_tests {
     }
 }
 
-
 #[cfg(test)]
 mod policy_custody_tests {
     use super::*;
@@ -459,7 +662,8 @@ mod policy_custody_tests {
         let first = RootSecret::from_bytes([101; 32]).derive();
         let second = RootSecret::from_bytes([102; 32]).derive();
         let authority = |keys: &DerivedKeys| {
-            poseidon2_v8_single_key_authorization_digest(keys.spend.poseidon2_v8_words().unwrap()).unwrap()
+            poseidon2_v8_single_key_authorization_digest(keys.spend.poseidon2_v8_words().unwrap())
+                .unwrap()
         };
         let recipient = first.poseidon2_v8_address(7).unwrap();
         let mut payload = PrivateNotePayload {
@@ -467,7 +671,8 @@ mod policy_custody_tests {
             note: NoteOpening {
                 value: 100,
                 asset_id: 0,
-                recipient_key: poseidon2_v8_words_from_canonical_bytes(recipient.pk_recipient).unwrap(),
+                recipient_key: poseidon2_v8_words_from_canonical_bytes(recipient.pk_recipient)
+                    .unwrap(),
                 authorization_key: [0; 4],
                 rho: [4; 4],
                 randomness: [0, 0, 0, 5],
@@ -509,18 +714,29 @@ mod policy_custody_tests {
             authorization_key: note.authorization_key,
             rho: note.rho,
             randomness: note.randomness,
-        }).unwrap()
+        })
+        .unwrap()
     }
 
     #[test]
     fn distinct_policy_controllers_share_commitment_and_nullifier_without_sharing_spend_keys() {
         let (first, second, mut payload) = fixture();
         let cm = commitment(&payload);
-        let first_copy = PrivateNotePayload::decode(&payload.encode([1; 32]).unwrap(), [1; 32]).unwrap();
+        let first_copy =
+            PrivateNotePayload::decode(&payload.encode([1; 32]).unwrap(), [1; 32]).unwrap();
         let first_note = StoredPrivateSpendNote::new(
-            RecoveredPrivateSpendNote { address_index: 7, payload: first_copy },
-            &first, [1; 32], cm, 17, 101, [8; 32],
-        ).unwrap();
+            RecoveredPrivateSpendNote {
+                address_index: 7,
+                payload: first_copy,
+            },
+            &first,
+            [1; 32],
+            cm,
+            17,
+            101,
+            [8; 32],
+        )
+        .unwrap();
         first_note.validate(&first).unwrap();
 
         // The second holder imports the same authenticated opening, changing
@@ -529,34 +745,69 @@ mod policy_custody_tests {
         // must be identical across the two independent controllers.
         payload.recipient_index = 9;
         validate_stored_payload_owner(&payload, &second).unwrap();
-        let second_copy = PrivateNotePayload::decode(&payload.encode([1; 32]).unwrap(), [1; 32]).unwrap();
+        let second_copy =
+            PrivateNotePayload::decode(&payload.encode([1; 32]).unwrap(), [1; 32]).unwrap();
         let second_note = StoredPrivateSpendNote::new(
-            RecoveredPrivateSpendNote { address_index: 9, payload: second_copy },
-            &second, [1; 32], cm, 17, 101, [8; 32],
-        ).unwrap();
+            RecoveredPrivateSpendNote {
+                address_index: 9,
+                payload: second_copy,
+            },
+            &second,
+            [1; 32],
+            cm,
+            17,
+            101,
+            [8; 32],
+        )
+        .unwrap();
         second_note.validate(&second).unwrap();
         assert_eq!(first_note.commitment, second_note.commitment);
         assert_eq!(first_note.nullifier, second_note.nullifier);
-        assert_ne!(first.spend.poseidon2_v8_words().unwrap(), second.spend.poseidon2_v8_words().unwrap());
+        assert_ne!(
+            first.spend.poseidon2_v8_words().unwrap(),
+            second.spend.poseidon2_v8_words().unwrap()
+        );
 
         let unrelated = RootSecret::from_bytes([103; 32]).derive();
         assert!(validate_stored_payload_owner(&payload, &unrelated).is_err());
         assert!(second_note.validate(&unrelated).is_err());
         assert!(payload.encode([2; 32]).is_err());
 
-        let wrong_chain_copy = PrivateNotePayload::decode(&payload.encode([1; 32]).unwrap(), [1; 32]).unwrap();
+        let wrong_chain_copy =
+            PrivateNotePayload::decode(&payload.encode([1; 32]).unwrap(), [1; 32]).unwrap();
         assert!(StoredPrivateSpendNote::new(
-            RecoveredPrivateSpendNote { address_index: 9, payload: wrong_chain_copy },
-            &second, [2; 32], cm, 17, 101, [8; 32],
-        ).is_err());
+            RecoveredPrivateSpendNote {
+                address_index: 9,
+                payload: wrong_chain_copy
+            },
+            &second,
+            [2; 32],
+            cm,
+            17,
+            101,
+            [8; 32],
+        )
+        .is_err());
 
-        let mut changed = PrivateNotePayload::decode(&payload.encode([1; 32]).unwrap(), [1; 32]).unwrap();
-        let NoteState::Policy(policy) = &mut changed.state else { panic!("policy fixture") };
+        let mut changed =
+            PrivateNotePayload::decode(&payload.encode([1; 32]).unwrap(), [1; 32]).unwrap();
+        let NoteState::Policy(policy) = &mut changed.state else {
+            panic!("policy fixture")
+        };
         policy.branches[1].not_before += 1;
         assert!(changed.encode([1; 32]).is_err());
         assert!(StoredPrivateSpendNote::new(
-            RecoveredPrivateSpendNote { address_index: 9, payload: changed },
-            &second, [1; 32], cm, 17, 101, [8; 32],
-        ).is_err());
+            RecoveredPrivateSpendNote {
+                address_index: 9,
+                payload: changed
+            },
+            &second,
+            [1; 32],
+            cm,
+            17,
+            101,
+            [8; 32],
+        )
+        .is_err());
     }
 }

@@ -49,6 +49,9 @@ p budgets.
 
 ## `wallet/`
 
+- The v0.12 receiver format is v5 only, with suite 7 and the full V8 authorization commitment. A canonical lowercase `shca1` Bech32m address has 2,672 characters encoding a 1,663-byte payload. Validate the complete encoding with the wallet decoder. Do not accept older versions or repair truncated input.
+- On an existing full store, `private-spend --wallet PATH bootstrap-address --index N` records the index offline and returns a JSON object containing `address_index` and `address`. Index zero is the primary address. Repeating the same index does not rotate it.
+
 - Rust crate `wallet` exposes CLI subcommands via `clap` definitions in `wallet/src/bin/wallet.rs`, covering offline helpers and native node RPC flows.
 - `wallet payment-proof purge` manages retained outgoing disclosure records. `payment-proof create|verify` are fail-closed compatibility tombstones because no disclosure proof backend ships.
 - `wallet node-sync`, `wallet node-daemon`, and `wallet node-send` are the native node RPC paths for live wallets. One-shot commands accept the native node's plaintext `http://` JSON-RPC endpoint as well as `ws://`; subscription-backed daemon mode still requires `ws://`. PQ-only release wallets reject `https://` and `wss://`; put remote access behind an external PQ-safe transport or host control plane.
@@ -62,6 +65,7 @@ p budgets.
 - `walletd` is a sidecar daemon that speaks newline-delimited JSON over stdin/stdout for GUI clients.
 - Requests: `{ id, method, params }`. Responses: `{ id, ok, result?, error?, error_code? }`. `error_code` is snake_case.
 - `status.get` returns `protocolVersion`, `capabilities`, `walletMode`, `storePath`, balances, `pending` entries (still in mempool), `recent` confirmed outgoing entries, note summary, `noteDetails` for recovered inbound notes, `noteAccounting` totals by asset/status, and `genesisHash`.
+- In v0.12, `status.get` exposes `primaryAddress` for `walletMode = "full"`. In `"watch_only"` mode address issuance is unavailable. Treat `—` as a display placeholder. Disable address copying, receiving and payout selection whenever the address is unavailable. Never build a destination from viewing-key material.
 - `sync.once` and `tx.send` mirror the wallet CLI flows without log parsing. `disclosure.list` remains available for local records; `disclosure.create|verify` return an unavailable error and `status.get` reports `capabilities.disclosure = false`.
 - Private multisig requests are `multisig.localSignerTag`, `multisig.accountCreate`, `multisig.accountExportPrivate`, `multisig.accountImportPrivate`, `multisig.accountList`, `multisig.noteList`, `multisig.openingExportPrivate`, `multisig.openingImportPrivate`, `multisig.valueLockSubmit`, `multisig.finalPlan`, `multisig.setupSubmit`, `multisig.approvalSubmit`, `multisig.finalSubmit`, `multisig.approvalCreate`, `multisig.approvalImport`, and `multisig.finalize`. The canonical custody flow is value-lock submit, setup submit for the returned `intentDigest`, approval submit until the hidden threshold is reached, then final submit. `multisig.localSignerTag` returns each signer-tag limb as a fixed-width hex string so JavaScript clients do not lose `u64` precision. `multisig.accountCreate` accepts `policySignerTags: [[hex-string; 5]; 1..=6]` and `threshold: 1..=policySignerTags.length`; legacy numeric limbs are still accepted for non-JavaScript callers. The scalar signer-id API is not exposed. The `*Private` methods move encrypted-wallet private descriptors/openings between signer wallets over an operator-controlled off-chain channel and must not be published as transaction data.
 - The daemon holds an exclusive `<store>.lock` file to prevent concurrent access to the same wallet store.
@@ -89,9 +93,21 @@ p budgets.
 
 Hegemon-specific RPC methods exposed on the native JSON-RPC server:
 
-Native HTTP JSON-RPC rejects request bodies above 8 MiB and caps in-flight RPC
-requests at 8. Chunk DA sidecar staging uploads rather than sending one large
-aggregate JSON body.
+Native HTTP JSON-RPC retains its 8 MiB normal body limit and existing resource
+bounds. The opt-in `--rpc-methods=public-submit` policy has a separate finite
+public request budget (default 4), general per-IP budget (60 HTTP attempts plus
+additional batch items/minute), per-IP submission budget (6 attempts/minute),
+and public submission concurrency (1, no permit waiting queue). General charging
+precedes body parsing; malformed, oversized and timed-out HTTP attempts count.
+Worker/response-body ownership retains request capacity until work finishes and
+the response body is consumed or dropped. Scheduling/lock waits, socket counts,
+OS buffers and remote acknowledgement are not bounded by a time guarantee.
+The default and `auto` remain
+safe. See [public wallet integration](PUBLIC_SUBMIT_WALLET_INTEGRATION.md) for
+transport identity, CORS, exact limits and retry semantics. Privileged DA sidecar
+uploads remain local/operator-only; public clients need self-contained inline
+requests. An explicitly source-authorized Development recovery route's separate
+body allowance does not grant public-submit access to that action family.
 
 - `hegemon_miningStatus() -> MiningStatus`
 - `hegemon_startMining(params?: { threads: number }) -> MiningControlResponse`
@@ -104,10 +120,11 @@ aggregate JSON body.
 - `hegemon_submitPoolShare(request: { worker_name: String, nonce: String, pre_hash: String, parent_hash: String, height: u64, auth_token?: String }) -> SubmitPoolShareResponse`
 - `hegemon_poolStatus(params?: { auth_token?: String }) -> PoolStatusResponse`
 - `hegemon_submitTransaction(...) -> { success: false, error: String }`
-  - Disabled compatibility stub. Wallets and applications must use `hegemon_submitAction` for live native protocol actions.
+  - Disabled compatibility stub, omitted from `rpc_methods` discovery; its direct-call refusal remains compatible. Wallets and applications must use `hegemon_submitAction` for live native protocol actions.
 - `hegemon_submitAction(request: NativeActionRequest) -> SubmitActionResponse`
-  - Unsafe-only local/operator submission. Shielded transfers complete canonical payload/state checks and full independent native `tx_leaf` verification before any sled or in-memory mempool write. Candidate-artifact and coinbase submissions are rejected; coinbase is authored only inside mining.
-  - Proof admission is arrival-time-insensitive single-flight with bounded negative caching and one reserved local verifier lane. A capacity response is retryable; deterministic invalid-proof responses are cached briefly to suppress repeated verifier work. Block import still re-verifies the artifact.
+  - Local `unsafe` retains existing action routing. Opt-in `public-submit` permits only the existing shielded-pool PrivateSpend family 1/action 15, subject to unchanged source/network/version capability checks. Its hidden ordinary/HTLC/policy/treasury witness branches are not distinguishable by RPC. Other explicit families, candidate artifacts and coinbase remain unavailable on this public path.
+  - Canonical payload/state checks and independent proof verification precede mempool staging. Inline proof/action bytes and action identity are preserved. Existing single-flight and bounded negative-cache checks remain; public verification uses separate capacity and cannot take reserved local permits. Block import still re-verifies the artifact.
+  - Each submission in a batch consumes admission independently. Capacity denial is explicit; timeout/disconnection does not prove rejection. Retain uncertain inputs and reconcile/retry the same action bytes rather than creating another spend.
 - `hegemon_consensusStatus() -> ConsensusStatus`
 - `hegemon_isValidAnchor(anchor_hex: String) -> bool`
   - Read-only wallet precheck. Accepts a 48-byte commitment-tree root as hex, with or without `0x`, and returns whether the native commitment tree recognizes it.

@@ -38,16 +38,16 @@ def main() -> None:
     target_root.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="release-manifest-test-", dir=target_root) as raw:
         temp = Path(raw)
-        source = Path("/bin/echo")
-        if not source.is_file():
-            raise SystemExit("release artifact manifest test requires /bin/echo")
-        executable = source.read_bytes()
+        # Distribution utilities can be aliases of one multicall executable.
+        # Compile four distinct native samples with the existing pinned compiler.
         binaries = [temp / "hegemon-node", temp / "wallet", temp / "walletd", temp / "private-spend"]
-        # Multicall systems can ship byte-identical copies of different commands.
-        # Give each fixture distinct bytes after the native executable header.
-        for destination in binaries:
-            destination.write_bytes(executable + destination.name.encode("ascii"))
-            destination.chmod(0o755)
+        for index, destination in enumerate(binaries):
+            subprocess.run(
+                ["rustc", "--edition=2021", "--crate-name", f"fixture_{index}",
+                 "-", "-o", str(destination)],
+                input='fn main() { println!("fixture ' + str(index) + '"); }',
+                text=True, check=True, timeout=90,
+            )
 
         specs = [
             f"hegemon-node:hegemon-node:{binaries[0]}",
@@ -158,7 +158,9 @@ def main() -> None:
         shutil.copyfile(binaries[0], binaries[1])
         binaries[1].chmod(0o755)
         expect_rejection(
-            lambda: manifest.create_manifest(ROOT, temp / "duplicate-digest.json", host_triple(), specs),
+            lambda: manifest.create_manifest(
+                ROOT, temp / "duplicate-digest.json", host_triple(), specs
+            ),
             "SHA-256 digests must be distinct",
         )
         expect_rejection(

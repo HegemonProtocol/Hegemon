@@ -154,7 +154,10 @@ WARNINGS=0
 BINARY_PROFILE_CHECKED=false
 BINARY_PROFILE_AUTHORIZED=false
 BINARY_PRIVATE_LAUNCH_AUTHORIZED=false
+BINARY_MAINTENANCE_AUTHORIZED=false
 BINARY_CURRENT_BACKEND_ATTESTED=false
+BINARY_COMBINED_SOFTWARE_CANDIDATE_ATTESTED=false
+BINARY_NTIME_SOFTWARE_CANDIDATE_ATTESTED=false
 
 if [ -n "${HEGEMON_LEAN_RELEASE_PQ_BINARY_POLICY_VECTORS:-}" ]; then
     echo "=== Step 0: Lean Release PQ Binary Policy Vector Check ==="
@@ -215,29 +218,6 @@ filter_reject_only_matches() {
         fi
         printf '%s\n' "$match"
     done
-}
-
-# strings also emits short printable runs from machine instructions. Keep
-# case-insensitive matches for KZG in context and in structured identifiers.
-# An isolated acronym needs conventional spelling to count as text.
-filter_forbidden_binary_metadata() {
-    LC_ALL=C awk '
-        {
-            folded = tolower($0)
-            if (folded ~ /(^|[^[:alnum:]_])pallas([^[:alnum:]_]|$)|(^|[^[:alnum:]_])vesta([^[:alnum:]_]|$)|(^|[^[:alnum:]_.])rsa([^[:alnum:]]|$)|(^|[^[:alnum:]])rsa_|(^|[^[:alnum:]_])plonk([^[:alnum:]_y]|$)/) {
-                print
-                next
-            }
-            if (folded ~ /(^|[^[:alnum:]])kzg([0-9]+|_[[:alnum:]_]+|commitment|proof)([^[:alnum:]_]|$)/) {
-                print
-                next
-            }
-            if (folded ~ /(^|[^[:alnum:]_])kzg([^[:alnum:]_]|$)/ &&
-                (folded !~ /^[^[:alnum:]_]*kzg[^[:alnum:]_]*$/ || $0 ~ /kzg|Kzg|KZG/)) {
-                print
-            }
-        }
-    '
 }
 
 search_source_pattern() {
@@ -373,10 +353,34 @@ fi
 echo "=== Step 3: Native Binary Symbol Scan ==="
 echo ""
 
-# The strict legacy route remains first. The private route has its own source-
-# owned final artifact authority; an exact refusal alone can never authorize it.
+# v0.12 requires the independently pinned source and native lifecycle decision.
+# Keep the historical paths separate, including their diagnostic mode.
 release_crypto_profile() {
     local legacy_output private_output
+    if [ -e "$PROJECT_ROOT/config/mainnet/0.12" ] || \
+        [ -e "$PROJECT_ROOT/scripts/check_v012_release.py" ] || \
+        grep -Fq 'RELEASE_VERSION: &str = "0.12.' "$PROJECT_ROOT/protocol/versioning/src/lib.rs"; then
+        if [ "$ALLOW_UNAPPROVED_PROFILE" != false ]; then
+            printf '%s\n' "v0.12 release audit requires production authorization" >&2
+            return 1
+        fi
+        if ! private_output=$(python3 -I -B "$PROJECT_ROOT/scripts/check_release_crypto_profile.py" \
+            --manifest "$BINARY_MANIFEST" --require-executed --smzl-distribution); then
+            return 1
+        fi
+        if [ -z "$private_output" ] || [ "$(type -t python3)" != file ]; then
+            printf '%s\n' "v0.12 requires independent review and a verified receipt" >&2
+            return 1
+        fi
+        local rechecked
+        if ! rechecked=$(python3 -I -B "$PROJECT_ROOT/scripts/check_v012_release.py" \
+            verify-profile "$BINARY_MANIFEST" <<< "$private_output") || [ "$private_output" != "$rechecked" ]; then
+            printf '%s\n' "v0.12 independent review or profile mismatch" >&2
+            return 1
+        fi
+        printf '%s\n' "$rechecked"
+        return 0
+    fi
     if legacy_output=$(python3 "$PROJECT_ROOT/scripts/check_release_crypto_profile.py" "${PROFILE_ARGS[@]}" 2>&1); then
         printf '%s\n' "$legacy_output"
         return 0
@@ -411,19 +415,91 @@ if [ "$REQUIRE_BINARY" = true ]; then
         PROFILE_ARGS=(--manifest "$BINARY_MANIFEST" --require-executed) && \
         { [ "$ALLOW_UNAPPROVED_PROFILE" = false ] || PROFILE_ARGS+=(--allow-unapproved-profile); } && \
         PROFILE_RESULT=$(release_crypto_profile) && \
-        PROFILE_SCOPE=$(python3 -c 'import json, sys
+        PROFILE_SCOPE=$(python3 -c 'import json, re, sys
 p = json.load(sys.stdin)
 if p.get("passed") is not True:
     raise SystemExit("release profile did not pass")
 if p.get("production_authority") is True and p.get("mode") == "executed":
     print("legacy")
+elif (p.get("mode") == "executed-smzl-maintenance"
+      and p.get("authorization_scope") == "v0.12.3-maintenance-public-issuance"
+      and p.get("production_authority") is False and p.get("public_cutover_authorized") is False
+      and p.get("private_spend_launch_authority") is False
+      and p.get("maintenance_distribution_authority") is True
+      and p.get("receipt", {}).get("schema") == "hegemon.smzl.maintenance-authorization.v1"
+      and p["receipt"].get("artifact_authorized") is True
+      and p["receipt"].get("source_authorized") is True
+      and p["receipt"].get("treasury_custody_verified") is False
+      and p["receipt"].get("public_cutover_authorized") is False):
+    print("maintenance")
+elif (p.get("mode") == "executed-smzl-release"
+      and p.get("authorization_scope") == "v0.12-smzl-reviewed-source-and-native-lifecycle"
+      and p.get("production_authority") is False and p.get("public_cutover_authorized") is False
+      and p.get("private_spend_launch_authority") is True
+      and p.get("receipt", {}).get("schema") == "hegemon.smzl.authorization.v1"
+      and p["receipt"].get("artifact_authorized") is True
+      and p["receipt"].get("source_authorized") is True
+      and p["receipt"].get("public_cutover_authorized") is False):
+    print("private")
 elif (p.get("production_authority") is False and p.get("private_spend_launch_authority") is True
       and p.get("mode") == "executed-private-spend-launch"
       and p.get("authorization_scope") == "source-owned-current86-private-spend-launch"):
     print("private")
+elif (p.get("mode") == "executed-ntime-rolling-software-candidate"
+      and p.get("authorization_scope") == "exact-v0115-premainnet-source-proof-h0-and-ntime-lifecycle"
+      and p.get("software_version") == "0.11.5"
+      and all(p.get(field) is False for field in (
+          "production_authority", "private_spend_launch_authority", "current_network_G8_qualified",
+          "production_authorized", "deployment_verified", "public_cutover_authorized",
+          "mainnet_authorized", "activation_authorized", "physical_asic_qualified",
+          "cryptographic_security_approved"))
+      and all(p.get(field) is True for field in (
+          "actual_new_binary_proof_verification", "affected_lifecycle_verified", "fresh_ntime_lifecycle_verified"))
+      and all(isinstance(p.get(field), str) and re.fullmatch("[0-9a-f]{64}", p[field])
+              for field in ("candidate_binding_sha256", "source_inventory_sha256", "artifact_manifest_sha256"))
+      and isinstance(p.get("artifact_sha256"), dict)
+      and set(p["artifact_sha256"]) == {"hegemon-node", "wallet", "walletd", "private-spend"}
+      and all(isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
+              for value in p["artifact_sha256"].values())
+      and isinstance(p.get("target_triple"), str)
+      and re.fullmatch("[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+){2,3}", p["target_triple"])
+      and isinstance(p.get("identity"), dict)
+      and p["identity"].get("schema") == "hegemon.private-spend.native-launch-identity.v2"
+      and p["identity"].get("kind") == "PrivateSpend"
+      and p["identity"].get("network_profile") == "pre-mainnet"
+      and p["identity"].get("relation_id") == "Hegemon.PrivateSpend.BoundedPolicy.CompFF01.Packed.v4"
+      and type(p["identity"].get("public_words")) is int and p["identity"]["public_words"] == 86
+      and all(isinstance(p["identity"].get(field), str)
+              and re.fullmatch("[0-9a-f]{%d}" % length, p["identity"][field])
+              for field, length in (("chain_id", 64), ("genesis_hash", 64),
+                                    ("manifest_digest", 128), ("relation_digest", 128)))):
+    print("ntime-software-candidate")
+elif (p.get("mode") == "executed-combined-upgrade-software-candidate"
+      and all(p.get(field) is False for field in (
+          "production_authority", "private_spend_launch_authority", "current_network_G8_qualified",
+          "public_cutover_authorized", "mainnet_authorized", "activation_authorized", "physical_asic_qualified"))
+      and p.get("actual_new_binary_proof_verification") is True
+      and p.get("affected_lifecycle_verified") is True
+      and all(isinstance(p.get(field), str) and re.fullmatch("[0-9a-f]{64}", p[field])
+              for field in ("candidate_binding_sha256", "artifact_manifest_sha256"))
+      and isinstance(p.get("target_triple"), str)
+      and re.fullmatch("[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+){2,3}", p["target_triple"])
+      and isinstance(p.get("identity"), dict)
+      and p["identity"].get("schema") == "hegemon.private-spend.native-launch-identity.v2"
+      and p["identity"].get("kind") == "PrivateSpend"
+      and p["identity"].get("network_profile") == "pre-mainnet"
+      and p["identity"].get("relation_id") == "Hegemon.PrivateSpend.BoundedPolicy.CompFF01.Packed.v4"
+      and type(p["identity"].get("public_words")) is int and p["identity"]["public_words"] == 86
+      and all(isinstance(p["identity"].get(field), str)
+              and re.fullmatch("[0-9a-f]{%d}" % length, p["identity"][field])
+              for field, length in (("chain_id", 64), ("genesis_hash", 64),
+                                    ("manifest_digest", 128), ("relation_digest", 128)))):
+    print("combined-software-candidate")
 elif (p.get("production_authority") is False and p.get("private_spend_launch_authority") is False
-      and p.get("mode") == "executed-exact-source-backend-h0"
-      and p.get("authorization_scope") == "exact-current-source-current-binary-backend-and-h0-only"
+      and (p.get("mode"), p.get("authorization_scope")) in (
+          ("executed-exact-source-backend-h0", "exact-current-source-current-binary-backend-and-h0-only"),
+          ("executed-exact-sync-import-source-backend-h0", "exact-sync-import-source-current-binary-backend-and-h0-only"),
+          ("executed-exact-v0113-premainnet-source-backend-h0", "exact-v0113-premainnet-source-current-binary-backend-and-h0-only"))
       and p.get("actual_new_binary_proof_verification") is True
       and p.get("current_network_G8_qualified") is False
       and p.get("fresh_network_lifecycle_verified") is False
@@ -440,10 +516,16 @@ else:
         BINARY_PROFILE_CHECKED=true
         if [ "$PROFILE_SCOPE" = legacy ]; then
             BINARY_PROFILE_AUTHORIZED=true
+        elif [ "$PROFILE_SCOPE" = maintenance ]; then
+            BINARY_MAINTENANCE_AUTHORIZED=true
         elif [ "$PROFILE_SCOPE" = private ]; then
             BINARY_PRIVATE_LAUNCH_AUTHORIZED=true
         elif [ "$PROFILE_SCOPE" = current-backend ]; then
             BINARY_CURRENT_BACKEND_ATTESTED=true
+        elif [ "$PROFILE_SCOPE" = combined-software-candidate ]; then
+            BINARY_COMBINED_SOFTWARE_CANDIDATE_ATTESTED=true
+        elif [ "$PROFILE_SCOPE" = ntime-software-candidate ]; then
+            BINARY_NTIME_SOFTWARE_CANDIDATE_ATTESTED=true
         fi
     else
         echo -e "${RED}❌ RELEASE ARTIFACT ATTESTATION FAILED${NC}"
@@ -465,7 +547,7 @@ if [ -f "$release_bin" ]; then
                 | filter_transparent_metadata_matches binary \
                 || true
             strings "$release_bin" 2>/dev/null \
-                | filter_forbidden_binary_metadata \
+                | grep -iE "(^|[^[:alnum:]_])pallas([^[:alnum:]_]|$)|(^|[^[:alnum:]_])vesta([^[:alnum:]_]|$)|(^|[^[:alnum:]_.])rsa([^[:alnum:]]|$)|(^|[^[:alnum:]])rsa_|(^|[^[:alnum:]_])plonk([^[:alnum:]_y]|$)|(^|[^[:alnum:]_])kzg([^[:alnum:]_]|$)" \
                 || true
         )
         if [ -n "$symbol_matches" ]; then
@@ -520,10 +602,16 @@ fi
 
 # Check the exact release artifacts report the production SmallWood path.
 echo -n "Checking shielded protocol uses SmallWood STARK/FRI proofs... "
-if [ "$BINARY_PRIVATE_LAUNCH_AUTHORIZED" = true ]; then
+if [ "$BINARY_MAINTENANCE_AUTHORIZED" = true ]; then
+    echo -e "${GREEN}✅ v0.12.3 distribution and public rewards attested. Treasury custody, launch and public cutover remain outside scope.${NC}"
+elif [ "$BINARY_PRIVATE_LAUNCH_AUTHORIZED" = true ]; then
     echo -e "${GREEN}✅ Current private CompFF01 profile attested; legacy global profile authority remains false${NC}"
 elif [ "$BINARY_CURRENT_BACKEND_ATTESTED" = true ]; then
     echo -e "${GREEN}✅ Exact current-source binary backend proofs and H0 attested; fresh-network G8 and launch authority remain false${NC}"
+elif [ "$BINARY_COMBINED_SOFTWARE_CANDIDATE_ATTESTED" = true ]; then
+    echo -e "${GREEN}✅ Combined software candidate proofs, H0 and affected lifecycle attested; production, launch, activation, mainnet, public cutover and physical ASIC authority remain false${NC}"
+elif [ "$BINARY_NTIME_SOFTWARE_CANDIDATE_ATTESTED" = true ]; then
+    echo -e "${GREEN}✅ v0.11.5 software candidate proofs, H0 and fresh nTime lifecycle attested; production, launch, deployment, activation, mainnet, public cutover and physical ASIC authority remain false${NC}"
 elif [ "$BINARY_PROFILE_AUTHORIZED" = true ]; then
     echo -e "${GREEN}✅ Compiled V4/Gamma SmallWood profile attested${NC}"
 elif [ "$BINARY_PROFILE_CHECKED" = true ] && [ "$ALLOW_UNAPPROVED_PROFILE" = true ]; then

@@ -82,7 +82,7 @@ impl SpendInput {
         keys: &DerivedKeys,
         siblings: [relation::Digest; 32],
     ) -> Result<Self, WalletError> {
-        note.validate(keys)?;
+        let owner = note.spending_keys(keys)?;
         if note.spent {
             return Err(invalid("private input already spent"));
         }
@@ -106,11 +106,35 @@ impl SpendInput {
                     .try_into()
                     .map_err(|_| invalid("native note position overflow"))?,
                 siblings,
-                spend_key: keys.spend.poseidon2_v8_words()?,
+                spend_key: owner.spend.poseidon2_v8_words()?,
                 dummy_secret: [0; 5],
             },
         })
     }
+    /// Spend a canonical native input using its recipient's spending authority.
+    pub fn from_owned_note(
+        note: &crate::poseidon2_v8_sync::Poseidon2V8OwnedNoteView,
+        keys: &DerivedKeys,
+        chain_id: [u8; 32],
+    ) -> Result<Self, WalletError> {
+        if note.spent {
+            return Err(invalid("native note is already spent"));
+        }
+        let (owner, legacy_ordinary) = note.spending_authority(keys, chain_id)?;
+        let position = note
+            .position
+            .try_into()
+            .map_err(|_| invalid("native note position overflow"))?;
+        Self::native(
+            note.opening,
+            position,
+            note.path,
+            &owner,
+            chain_id,
+            legacy_ordinary,
+        )
+    }
+
     /// Typed legacy native opening, validated by the common relation before proof.
     pub fn legacy(
         note: relation::Note,
@@ -119,11 +143,22 @@ impl SpendInput {
         keys: &DerivedKeys,
         chain_id: [u8; 32],
     ) -> Result<Self, WalletError> {
+        Self::native(note, position, siblings, keys, chain_id, true)
+    }
+
+    fn native(
+        note: relation::Note,
+        position: u32,
+        siblings: [relation::Digest; 32],
+        keys: &DerivedKeys,
+        chain_id: [u8; 32],
+        legacy_ordinary: bool,
+    ) -> Result<Self, WalletError> {
         Ok(Self {
             chain_id: Some(chain_id),
             inner: relation::PrivateInput {
                 occupied: 1,
-                legacy_ordinary: 1,
+                legacy_ordinary: u64::from(legacy_ordinary),
                 note,
                 position,
                 siblings,
@@ -254,7 +289,7 @@ pub struct OutputRequest {
     pub value: u64,
 }
 fn recipient(a: &ShieldedAddress) -> Result<([u64; 4], relation::Digest), WalletError> {
-    ShieldedAddress::from_bytes(&a.to_bytes())?;
+    ShieldedAddress::from_bytes(&a.to_bytes()?)?;
     if a.version != crate::address::POSEIDON2_V8_ADDRESS_VERSION || a.crypto_suite != 7 {
         return Err(invalid(
             "private spend requires full native recipient authority",
@@ -389,7 +424,11 @@ pub enum SpendOperation {
     HtlcClaim(relation::PrivateHtlcOpening),
     HtlcRefund(relation::PrivateHtlcOpening),
     PolicyLock(relation::BoundedPolicy),
-    PolicySpend { policy: relation::BoundedPolicy, branch: usize, secret: [u8; 32] },
+    PolicySpend {
+        policy: relation::BoundedPolicy,
+        branch: usize,
+        secret: [u8; 32],
+    },
 }
 struct StoredCiphertext([u8; 2608]);
 impl StoredCiphertext {
@@ -420,7 +459,14 @@ fn encrypted_outputs(
     treasury: &relation::TreasuryOpening,
     htlc: &relation::PrivateHtlcOpening,
 ) -> Result<Outputs, WalletError> {
-    encrypted_outputs_with_policy(reference, requests, mode, treasury, htlc, &Default::default())
+    encrypted_outputs_with_policy(
+        reference,
+        requests,
+        mode,
+        treasury,
+        htlc,
+        &Default::default(),
+    )
 }
 fn encrypted_outputs_with_policy(
     reference: SpendReference,
@@ -450,8 +496,15 @@ fn encrypted_outputs_with_policy(
         } else if slot == 0 && mode == 3 {
             payload::NoteState::Htlc(htlc_payload(htlc))
         } else if slot == 0 && policy.create == 1 {
-            if !policy.output.branches.iter().any(|branch| branch.enabled == 1 && branch.authority == auth) {
-                return Err(invalid("policy note recipient must control an enabled branch"));
+            if !policy
+                .output
+                .branches
+                .iter()
+                .any(|branch| branch.enabled == 1 && branch.authority == auth)
+            {
+                return Err(invalid(
+                    "policy note recipient must control an enabled branch",
+                ));
             }
             payload::NoteState::Policy(policy.output.clone())
         } else {
@@ -690,7 +743,11 @@ pub fn prepare(
             policy.output = output;
             (0, empty_treasury(), Default::default())
         }
-        SpendOperation::PolicySpend { policy: input, branch, secret } => {
+        SpendOperation::PolicySpend {
+            policy: input,
+            branch,
+            secret,
+        } => {
             if branch >= 2 || input.branches[branch].enabled != 1 {
                 return Err(invalid("bounded policy branch is not enabled"));
             }
@@ -701,8 +758,11 @@ pub fn prepare(
             (0, empty_treasury(), Default::default())
         }
     };
-    let outputs = encrypted_outputs_with_policy(reference, requests, mode, &treasury, &htlc, &policy)?;
-    assemble_with_policy(reference, fee, inputs, outputs, mode, treasury, htlc, policy)
+    let outputs =
+        encrypted_outputs_with_policy(reference, requests, mode, &treasury, &htlc, &policy)?;
+    assemble_with_policy(
+        reference, fee, inputs, outputs, mode, treasury, htlc, policy,
+    )
 }
 fn assemble(
     reference: SpendReference,
@@ -713,7 +773,16 @@ fn assemble(
     treasury: relation::TreasuryOpening,
     htlc: relation::PrivateHtlcOpening,
 ) -> Result<PreparedPrivateSpend, WalletError> {
-    assemble_with_policy(reference, fee, inputs, outputs, mode, treasury, htlc, Default::default())
+    assemble_with_policy(
+        reference,
+        fee,
+        inputs,
+        outputs,
+        mode,
+        treasury,
+        htlc,
+        Default::default(),
+    )
 }
 fn assemble_with_policy(
     reference: SpendReference,
@@ -749,7 +818,9 @@ fn assemble_with_policy(
         public.released_secret = witness.htlc.secret;
     } else if witness.policy.spend == 1 {
         for branch in 0..2 {
-            if witness.policy.selected[branch] == 1 && witness.policy.input.branches[branch].release_secret == 1 {
+            if witness.policy.selected[branch] == 1
+                && witness.policy.input.branches[branch].release_secret == 1
+            {
                 public.secret_release = 1;
                 public.released_secret = witness.policy.secret;
             }
@@ -912,6 +983,60 @@ pub(crate) mod tests {
             },
         ]
     }
+    #[test]
+    fn imported_recovery_fee_change_keeps_ordinary_spend_authority() {
+        use crate::asset_spend_v1::AssetNotePayload;
+        use crate::poseidon2_v8_sync::{Poseidon2V8CanonicalBlock, Poseidon2V8WalletState};
+        use transaction_circuit::smallwood_poseidon2_v8_coinbase::poseidon2_v8_single_key_authorization_digest;
+
+        let keys = keys(8);
+        let spend = keys.spend.poseidon2_v8_words().unwrap();
+        let authority = poseidon2_v8_single_key_authorization_digest(spend).unwrap();
+        let mut opening = relation::Note {
+            value: 99,
+            recipient_key: keys.poseidon2_v8_recipient_words(7).unwrap(),
+            rho: [37; 4],
+            randomness: [38; 4],
+            ..Default::default()
+        };
+        relation::set_note_owner(&mut opening, relation::ordinary_owner(authority).unwrap());
+        let cm = relation::note_commitment(opening).unwrap();
+        let fee = AssetNotePayload {
+            recipient_index: 7,
+            authority,
+            note: synthetic_crypto::private_note_payload::NoteOpening {
+                value: opening.value,
+                asset_id: opening.asset_id,
+                recipient_key: opening.recipient_key,
+                authorization_key: opening.authorization_key,
+                rho: opening.rho,
+                randomness: opening.randomness,
+            },
+        };
+        let block = Poseidon2V8CanonicalBlock {
+            height: 1,
+            parent_hash: [1; 32],
+            hash: [2; 32],
+            action_bytes: vec![],
+        };
+        let mut mirror = Poseidon2V8WalletState::default();
+        mirror
+            .ensure_genesis_for_test(block.parent_hash, [1; 7])
+            .unwrap();
+        let position = mirror.append_journal_test_commitment(&block, cm).unwrap();
+        mirror
+            .import_recovery_native_fee(&fee, cm, position, &block, &keys)
+            .unwrap();
+        let note = mirror.owned_notes().unwrap().remove(0);
+        let input = SpendInput::from_owned_note(&note, &keys, [3; 32]).unwrap();
+        assert_eq!(input.inner.legacy_ordinary, 0);
+        assert!(input.inner.spend_key == spend);
+        assert_eq!(
+            relation::real_nullifier(spend, input.inner.position, opening).unwrap(),
+            note.nullifier
+        );
+    }
+
     pub(crate) fn journal_template_fixture() -> TreasuryFinalTemplate {
         let ks = [keys(71), keys(72), keys(73)];
         let addresses = ks
@@ -1288,7 +1413,9 @@ impl PreparedPrivateSpend {
 impl PreparedPrivateSpend {
     /// Exact policy opening for encrypted custody handoff to another enabled
     /// controller. The shared nullifier credential never leaves encryption.
-    pub(crate) fn policy_handoff_plaintext(&self) -> Result<zeroize::Zeroizing<Vec<u8>>, WalletError> {
+    pub(crate) fn policy_handoff_plaintext(
+        &self,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, WalletError> {
         if self.witness.selectors != [1, 0, 0, 0, 0, 0] || self.witness.policy.create != 1 {
             return Err(invalid("policy handoff requires prepared policy lock"));
         }
@@ -1296,12 +1423,18 @@ impl PreparedPrivateSpend {
         let p = payload::PrivateNotePayload {
             recipient_index: 0,
             note: payload::NoteOpening {
-                value: n.value, asset_id: n.asset_id, recipient_key: n.recipient_key,
-                authorization_key: n.authorization_key, rho: n.rho, randomness: n.randomness,
+                value: n.value,
+                asset_id: n.asset_id,
+                recipient_key: n.recipient_key,
+                authorization_key: n.authorization_key,
+                rho: n.rho,
+                randomness: n.randomness,
             },
             state: payload::NoteState::Policy(self.witness.policy.output.clone()),
         };
-        let plaintext = p.encode(self.public.chain_id).map_err(|_| invalid("policy handoff encoding"))?;
+        let plaintext = p
+            .encode(self.public.chain_id)
+            .map_err(|_| invalid("policy handoff encoding"))?;
         let mut bytes = zeroize::Zeroizing::new(Vec::new());
         bytes.extend(b"HGPOL001");
         bytes.extend(self.public.binding_bytes());
@@ -1436,12 +1569,27 @@ mod bounded_policy_wallet_tests {
     };
     fn reference(note: relation::Note, height: u64) -> SpendReference {
         let mut root = relation::note_commitment(note).unwrap();
-        for _ in 0..32 { root = merkle(root, [0; 7]); }
-        SpendReference { chain_id: [1; 32], parent_hash: [2; 32], parent_height: height, merkle_root: root }
+        for _ in 0..32 {
+            root = merkle(root, [0; 7]);
+        }
+        SpendReference {
+            chain_id: [1; 32],
+            parent_hash: [2; 32],
+            parent_height: height,
+            merkle_root: root,
+        }
     }
     fn outputs(keys: &DerivedKeys, value: u64) -> [OutputRequest; 2] {
-        [OutputRequest { recipient: keys.poseidon2_v8_address(7).unwrap().shielded_address(), value },
-         OutputRequest { recipient: keys.poseidon2_v8_address(9).unwrap().shielded_address(), value: 0 }]
+        [
+            OutputRequest {
+                recipient: keys.poseidon2_v8_address(7).unwrap().shielded_address(),
+                value,
+            },
+            OutputRequest {
+                recipient: keys.poseidon2_v8_address(9).unwrap().shielded_address(),
+                value: 0,
+            },
+        ]
     }
     #[test]
     fn private_policy_wallet_lock_handoff_and_releasing_branch_use_exact_relation() {
@@ -1450,32 +1598,89 @@ mod bounded_policy_wallet_tests {
         let second = crate::RootSecret::from_bytes([112; 32]).derive();
         let secret = [9; 32];
         let branches = [
-            relation::PolicyBranch { enabled: 1, authority: single(first.spend.poseidon2_v8_words().unwrap()).unwrap(), not_before: 100, ..Default::default() },
-            relation::PolicyBranch { enabled: 1, authority: single(second.spend.poseidon2_v8_words().unwrap()).unwrap(), not_before: 101,
-                hash_required: 1, hashlock: Sha256::digest(secret).into(), release_secret: 1 },
+            relation::PolicyBranch {
+                enabled: 1,
+                authority: single(first.spend.poseidon2_v8_words().unwrap()).unwrap(),
+                not_before: 100,
+                ..Default::default()
+            },
+            relation::PolicyBranch {
+                enabled: 1,
+                authority: single(second.spend.poseidon2_v8_words().unwrap()).unwrap(),
+                not_before: 101,
+                hash_required: 1,
+                hashlock: Sha256::digest(secret).into(),
+                release_secret: 1,
+            },
         ];
-        let mut initial = relation::Note { value: 110, asset_id: 0, recipient_key: [1; 4], authorization_key: [0; 4], rho: [4; 4], randomness: [0, 0, 0, 8] };
-        relation::set_note_owner(&mut initial, single(first.spend.poseidon2_v8_words().unwrap()).unwrap());
+        let mut initial = relation::Note {
+            value: 110,
+            asset_id: 0,
+            recipient_key: [1; 4],
+            authorization_key: [0; 4],
+            rho: [4; 4],
+            randomness: [0, 0, 0, 8],
+        };
+        relation::set_note_owner(
+            &mut initial,
+            single(first.spend.poseidon2_v8_words().unwrap()).unwrap(),
+        );
         let policy = new_bounded_policy(reference(initial, 100), branches).unwrap();
-        let lock = prepare(reference(initial, 100), 10,
-            [SpendInput::legacy(initial, 0, [[0; 7]; 32], &first, [1; 32]).unwrap(), SpendInput::dummy().unwrap()],
-            outputs(&first, 100), SpendOperation::PolicyLock(policy.clone())).unwrap();
+        let lock = prepare(
+            reference(initial, 100),
+            10,
+            [
+                SpendInput::legacy(initial, 0, [[0; 7]; 32], &first, [1; 32]).unwrap(),
+                SpendInput::dummy().unwrap(),
+            ],
+            outputs(&first, 100),
+            SpendOperation::PolicyLock(policy.clone()),
+        )
+        .unwrap();
         assert_eq!(lock.public_statement().secret_release, 0);
         assert_eq!(lock.public_statement().released_secret, [0; 32]);
         let handoff = lock.policy_handoff_plaintext().unwrap();
         assert_eq!(&handoff[..8], b"HGPOL001");
         let split = 8 + relation::PUBLIC_WORDS * 8;
         assert_eq!(&handoff[8..split], lock.public_statement().binding_bytes());
-        let plaintext = synthetic_crypto::private_note_encryption::PrivateNotePlaintext::from_bytes_exact(&handoff[split..]).unwrap();
+        let plaintext =
+            synthetic_crypto::private_note_encryption::PrivateNotePlaintext::from_bytes_exact(
+                &handoff[split..],
+            )
+            .unwrap();
         let mut payload = payload::PrivateNotePayload::decode(&plaintext, [1; 32]).unwrap();
         assert!(matches!(&payload.state, payload::NoteState::Policy(p) if p == &policy));
         payload.recipient_index = 9;
         let locked = lock.witness.outputs[0];
-        let stored = StoredPrivateSpendNote::new(crate::private_spend::RecoveredPrivateSpendNote { address_index: 9, payload },
-            &second, [1; 32], relation::note_commitment(locked).unwrap(), 0, 101, [3; 32]).unwrap();
-        let spend = |height, preimage| prepare(reference(locked, height), 10,
-            [SpendInput::stored(&stored, &second, [[0; 7]; 32]).unwrap(), SpendInput::dummy().unwrap()],
-            outputs(&second, 90), SpendOperation::PolicySpend { policy: policy.clone(), branch: 1, secret: preimage });
+        let stored = StoredPrivateSpendNote::new(
+            crate::private_spend::RecoveredPrivateSpendNote {
+                address_index: 9,
+                payload,
+            },
+            &second,
+            [1; 32],
+            relation::note_commitment(locked).unwrap(),
+            0,
+            101,
+            [3; 32],
+        )
+        .unwrap();
+        let spend = |height, preimage| {
+            prepare(
+                reference(locked, height),
+                10,
+                [
+                    SpendInput::stored(&stored, &second, [[0; 7]; 32]).unwrap(),
+                    SpendInput::dummy().unwrap(),
+                ],
+                outputs(&second, 90),
+                SpendOperation::PolicySpend {
+                    policy: policy.clone(),
+                    branch: 1,
+                    secret: preimage,
+                },
+            )
+        };
         assert!(spend(100, secret).is_err());
         assert!(spend(101, [8; 32]).is_err());
         let released = spend(101, secret).unwrap();
@@ -1495,10 +1700,15 @@ mod bounded_policy_wallet_tests {
         changed.state = payload::NoteState::Htlc(htlc_payload(&policy));
         let new_owner = changed.expected_owner([1; 32]).unwrap();
         assert_ne!(old, new_owner);
-        changed.note.authorization_key.copy_from_slice(&new_owner[..4]);
+        changed
+            .note
+            .authorization_key
+            .copy_from_slice(&new_owner[..4]);
         changed.note.randomness[..3].copy_from_slice(&new_owner[4..]);
         let plaintext = changed.encode([1; 32]).unwrap();
         let decoded = payload::PrivateNotePayload::decode(&plaintext, [1; 32]).unwrap();
-        assert!(matches!(&decoded.state, payload::NoteState::Htlc(h) if h.release_secret == 1 && h.secret == [0; 32]));
+        assert!(
+            matches!(&decoded.state, payload::NoteState::Htlc(h) if h.release_secret == 1 && h.secret == [0; 32])
+        );
     }
 }

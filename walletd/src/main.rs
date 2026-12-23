@@ -32,6 +32,7 @@ mod recovery;
 mod recovery_archive_process;
 
 const PROTOCOL_VERSION: u32 = 2;
+const UNAVAILABLE_ADDRESS: &str = "—";
 const MAX_WALLETD_REQUEST_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,6 +240,9 @@ struct WalletStatusResponse {
     store_path: String,
     primary_address: String,
     last_synced_height: u64,
+    // Preserve all legacy fields and units. The native mirror can be newer
+    // than the legacy cursor, e.g. after a standalone private-spend sync.
+    native: NativeStatus,
     balances: Vec<BalanceEntry>,
     pending: Vec<PendingEntry>,
     recent: Vec<PendingEntry>,
@@ -246,6 +250,36 @@ struct WalletStatusResponse {
     note_details: Vec<NoteDetailEntry>,
     note_accounting: Vec<NoteAccountingEntry>,
     genesis_hash: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NativeStatus {
+    genesis_hash: Option<String>,
+    balance: Value,
+    notes: Option<Value>,
+    attempts: Option<Value>,
+}
+
+impl NativeStatus {
+    fn snapshot(store: &WalletStore) -> Result<Self, WalletError> {
+        // The daemon serially dispatches each wallet's requests. These shared
+        // CLI projections describe the same saved tip, never a network query.
+        let balance = store.private_spend_balance_json()?;
+        let available = balance["available"] == true;
+        Ok(Self {
+            genesis_hash: store
+                .poseidon2_v8_canonical_hash(0)?
+                .map(|hash| format!("0x{}", hex::encode(hash))),
+            balance,
+            notes: available
+                .then(|| store.private_spend_notes_json(true))
+                .transpose()?,
+            attempts: available
+                .then(|| store.private_spend_attempts_json())
+                .transpose()?,
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -350,6 +384,38 @@ struct SyncResponse {
     ciphertexts: usize,
     recovered: usize,
     spent: usize,
+    native: NativeSyncDelta,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NativeSyncDelta {
+    blocks: usize,
+    detached_blocks: usize,
+    commitments: usize,
+    ciphertexts: usize,
+    recovered: usize,
+    spent: usize,
+}
+
+impl SyncResponse {
+    fn from_outcome(new_height: u64, outcome: wallet::SyncOutcome) -> Self {
+        Self {
+            new_height,
+            commitments: outcome.commitments,
+            ciphertexts: outcome.ciphertexts,
+            recovered: outcome.recovered,
+            spent: outcome.spent,
+            native: NativeSyncDelta {
+                blocks: outcome.poseidon2_v8_blocks,
+                detached_blocks: outcome.poseidon2_v8_detached_blocks,
+                commitments: outcome.poseidon2_v8_commitments,
+                ciphertexts: outcome.poseidon2_v8_ciphertexts,
+                recovered: outcome.poseidon2_v8_recovered,
+                spent: outcome.poseidon2_v8_spent,
+            },
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -631,6 +697,10 @@ struct MultisigIntentRecipientParams {
 }
 
 fn main() -> Result<()> {
+    if std::env::args().skip(1).eq(["--version"]) {
+        println!("walletd {}", wallet::RELEASE_VERSION);
+        return Ok(());
+    }
     // Custodian mode has no wallet/passphrase, RPC connection, or action witness.
     if std::env::args().nth(1).as_deref() == Some("--recovery-archive-worker") {
         let args: Vec<String> = std::env::args().skip(1).collect();
@@ -1035,21 +1105,15 @@ fn status_get(store: &Arc<WalletStore>, store_path: &str) -> WalletdResult<Walle
         .recent_transactions()
         .map_err(WalletdError::internal)?;
 
-    let primary_address = if mode == WalletMode::Full {
-        store
-            .derived_keys()
-            .map_err(WalletdError::internal)?
-            .and_then(|keys| keys.address(0).ok())
-            .and_then(|mat| mat.shielded_address().encode().ok())
-    } else {
-        store
-            .incoming_key()
-            .map_err(WalletdError::internal)?
-            .shielded_address(0)
-            .ok()
-            .and_then(|addr| addr.encode().ok())
-    }
-    .unwrap_or_else(|| "—".to_string());
+    // Index zero is stable and already covered by private-spend scanning.
+    // Viewing keys alone do not carry the complete V8 authorization key.
+    let primary_address = match mode {
+        WalletMode::Full => store
+            .primary_address()
+            .and_then(|address| address.encode())
+            .map_err(WalletdError::internal)?,
+        WalletMode::WatchOnly => UNAVAILABLE_ADDRESS.to_owned(),
+    };
 
     let mut asset_ids: Vec<u64> = balances.keys().copied().collect();
     for asset_id in pending_balances.keys() {
@@ -1086,7 +1150,7 @@ fn status_get(store: &Arc<WalletStore>, store_path: &str) -> WalletdResult<Walle
         .collect();
 
     let notes = summarize_notes(store)?;
-    let note_details = render_note_details(store)?;
+    let note_details = render_note_details(store, mode)?;
     let note_accounting = render_note_accounting(&note_details);
     let genesis_hash = store
         .genesis_hash()
@@ -1110,6 +1174,7 @@ fn status_get(store: &Arc<WalletStore>, store_path: &str) -> WalletdResult<Walle
         store_path: store_path.to_string(),
         primary_address,
         last_synced_height: latest,
+        native: NativeStatus::snapshot(store).map_err(WalletdError::internal)?,
         balances: balance_entries,
         pending: pending_entries,
         recent: recent_entries,
@@ -1149,7 +1214,19 @@ fn summarize_notes(store: &Arc<WalletStore>) -> WalletdResult<Option<NoteSummary
     }))
 }
 
-fn render_note_details(store: &Arc<WalletStore>) -> WalletdResult<Vec<NoteDetailEntry>> {
+// History can predate the current receiving format. Preserve the record,
+// but never display a historical or malformed string as a usable address.
+fn display_address(encoded: Option<&str>) -> String {
+    encoded
+        .filter(|address| wallet::ShieldedAddress::decode(address).is_ok())
+        .unwrap_or(UNAVAILABLE_ADDRESS)
+        .to_owned()
+}
+
+fn render_note_details(
+    store: &Arc<WalletStore>,
+    mode: WalletMode,
+) -> WalletdResult<Vec<NoteDetailEntry>> {
     let mut notes = store.tracked_notes().map_err(WalletdError::internal)?;
     notes.sort_by(|left, right| {
         right
@@ -1170,7 +1247,17 @@ fn render_note_details(store: &Arc<WalletStore>) -> WalletdResult<Vec<NoteDetail
                 &note.note.note.r,
             );
             let memo = memo_to_string(&Some(note.note.note.memo.clone()));
-            let address = note.note.address.encode().map_err(WalletdError::internal)?;
+            let address = match mode {
+                WalletMode::Full => note
+                    .note
+                    .address
+                    .current_address()
+                    .map(|address| address.encode())
+                    .transpose()
+                    .map_err(WalletdError::internal)?
+                    .unwrap_or_else(|| UNAVAILABLE_ADDRESS.to_owned()),
+                WalletMode::WatchOnly => UNAVAILABLE_ADDRESS.to_owned(),
+            };
             let status = if note.spent {
                 "spent"
             } else if note.pending_spend {
@@ -1241,11 +1328,7 @@ fn asset_label(asset_id: u64) -> String {
 fn render_pending(tx: &wallet::PendingTransaction, latest_height: u64) -> PendingEntry {
     let tx_id = tx.tx_id.external_id();
     let amount: u64 = tx.recipients.iter().map(|rec| rec.value).sum();
-    let address = tx
-        .recipients
-        .first()
-        .map(|rec| rec.address.clone())
-        .unwrap_or_else(|| "—".to_string());
+    let address = display_address(tx.recipients.first().map(|rec| rec.address.as_str()));
     let memo = tx.recipients.first().and_then(|rec| rec.memo.clone());
     PendingEntry {
         id: tx_id.clone(),
@@ -1276,11 +1359,7 @@ fn render_pending(tx: &wallet::PendingTransaction, latest_height: u64) -> Pendin
 fn render_recent(tx: &wallet::RecentTransaction, latest_height: u64) -> PendingEntry {
     let tx_id = tx.tx_id.external_id();
     let amount: u64 = tx.recipients.iter().map(|rec| rec.value).sum();
-    let address = tx
-        .recipients
-        .first()
-        .map(|rec| rec.address.clone())
-        .unwrap_or_else(|| "—".to_string());
+    let address = display_address(tx.recipients.first().map(|rec| rec.address.as_str()));
     let memo = tx.recipients.first().and_then(|rec| rec.memo.clone());
     PendingEntry {
         id: tx_id.clone(),
@@ -1336,22 +1415,15 @@ fn multisig_account_create(
 }
 
 fn multisig_account_export_private(
-    store: &Arc<WalletStore>,
-    params: MultisigAccountExportPrivateParams,
+    _store: &Arc<WalletStore>,
+    _params: MultisigAccountExportPrivateParams,
 ) -> WalletdResult<MultisigAccountExportPrivateResponse> {
-    let account_id = parse_hex_32(&params.account_id)?;
-    let record = store
-        .multisig_account_record(&account_id)
-        .map_err(WalletdError::internal)?
-        .ok_or_else(|| {
-            WalletdError::new(
-                WalletdErrorCode::InvalidParams,
-                "unknown multisig account id",
-            )
-        })?;
-    Ok(MultisigAccountExportPrivateResponse {
-        descriptor: encode_private_payload(&record)?,
-    })
+    // Existing descriptors can contain tags derived before the derivation gate.
+    // Keep private import/recovery available, but never re-export those tags.
+    Err(WalletdError::new(
+        WalletdErrorCode::InvalidRequest,
+        wallet::multisig::LEGACY_SIGNER_TAG_EXPORT_DISABLED,
+    ))
 }
 
 fn multisig_account_import_private(
@@ -1456,7 +1528,7 @@ fn multisig_local_signer_tag(
     }
     let signer_tag = store
         .local_multisig_signer_tag()
-        .map_err(WalletdError::internal)?;
+        .map_err(|err| WalletdError::new(WalletdErrorCode::InvalidRequest, err.to_string()))?;
     Ok(MultisigLocalSignerResponse {
         signer_tag: WalletdSmallwoodSignerTag(signer_tag),
     })
@@ -1785,13 +1857,19 @@ fn parse_multisig_intent(params: MultisigIntentParams) -> WalletdResult<Multisig
     let recipients = params
         .recipients
         .into_iter()
-        .map(|recipient| MultisigIntentRecipient {
-            address: recipient.address,
-            value: recipient.value,
-            asset_id: recipient.asset_id,
-            memo: recipient.memo,
+        .map(|recipient| {
+            // Validate without changing the bytes bound by the intent digest.
+            wallet::ShieldedAddress::decode(&recipient.address).map_err(|err| {
+                WalletdError::new(WalletdErrorCode::InvalidParams, err.to_string())
+            })?;
+            Ok(MultisigIntentRecipient {
+                address: recipient.address,
+                value: recipient.value,
+                asset_id: recipient.asset_id,
+                memo: recipient.memo,
+            })
         })
-        .collect();
+        .collect::<WalletdResult<Vec<_>>>()?;
     Ok(MultisigSpendIntent {
         recipients,
         fee: params.fee,
@@ -1804,7 +1882,7 @@ fn render_disclosure(record: &OutgoingDisclosureRecord) -> DisclosureRecord {
     DisclosureRecord {
         tx_id: record.tx_id.external_id_with_0x(),
         output_index: record.output_index,
-        recipient_address: record.recipient_address.clone(),
+        recipient_address: display_address(Some(&record.recipient_address)),
         value: record.note.value,
         asset_id: record.note.asset_id,
         memo: memo_to_string(&record.memo),
@@ -1877,13 +1955,7 @@ fn sync_once(
             .await
             .map_err(|e| WalletdError::new(WalletdErrorCode::SyncFailed, e.to_string()))?;
         let new_height = store.last_synced_height().map_err(WalletdError::internal)?;
-        Ok(SyncResponse {
-            new_height,
-            commitments: outcome.commitments,
-            ciphertexts: outcome.ciphertexts,
-            recovered: outcome.recovered,
-            spent: outcome.spent,
-        })
+        Ok(SyncResponse::from_outcome(new_height, outcome))
     })
 }
 
@@ -2241,6 +2313,9 @@ fn tx_send(
         ));
     }
 
+    // A stale recipient must fail before connecting or changing sync state.
+    let recipients = parse_recipients(&params.recipients)
+        .map_err(|err| WalletdError::new(WalletdErrorCode::InvalidParams, err.to_string()))?;
     runtime.block_on(async {
         let client = Arc::new(
             NodeRpcClient::connect(&params.ws_url)
@@ -2259,8 +2334,6 @@ fn tx_send(
             .map_err(|e| WalletdError::new(WalletdErrorCode::SyncFailed, e.to_string()))?;
         ensure_wallet_root_consistency(&engine, &store, &client).await?;
 
-        let recipients = parse_recipients(&params.recipients)
-            .map_err(|err| WalletdError::new(WalletdErrorCode::InvalidParams, err.to_string()))?;
         let metadata = transfer_recipients_from_specs(&params.recipients);
         let output_asset = recipients
             .first()
@@ -3134,6 +3207,204 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
+    fn native_sync_counts_never_replace_legacy_deltas_or_balances() {
+        let changes = wallet::SyncOutcome {
+            recovered: 7,
+            poseidon2_v8_blocks: 4,
+            poseidon2_v8_detached_blocks: 1,
+            poseidon2_v8_commitments: 17,
+            poseidon2_v8_ciphertexts: 18,
+            poseidon2_v8_recovered: 3,
+            poseidon2_v8_spent: 2,
+            ..Default::default()
+        };
+        let sync = to_json(SyncResponse::from_outcome(44, changes)).unwrap();
+        assert_eq!(sync["newHeight"], 44);
+        assert_eq!(sync["recovered"], 7);
+        assert_eq!(sync["spent"], 0);
+        assert_eq!(
+            sync["native"],
+            json!({
+                "blocks": 4, "detachedBlocks": 1, "commitments": 17,
+                "ciphertexts": 18, "recovered": 3, "spent": 2
+            })
+        );
+    }
+
+    #[test]
+    fn native_status_matches_cli_snapshot_independent_of_legacy_cursor() {
+        fn pin<const N: usize>(pins: &Value, key: &str) -> [u8; N] {
+            hex::decode(pins[key].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap()
+        }
+        let pins: Value =
+            serde_json::from_str(include_str!("../../config/mainnet/0.12/smzl.pins.json")).unwrap();
+        let context = wallet::poseidon2_v8_sync::LaunchWalletContext::new(
+            pin(&pins, "chain_id"),
+            pin(&pins, "genesis_hash"),
+            pin(&pins, "manifest_digest"),
+            1,
+            None,
+        )
+        .unwrap();
+        let path = temp_store_path("native-wallet-status");
+        let store = Arc::new(
+            WalletStore::create_from_root(
+                &path,
+                "test-only",
+                wallet::RootSecret::from_bytes([13; 32]),
+            )
+            .unwrap(),
+        );
+        store.ensure_poseidon2_v8_launch_genesis(context).unwrap();
+        store.set_last_synced_height(42).unwrap();
+        let expected = store.private_spend_balance_json().unwrap();
+        let status = to_json(status_get(&store, "fixture").unwrap()).unwrap();
+        assert_eq!(status["lastSyncedHeight"], 42);
+        assert_eq!(status["native"]["balance"], expected);
+        assert_eq!(expected["available"], true);
+        assert_eq!(expected["synced_height"], 0);
+        assert_eq!(expected["synced_hash"], pins["genesis_hash"]);
+        assert_eq!(expected["ordinary_available"]["atoms"], "0");
+        assert_eq!(status["native"]["notes"], json!([]));
+        assert_eq!(status["native"]["attempts"], json!([]));
+        drop(store);
+        let reopened = Arc::new(WalletStore::open(&path, "test-only").unwrap());
+        let restored = to_json(status_get(&reopened, "fixture").unwrap()).unwrap();
+        assert_eq!(restored["native"], status["native"]);
+        drop(reopened);
+        remove_store_files(&path);
+    }
+
+    #[test]
+    fn walletd_status_v5_full_and_watch_only_are_read_only() {
+        let dir = temp_store_path("v5-status");
+        std::fs::create_dir(&dir).unwrap();
+        let root = wallet::RootSecret::from_bytes([37; 32]);
+        let keys = root.derive();
+        let expected = keys.poseidon2_v8_address(0).unwrap().shielded_address();
+        let viewing = wallet::IncomingViewingKey::from_keys(&keys);
+        let full_path = dir.join("full.dat");
+        let watch_path = dir.join("watch.dat");
+        let full = Arc::new(WalletStore::create_from_root(&full_path, "test-only", root).unwrap());
+        let watch =
+            Arc::new(WalletStore::import_viewing_key(&watch_path, "test-only", viewing).unwrap());
+        // Advancing the issuance cursor must not change the primary address.
+        full.private_spend_address(7).unwrap();
+        let before = std::fs::read(&full_path).unwrap();
+        let status = status_get(&full, &full_path.to_string_lossy()).unwrap();
+        let json = to_json(status).unwrap();
+        assert_eq!(json["walletMode"], "full");
+        assert_eq!(json["native"]["balance"]["available"], false);
+        assert!(json["native"]["balance"]
+            .get("ordinary_available")
+            .is_none());
+        assert!(json["native"]["notes"].is_null());
+        let encoded = json["primaryAddress"].as_str().unwrap();
+        let decoded = wallet::ShieldedAddress::decode(encoded).unwrap();
+        assert_eq!(decoded.version, 5);
+        assert_eq!(decoded.diversifier_index, 0);
+        assert_eq!(decoded, expected);
+        assert_eq!(display_address(Some(encoded)), encoded);
+        assert_eq!(std::fs::read(&full_path).unwrap(), before);
+
+        // A recovered record is metadata, not authority to issue an address.
+        let note = wallet::NotePlaintext::coinbase(17, &[7; 32]);
+        let note_data = note.to_note_data(expected.pk_recipient, expected.pk_auth);
+        let commitment = felts_to_bytes48(&note_data.commitment());
+        watch
+            .append_commitments_with_sources(&[(0, commitment, wallet::NoteSource::MiningReward)])
+            .unwrap();
+        watch
+            .apply_ciphertext_batch(
+                0,
+                vec![Some(wallet::RecoveredNote {
+                    diversifier_index: 0,
+                    note,
+                    note_data,
+                    address: expected.into(),
+                })],
+            )
+            .unwrap();
+        let before = std::fs::read(&watch_path).unwrap();
+        let status = status_get(&watch, &watch_path.to_string_lossy()).unwrap();
+        let json = to_json(status).unwrap();
+        assert_eq!(json["walletMode"], "watch_only");
+        assert_eq!(json["native"]["balance"]["available"], false);
+        assert!(json["native"]["balance"]
+            .get("ordinary_available")
+            .is_none());
+        assert!(json["native"]["attempts"].is_null());
+        assert_eq!(json["primaryAddress"], "—");
+        assert_eq!(json["noteDetails"][0]["address"], "—");
+        assert_eq!(json["noteDetails"][0]["value"], 17);
+        assert!(matches!(
+            watch.primary_address(),
+            Err(WalletError::WatchOnly)
+        ));
+        assert_eq!(std::fs::read(&watch_path).unwrap(), before);
+        drop(full);
+        drop(watch);
+        remove_store_files(&full_path);
+        remove_store_files(&watch_path);
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn walletd_unusable_addresses_are_hidden_in_history_and_rejected_in_intents() {
+        let historical = "shca1retired";
+        let tx_id = wallet::WalletTransactionId::Canonical(ActionId48::new([8; 48]));
+        let recipients = vec![TransferRecipient {
+            address: historical.to_owned(),
+            value: 17,
+            asset_id: 0,
+            memo: None,
+        }];
+        let pending = wallet::PendingTransaction {
+            tx_id,
+            nullifiers: vec![],
+            spent_note_indexes: vec![],
+            submitted_at: 1,
+            status: PendingStatus::InMempool,
+            recipients: recipients.clone(),
+            fee: 2,
+        };
+        let recent = wallet::RecentTransaction {
+            tx_id,
+            submitted_at: 1,
+            mined_height: 2,
+            recipients,
+            fee: 2,
+        };
+        for entry in [render_pending(&pending, 3), render_recent(&recent, 3)] {
+            assert_eq!(entry.address, "—");
+            assert_eq!(entry.amount, 17);
+            assert_eq!(entry.fee, 2);
+        }
+        assert_eq!(pending.recipients[0].address, historical);
+        let intent = MultisigIntentParams {
+            recipients: vec![MultisigIntentRecipientParams {
+                address: historical.to_owned(),
+                value: 17,
+                asset_id: 0,
+                memo: None,
+            }],
+            fee: 2,
+            anchor: hex::encode([3; 48]),
+            transaction_binding: hex::encode([4; 48]),
+        };
+        assert!(matches!(
+            parse_multisig_intent(intent),
+            Err(WalletdError {
+                code: WalletdErrorCode::InvalidParams,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn walletd_hgn_only_checks_every_recipient_before_rpc_or_reservation() {
         let runtime = RuntimeBuilder::new_current_thread()
             .enable_all()
@@ -3454,7 +3725,7 @@ mod tests {
     }
 
     #[test]
-    fn walletd_multisig_private_account_descriptor_round_trips() {
+    fn walletd_multisig_legacy_exports_fail_closed_and_import_is_preserved() {
         let runtime = RuntimeBuilder::new_current_thread()
             .enable_all()
             .build()
@@ -3484,10 +3755,16 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
+        // Simulate a descriptor retained before the export gate was installed.
+        let record = store_a
+            .multisig_account_record(&parse_hex_32(&account_id).unwrap())
+            .unwrap()
+            .unwrap();
+        let descriptor = encode_private_payload(&record).unwrap();
         let export = handle_request(
             &runtime,
-            store_a,
-            cache,
+            store_a.clone(),
+            cache.clone(),
             &store_a_path,
             RequestEnvelope {
                 id: json!(2),
@@ -3495,11 +3772,45 @@ mod tests {
                 params: json!({ "accountId": account_id }),
             },
         );
-        assert!(export.ok, "{:?}", export.error);
-        let descriptor = export.result.unwrap()["descriptor"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        assert!(!export.ok);
+        assert!(export.result.is_none());
+        assert!(matches!(
+            export.error_code,
+            Some(WalletdErrorCode::InvalidRequest)
+        ));
+        assert!(export.error.unwrap().contains("nullifier key"));
+        // Retired exports must never return secret-bearing results, including
+        // an account ID that is malformed or absent from the local registry.
+        for (method, params) in [
+            ("multisig.localSignerTag", json!({})),
+            (
+                "multisig.accountExportPrivate",
+                json!({"accountId": "0x00"}),
+            ),
+            (
+                "multisig.accountExportPrivate",
+                json!({"accountId": format!("0x{}", "ff".repeat(32))}),
+            ),
+        ] {
+            let response = handle_request(
+                &runtime,
+                store_a.clone(),
+                cache.clone(),
+                &store_a_path,
+                RequestEnvelope {
+                    id: json!(4),
+                    method: method.to_string(),
+                    params,
+                },
+            );
+            assert!(!response.ok);
+            assert!(response.result.is_none());
+            assert!(matches!(
+                response.error_code,
+                Some(WalletdErrorCode::InvalidRequest)
+            ));
+            assert!(response.error.unwrap().contains("nullifier key"));
+        }
 
         let (store_b, store_b_path) = temp_store();
         let import = handle_request(
@@ -3533,6 +3844,7 @@ mod tests {
             .build()
             .unwrap();
         let (store, store_path) = temp_store();
+        let recipient = store.primary_address().unwrap().encode().unwrap();
         let create = handle_request(
             &runtime,
             store.clone(),
@@ -3567,7 +3879,7 @@ mod tests {
                     "previousAccumulatorNote": format!("0x{}", hex::encode([7u8; 48])),
                     "intent": {
                         "recipients": [{
-                            "address": "shca1recipient",
+                            "address": recipient,
                             "value": 42,
                             "assetId": 0,
                             "memo": "exact"
@@ -3637,7 +3949,7 @@ mod tests {
                     diversifier_index: address.diversifier_index,
                     note,
                     note_data,
-                    address: address.clone(),
+                    address: address.clone().into(),
                 })],
             )
             .unwrap();

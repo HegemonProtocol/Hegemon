@@ -179,21 +179,26 @@ impl WalletState {
             .retain(|a| a.status != RecoveryAttemptStatus::Proving);
         old != self.recovery.attempts.len()
     }
-    pub(super) fn reconcile_recovery_state(&mut self) -> Result<(), WalletError> {
+    pub(super) fn reconcile_recovery_state(&mut self) -> Result<bool, WalletError> {
+        let previous_len = self.recovery.notes.len();
         self.recovery
             .notes
             .retain(|n| self.poseidon2_v8.canonical_hash(n.height) == Some(n.block));
+        let mut changed = self.recovery.notes.len() != previous_len;
         for n in &mut self.recovery.notes {
-            n.spent = self.poseidon2_v8.has_canonical_nullifier(n.nf);
+            let spent = self.poseidon2_v8.has_canonical_nullifier(n.nf);
+            changed |= n.spent != spent;
+            n.spent = spent;
         }
         for a in &mut self.recovery.attempts {
             if a.mined
                 .is_some_and(|(h, b)| self.poseidon2_v8.canonical_hash(h) != Some(b))
             {
                 a.mined = None;
+                changed = true;
             }
         }
-        Ok(())
+        Ok(changed)
     }
     pub(super) fn validate_recovery_state(&self) -> Result<(), WalletError> {
         let mut positions = HashSet::new();

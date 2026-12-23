@@ -1,4 +1,10 @@
+pub const RELEASE_VERSION: &str = "0.12.5";
+
 pub mod address;
+pub mod asset_recovery_build_v1;
+pub mod asset_recovery_v1;
+pub mod asset_spend_rpc;
+pub mod asset_spend_v1;
 #[cfg(feature = "rpc-client")]
 pub mod async_sync;
 #[cfg(feature = "rpc-client")]
@@ -20,10 +26,6 @@ pub mod poseidon2_v8_coinbase;
 pub mod poseidon2_v8_multisig;
 pub mod poseidon2_v8_sync;
 pub mod private_spend;
-pub mod asset_spend_v1;
-pub mod asset_recovery_v1;
-pub mod asset_recovery_build_v1;
-pub mod asset_spend_rpc;
 pub use store::asset_spend_store;
 #[cfg(feature = "private-spend-dev-artifacts")]
 pub mod asset_spend_v1_fixture;
@@ -39,6 +41,7 @@ pub mod rpc;
 pub mod scanner;
 mod serde_bytes48;
 pub mod shielded_tx;
+pub mod solo_payout;
 pub mod store;
 pub mod submission;
 pub mod sync;

@@ -251,7 +251,7 @@ These intended guarantees are tracked in code and formal artifacts rather than i
 HGN deliberately removes every discrete-log or factoring dependency that Shor’s algorithm could exploit. The `crypto/` crate standardizes on lattice- and hash-based primitives—ML-DSA for authenticated envelopes, SLH-DSA for long-lived trust roots, and ML-KEM for note encryption—so the intended transaction path has no RSA, elliptic-curve, or pairing target. V8 uses Poseidon2 only as an algebraic hash inside the transaction relation and SHA-512 for the SmallWood transcript. Neither is a Shor target, but that fact alone does not establish transaction-proof security. The compiled relation refinement, whole-proof zero-knowledge simulator, proof-system composition, finite quantum-random-oracle bound, lifetime query accounting, and implementation refinement remain release requirements.
 
 #### Privacy architecture and upgrade continuity
-The privacy layer is engineered as a single, MASP-style shielded pool from genesis with no transparent escape hatches: commitments, nullifiers, balance conservation, and diversified address derivation all stay inside transparent STARK proofs built on hash- and lattice-only primitives (ML-DSA/SLH-DSA signatures, ML-KEM note encryption, and hash-based commitments). Selective disclosure relies on incoming/outgoing/full viewing keys rather than transparent outputs, preserving address privacy while enabling audits. The protocol removes discrete-log assumptions and trusted setups entirely, accepting larger proof payloads to gain post-quantum resilience. Versioned circuits and commitment proofs keep the shielded pool intact during upgrades so the privacy set stays unified as the protocol evolves.
+The privacy layer is engineered as a single, MASP-style shielded pool from genesis with no transparent escape hatches: commitments, nullifiers and balance conservation are checked by transparent STARK proofs built on hash- and lattice-only primitives (ML-DSA/SLH-DSA signatures, ML-KEM note encryption, and hash-based commitments). Selective disclosure relies on incoming/outgoing/full viewing keys rather than transparent outputs, preserving address privacy while enabling audits. The protocol removes discrete-log assumptions and trusted setups entirely, accepting larger proof payloads to gain post-quantum resilience. Versioned circuits and commitment proofs keep the shielded pool intact during upgrades so the privacy set stays unified as the protocol evolves.
 
 **Quantitative privacy assessment (in bits):**
 
@@ -429,19 +429,19 @@ Operators follow [runbooks/security_testing.md](runbooks/security_testing.md) wh
 
 ## Getting started
 
-### Join the public v0.11 pre-mainnet
+### Join mainnet
 
-Download the [v0.11.1 release](https://github.com/Pauli-Group/Hegemon/releases/tag/v0.11.1)
-and follow the [joining guide](config/testnet/0.11/README.md). For source builds,
-use tag `v0.11.1` and its `./start.sh`; release archives use `python3 start.py`.
-Both launchers select `--network pre-mainnet` and the frozen network manifest.
-A bare node or `--dev` selects a different chain, even with the public seeds.
+Download [v0.12.2](https://github.com/HegemonProtocol/Hegemon/releases/tag/v0.12.2)
+and follow the [mainnet guide](docs/releases/V0.12.md). Verify the checksums,
+manifest and genesis. Use the matching release pins for the offline check.
+For a mainnet upgrade, keep the existing mainnet directory. When leaving an
+older network, preserve its store separately and use a fresh mainnet directory.
+Disable services that retry the retired pre-mainnet launcher.
 
-Start as a syncing relay and verify genesis
-`0xd9a8cfc158790b0251c7493d7261da771f7d57be63bce750ba8c1af5d92a9ad3`
-before mining. Preserve old wallets and databases; choose a new data directory
-if a previous node used the wrong network. The development examples below are
-for isolated local chains, not joining public v0.11.
+All miners should share the approved
+`HEGEMON_SEEDS="hegemon.pauli.group:30333,devnet.hegemonprotocol.com:30333"`
+to avoid forks. Enable NTP or chrony to avoid future timestamp rejection.
+The examples below use isolated development chains.
 
 ### Building the Native Node for local development
 
@@ -508,7 +508,9 @@ Key options:
 Environment variables:
 - `HEGEMON_MINE=1` - Enable mining
 - `HEGEMON_MINE_THREADS=N` - Mining thread count
-- `HEGEMON_MINER_ADDRESS=<shielded_addr>` - Shielded address for coinbase rewards
+- `HEGEMON_MINER_ADDRESS=<public_v5_address>` - Fixed public coinbase destination. Use the full wallet’s canonical v5 address (V8 authorization, suite 7). For payout rotation, unset the fixed address and select a supported `HEGEMON_SOLO_PAYOUT_SCHEDULE`.
+
+For v0.12 payments and mining, copy the complete lowercase `shca1` Bech32m string (2,672 characters). Validate it with the wallet decoder and confirm the intended recipient. A watch-only wallet cannot issue a destination. On the full-wallet host, use `private-spend --wallet PATH bootstrap-address --index 0` to retrieve the primary address offline. Register additional indices in the encrypted wallet before sharing them and back up the updated store. See [receiving and mining](wallet/README.md#receiving-and-mining).
 
 ### Isolated local development pairing
 

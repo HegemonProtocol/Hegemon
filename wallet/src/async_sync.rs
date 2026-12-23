@@ -47,6 +47,10 @@ use tokio::sync::RwLock;
 use crate::error::WalletError;
 use crate::node_rpc::{CiphertextEntry, NodeRpcClient};
 use crate::notes::NoteCiphertext;
+use crate::poseidon2_v8_sync::{
+    LaunchWalletContext, Poseidon2V8CanonicalBlock, Poseidon2V8SyncDelta,
+};
+use crate::private_spend_rpc::SourcePrivateSpendAuthority;
 use crate::store::WalletStore;
 use crate::sync::SyncOutcome;
 use crate::viewing::{FullViewingKey, IncomingViewingKey, RecoveredNote};
@@ -54,6 +58,133 @@ use crate::viewing::{FullViewingKey, IncomingViewingKey, RecoveredNote};
 pub const WALLET_SYNC_EXPECTED_TREE_DEPTH: u64 =
     transaction_circuit::constants::CIRCUIT_MERKLE_DEPTH as u64;
 pub const WALLET_SYNC_MAX_SNAPSHOT_GAP: u64 = 1_048_576;
+
+enum NativeScanRoute {
+    Historical {
+        chain_id: [u8; 32],
+    },
+    Source(SourcePrivateSpendAuthority),
+    #[cfg(feature = "private-spend-dev-artifacts")]
+    Development(crate::private_spend_rpc::DevelopmentPrivateSpendAuthority),
+}
+
+impl NativeScanRoute {
+    fn source(
+        config: &serde_json::Value,
+        parameters: &serde_json::Value,
+        genesis: [u8; 32],
+        height: u64,
+    ) -> Result<Self, WalletError> {
+        // The release registry independently binds the public manifest and the
+        // observed genesis to the allowed chain and transaction proof verifier.
+        let manifest = serde_json::to_vec(&config["networkManifest"])
+            .map_err(|e| WalletError::Serialization(e.to_string()))?;
+        let token = SourcePrivateSpendAuthority::from_verified_node(
+            &manifest, genesis, genesis, config, parameters, height,
+        )?;
+        Ok(Self::Source(token))
+    }
+
+    fn initialize(&self, store: &WalletStore, genesis: [u8; 32]) -> Result<(), WalletError> {
+        match self {
+            Self::Historical { .. } => store.ensure_poseidon2_v8_genesis(genesis),
+            Self::Source(token) => store.initialize_private_spend_source_context(token),
+            #[cfg(feature = "private-spend-dev-artifacts")]
+            Self::Development(token) => store.initialize_private_spend_development_context(token),
+        }
+    }
+
+    fn apply(
+        &self,
+        store: &WalletStore,
+        genesis: [u8; 32],
+        block: &Poseidon2V8CanonicalBlock,
+    ) -> Result<Poseidon2V8SyncDelta, WalletError> {
+        match self {
+            Self::Historical { chain_id } => {
+                store.apply_unpinned_rpc_block(block, genesis, *chain_id)
+            }
+            Self::Source(token) => store.apply_private_spend_source_block(block, token),
+            #[cfg(feature = "private-spend-dev-artifacts")]
+            Self::Development(token) => store.apply_private_spend_development_block(block, token),
+        }
+    }
+
+    /// Validate the whole range against this sync's pinned target before any
+    /// wallet mutation. Source pages use one durable commit. Other routes
+    /// retain their existing per-block authority checks and persistence.
+    fn apply_page(
+        &self,
+        store: &WalletStore,
+        genesis: [u8; 32],
+        blocks: &[Poseidon2V8CanonicalBlock],
+        mut height: u64,
+        target_height: u64,
+        target_hash: [u8; 32],
+    ) -> Result<(u64, Vec<Poseidon2V8SyncDelta>), WalletError> {
+        if blocks.is_empty() {
+            return Err(WalletError::InvalidState("empty V8 canonical range"));
+        }
+        for block in blocks {
+            if block.height != height || height > target_height {
+                return Err(WalletError::InvalidState("unexpected V8 range height"));
+            }
+            if height == target_height && block.hash != target_hash {
+                return Err(WalletError::InvalidState(
+                    "V8 wallet sync target changed before commit",
+                ));
+            }
+            height = height
+                .checked_add(1)
+                .ok_or(WalletError::InvalidState("V8 sync height overflow"))?;
+        }
+        let deltas = match self {
+            Self::Source(token) => store.apply_private_spend_source_page(blocks, token)?,
+            _ => blocks
+                .iter()
+                .map(|block| self.apply(store, genesis, block))
+                .collect::<Result<_, _>>()?,
+        };
+        Ok((height, deltas))
+    }
+}
+
+fn require_rpc_identity(
+    config: &serde_json::Value,
+    genesis: [u8; 32],
+    chain_id: [u8; 32],
+    pinned: Option<LaunchWalletContext>,
+) -> Result<(), WalletError> {
+    if genesis == [0; 32]
+        || chain_id == [0; 32]
+        || config["chainId"] != format!("0x{}", hex::encode(chain_id))
+    {
+        return Err(WalletError::InvalidState(
+            "RPC chain identity differs from genesis header",
+        ));
+    }
+    let profile = &config["networkProfile"];
+    if (profile == "legacy"
+        && (!config["networkManifest"].is_null() || !config["networkManifestDigest"].is_null()))
+        || (profile != "legacy" && config["networkManifest"]["profile"] != *profile)
+    {
+        return Err(WalletError::InvalidState(
+            "RPC network profile differs from its manifest",
+        ));
+    }
+    if let Some(pin) = pinned {
+        if genesis != pin.genesis_hash()
+            || chain_id != pin.chain_id()
+            || config["networkManifestDigest"]
+                != format!("0x{}", hex::encode(pin.manifest_digest()))
+        {
+            return Err(WalletError::InvalidState(
+                "RPC network differs from pinned wallet context",
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Async wallet synchronization engine
 ///
@@ -100,6 +231,53 @@ impl AsyncWalletSyncEngine {
         self
     }
 
+    async fn native_scan_route(
+        &self,
+        genesis: [u8; 32],
+        height: u64,
+    ) -> Result<NativeScanRoute, WalletError> {
+        let config = self.client.node_config().await?;
+        let chain_id = self.client.genesis_chain_id(genesis).await?;
+        let pinned = self.store.pinned_launch_context()?;
+        require_rpc_identity(&config, genesis, chain_id, pinned)?;
+        let route = match config["networkProfile"].as_str() {
+            Some("pre-mainnet" | "mainnet") => NativeScanRoute::source(
+                &config,
+                &self.client.private_spend_parameters().await?,
+                genesis,
+                height,
+            )?,
+            Some("development")
+                if !config["networkManifest"]["development_candidate"].is_null() =>
+            {
+                // The configured RPC cannot opt a wallet into a Development candidate.
+                #[cfg(feature = "private-spend-dev-artifacts")]
+                if let Some(pin) = pinned {
+                    let parameters = self.client.private_spend_parameters().await?;
+                    let manifest = serde_json::to_vec(&config["networkManifest"])
+                        .map_err(|e| WalletError::Serialization(e.to_string()))?;
+                    let token = crate::private_spend_rpc::DevelopmentPrivateSpendAuthority::from_verified_node(
+                        &manifest, pin.genesis_hash(), genesis, &config, &parameters, height,
+                    )?;
+                    self.store.require_launch_context(token.context())?;
+                    return Ok(NativeScanRoute::Development(token));
+                }
+                return Err(WalletError::InvalidState(
+                    "Development candidate requires wallet private-spend sync with its explicit network context",
+                ));
+            }
+            Some("legacy" | "development") if pinned.is_none() => {
+                NativeScanRoute::Historical { chain_id }
+            }
+            _ => {
+                return Err(WalletError::InvalidState(
+                    "unknown or inconsistent native RPC network profile",
+                ))
+            }
+        };
+        Ok(route)
+    }
+
     /// Perform a single synchronization pass
     ///
     /// Fetches all new commitments, ciphertexts, and nullifiers from the node
@@ -113,6 +291,9 @@ impl AsyncWalletSyncEngine {
 
             // Validate genesis hash to detect chain resets
             let metadata = self.client.get_chain_metadata().await?;
+            let route = self
+                .native_scan_route(metadata.genesis_hash, metadata.block_number)
+                .await?;
             if !self.skip_genesis_check {
                 // Try to set genesis hash (will fail if mismatched)
                 self.store.set_genesis_hash(metadata.genesis_hash)?;
@@ -133,6 +314,7 @@ impl AsyncWalletSyncEngine {
                     _ => {}
                 }
             }
+            route.initialize(&self.store, metadata.genesis_hash)?;
 
             // Detect deep rewrites when genesis stays the same but historical blocks changed.
             // Without this check, a wallet can keep stale commitments and build invalid anchors.
@@ -342,27 +524,12 @@ impl AsyncWalletSyncEngine {
 
                     // Debug: log ciphertext details vs expected
                     if std::env::var("WALLET_DEBUG_DECRYPT").is_ok() {
-                        let material = ivk.address_material(entry.ciphertext.diversifier_index)?;
                         eprintln!(
                             "[DEBUG] Ciphertext #{}: version={} suite={} div_idx={}",
                             entry.index,
                             entry.ciphertext.version,
                             entry.ciphertext.crypto_suite,
                             entry.ciphertext.diversifier_index
-                        );
-                        eprintln!("  expected version: {}", material.version());
-                        eprintln!("  expected suite: {}", material.crypto_suite());
-                        eprintln!(
-                            "  version match: {}",
-                            entry.ciphertext.version == material.version()
-                        );
-                        eprintln!(
-                            "  suite match: {}",
-                            entry.ciphertext.crypto_suite == material.crypto_suite()
-                        );
-                        eprintln!(
-                            "  div_idx match: {}",
-                            entry.ciphertext.diversifier_index == material.diversifier_index
                         );
                     }
 
@@ -408,14 +575,18 @@ impl AsyncWalletSyncEngine {
             self.store.refresh_pending(latest.height, &nullifier_set)?;
             let latest_hash = parse_hash_32(&latest.hash)?;
             self.sync_poseidon2_v8(
+                &route,
                 metadata.genesis_hash,
                 latest.height,
                 latest_hash,
                 &mut outcome,
             )
             .await?;
-            self.store.set_last_synced_block_hash(latest_hash)?;
-            self.store.set_last_synced_height(latest.height)?;
+            self.store.set_last_synced_tip(latest.height, latest_hash)?;
+            if let NativeScanRoute::Source(token) = &route {
+                self.store
+                    .checkpoint_private_spend_sync(token, latest.height, latest_hash);
+            }
 
             return Ok(outcome);
         }
@@ -428,12 +599,12 @@ impl AsyncWalletSyncEngine {
     /// RPC's chain choice or independently verify consensus and transaction proofs.
     async fn sync_poseidon2_v8(
         &self,
+        route: &NativeScanRoute,
         genesis_hash: [u8; 32],
         target_height: u64,
         target_hash: [u8; 32],
         outcome: &mut SyncOutcome,
     ) -> Result<(), WalletError> {
-        self.store.ensure_poseidon2_v8_genesis(genesis_hash)?;
         let initial_tip = self.store.poseidon2_v8_tip()?;
         let mut ancestor_height = initial_tip.height.min(target_height);
         loop {
@@ -472,24 +643,32 @@ impl AsyncWalletSyncEngine {
             .checked_add(1)
             .ok_or(WalletError::InvalidState("V8 sync height overflow"))?;
         while height <= target_height {
-            let block = self.client.canonical_block_actions(height).await?.ok_or(
-                WalletError::InvalidState("canonical V8 sync block is unavailable"),
+            let blocks = self
+                .client
+                .canonical_block_range(height, target_height)
+                .await?;
+            let (next_height, deltas) = route.apply_page(
+                &self.store,
+                genesis_hash,
+                &blocks,
+                height,
+                target_height,
+                target_hash,
             )?;
-            let delta = self.store.apply_poseidon2_v8_canonical_block(&block)?;
-            outcome.poseidon2_v8_blocks = outcome.poseidon2_v8_blocks.saturating_add(1);
-            outcome.poseidon2_v8_commitments = outcome
-                .poseidon2_v8_commitments
-                .saturating_add(delta.commitments);
-            outcome.poseidon2_v8_ciphertexts = outcome
-                .poseidon2_v8_ciphertexts
-                .saturating_add(delta.ciphertexts);
-            outcome.poseidon2_v8_recovered = outcome
-                .poseidon2_v8_recovered
-                .saturating_add(delta.recovered);
-            outcome.poseidon2_v8_spent = outcome.poseidon2_v8_spent.saturating_add(delta.spent);
-            height = height
-                .checked_add(1)
-                .ok_or(WalletError::InvalidState("V8 sync height overflow"))?;
+            height = next_height;
+            for delta in deltas {
+                outcome.poseidon2_v8_blocks = outcome.poseidon2_v8_blocks.saturating_add(1);
+                outcome.poseidon2_v8_commitments = outcome
+                    .poseidon2_v8_commitments
+                    .saturating_add(delta.commitments);
+                outcome.poseidon2_v8_ciphertexts = outcome
+                    .poseidon2_v8_ciphertexts
+                    .saturating_add(delta.ciphertexts);
+                outcome.poseidon2_v8_recovered = outcome
+                    .poseidon2_v8_recovered
+                    .saturating_add(delta.recovered);
+                outcome.poseidon2_v8_spent = outcome.poseidon2_v8_spent.saturating_add(delta.spent);
+            }
         }
         let tip = self.store.poseidon2_v8_tip()?;
         if tip.height != target_height
@@ -748,7 +927,10 @@ impl SharedSyncEngine {
 }
 
 #[cfg(test)]
-mod tests {
+mod birthday_tests;
+
+#[cfg(test)]
+pub(crate) mod tests {
     use super::*;
     use crate::viewing::{FullViewingKey, IncomingViewingKey};
     use crate::{
@@ -757,6 +939,742 @@ mod tests {
     };
     use rand::{rngs::StdRng, SeedableRng};
     use serde::Deserialize;
+
+    pub(crate) fn release_rpc_fixture() -> (serde_json::Value, serde_json::Value, [u8; 32], [u8; 32])
+    {
+        use serde_json::json;
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../config/mainnet/0.12/smzl.json")).unwrap();
+        let release: serde_json::Value =
+            serde_json::from_str(include_str!("../../config/mainnet/0.12/smzl.pins.json")).unwrap();
+        let chain = parse_hash_32(release["chain_id"].as_str().unwrap()).unwrap();
+        let genesis = parse_hash_32(release["genesis_hash"].as_str().unwrap()).unwrap();
+        let config = json!({
+            "chainId": format!("0x{}", hex::encode(chain)),
+            "networkProfile": release["network"], "networkManifest": manifest,
+            "networkManifestDigest": format!("0x{}", release["manifest_digest"].as_str().unwrap())
+        });
+        let parameters = json!({
+            "relation_digest": hex::encode(transaction_circuit::private_spend::relation_digest()),
+            "action_id": protocol_versioning::launch_candidate::PRIVATE_SPEND_ACTION_ID,
+            "public_words": transaction_circuit::private_spend::PUBLIC_WORDS,
+            "ciphertext_bytes": transaction_circuit::private_spend::CIPHERTEXT_BYTES,
+        });
+        (config, parameters, genesis, chain)
+    }
+
+    /// Synthetic local history and issuance, with the compiled release context
+    /// and real proofs for both the incoming payment and the recovered spend.
+    #[test]
+    #[ignore = "builds and verifies two full PrivateSpend proofs"]
+    fn solo_recovery_source_proof_spends_child() {
+        use crate::poseidon2_v8_coinbase::build_poseidon2_v8_coinbase_args;
+        use crate::poseidon2_v8_sync::{
+            encode_private_spend_candidate_action, tests::one_note_reward_action,
+        };
+        use crate::private_spend_build::{
+            prepare, OutputRequest, SpendInput, SpendOperation, SpendReference,
+        };
+
+        const INCLUSION: u64 = 676;
+        const SCHEDULE: u64 = 4096;
+        const FEE: u64 = 1_000;
+        const PAYMENT: u64 = 50_000_000;
+        const REWARD: u64 = 100_000_000;
+        let (config, parameters, genesis, chain) = release_rpc_fixture();
+        let route = NativeScanRoute::source(&config, &parameters, genesis, INCLUSION).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let source_path = dir.path().join("synthetic.wallet");
+        let recovered_path = dir.path().join("recovered.wallet");
+        let wallet = WalletStore::create_from_root(
+            &source_path,
+            "synthetic",
+            RootSecret::from_bytes([0x91; 32]),
+        )
+        .unwrap();
+        route.initialize(&wallet, genesis).unwrap();
+        let context = wallet.pinned_launch_context().unwrap().unwrap();
+        let primary = wallet.private_spend_address(0).unwrap();
+        let schedule = wallet.solo_payout_schedule(chain, SCHEDULE, 1).unwrap();
+        let destination = schedule.address_at(SCHEDULE).unwrap();
+        let other = RootSecret::from_bytes([0x92; 32])
+            .derive()
+            .poseidon2_v8_address(0)
+            .unwrap()
+            .shielded_address();
+        let append = |store: &WalletStore, action_bytes| {
+            let parent = store.poseidon2_v8_tip().unwrap();
+            let height = parent.height + 1;
+            let mut hash = [0x93; 32];
+            hash[..8].copy_from_slice(&height.to_le_bytes());
+            let block = Poseidon2V8CanonicalBlock {
+                height,
+                hash,
+                parent_hash: parent.block_hash,
+                action_bytes,
+            };
+            route.apply(store, genesis, &block).unwrap();
+            block
+        };
+        let reward =
+            build_poseidon2_v8_coinbase_args(&primary, REWARD, &mut StdRng::seed_from_u64(94))
+                .unwrap()
+                .miner_note;
+        append(&wallet, vec![one_note_reward_action(reward)]);
+        for _ in 2..INCLUSION {
+            append(&wallet, vec![]);
+        }
+        let transfer = |store: &WalletStore, input, nullifier, recipient, value, change| {
+            let tip = store.poseidon2_v8_tip().unwrap();
+            let prepared = prepare(
+                SpendReference {
+                    chain_id: chain,
+                    parent_hash: tip.block_hash,
+                    parent_height: tip.height,
+                    merkle_root: tip.anchor,
+                },
+                FEE,
+                [input, SpendInput::dummy().unwrap()],
+                [
+                    OutputRequest { recipient, value },
+                    OutputRequest {
+                        recipient: other.clone(),
+                        value: change,
+                    },
+                ],
+                SpendOperation::Ordinary,
+            )
+            .unwrap();
+            assert_eq!(prepared.public_statement().nullifiers[0], nullifier);
+            let carrier = prepared.prove_authorized(context).unwrap();
+            let action = encode_private_spend_candidate_action(context, &carrier).unwrap();
+            append(store, vec![action])
+        };
+        let funding = wallet.poseidon2_v8_owned_notes().unwrap().pop().unwrap();
+        let keys = wallet.derived_keys().unwrap().unwrap();
+        let payment = transfer(
+            &wallet,
+            SpendInput::from_owned_note(&funding, &keys, chain).unwrap(),
+            funding.nullifier,
+            destination.clone(),
+            PAYMENT,
+            REWARD - PAYMENT - FEE,
+        );
+        assert_eq!(payment.height, INCLUSION);
+        let available =
+            |s: &WalletStore| s.private_spend_balance().unwrap().ordinary_available.atoms;
+        assert_eq!(available(&wallet), 0);
+        drop(wallet);
+
+        let source = WalletStore::open_read_only(&source_path, "synthetic").unwrap();
+        let mut recovery = source
+            .begin_solo_recovery(context, SCHEDULE, destination, INCLUSION)
+            .unwrap();
+        recovery.scan(&payment).unwrap();
+        let preview = recovery.preview().unwrap();
+        assert_eq!(preview["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(preview["matches"][0]["created_height"], INCLUSION);
+        assert_eq!(preview["matches"][0]["atoms"], PAYMENT.to_string());
+        recovery.save_to(&recovered_path, "recovered").unwrap();
+        assert_eq!(available(&source), 0);
+
+        let recovered = WalletStore::open(&recovered_path, "recovered").unwrap();
+        assert_eq!(available(&recovered), u128::from(PAYMENT));
+        let child = recovered.private_spend_notes().unwrap().pop().unwrap();
+        assert_eq!(child.solo_height, Some(SCHEDULE));
+        let witness = recovered
+            .poseidon2_v8_canonical_note_witness_at(child.commitment, child.position)
+            .unwrap()
+            .unwrap();
+        let keys = recovered.derived_keys().unwrap().unwrap();
+        let spend = transfer(
+            &recovered,
+            SpendInput::stored(&child, &keys, witness.path).unwrap(),
+            child.nullifier,
+            primary,
+            PAYMENT - FEE,
+            0,
+        );
+        drop(recovered);
+        let reopened = WalletStore::open_read_only(&recovered_path, "recovered").unwrap();
+        assert_eq!(available(&reopened), u128::from(PAYMENT - FEE));
+        assert!(reopened
+            .private_spend_notes()
+            .unwrap()
+            .iter()
+            .any(|n| n.nullifier == child.nullifier && n.spent));
+
+        // Keep the serial snapshot as the reference. Rewind the restored
+        // wallet to the funded reward and replay both original proofs in one
+        // page. The second block must spend the child found in the first.
+        let target = reopened.poseidon2_v8_tip().unwrap();
+        let paged = WalletStore::open(&recovered_path, "recovered").unwrap();
+        paged
+            .rollback_poseidon2_v8_to(INCLUSION - 1, payment.parent_hash)
+            .unwrap();
+        assert_eq!(available(&paged), u128::from(REWARD));
+        assert!(paged.private_spend_notes().unwrap().is_empty());
+        let (_, deltas) = route
+            .apply_page(
+                &paged,
+                genesis,
+                &[payment, spend],
+                INCLUSION,
+                target.height,
+                target.block_hash,
+            )
+            .unwrap();
+        assert_eq!(deltas.len(), 2);
+        for delta in deltas {
+            assert_eq!((delta.recovered, delta.spent), (1, 1));
+            assert_eq!((delta.commitments, delta.ciphertexts), (2, 2));
+        }
+        drop(paged);
+        let replayed = WalletStore::open_read_only(&recovered_path, "recovered").unwrap();
+        assert_eq!(replayed.poseidon2_v8_tip().unwrap(), target);
+        assert_eq!(
+            replayed.private_spend_balance().unwrap(),
+            reopened.private_spend_balance().unwrap()
+        );
+        assert_eq!(
+            replayed.private_spend_notes_json(true).unwrap(),
+            reopened.private_spend_notes_json(true).unwrap()
+        );
+        assert!(replayed
+            .private_spend_notes()
+            .unwrap()
+            .iter()
+            .any(|n| n.solo_height == Some(SCHEDULE) && n.nullifier == child.nullifier && n.spent));
+    }
+
+    #[test]
+    fn restored_rpc_wallet_pins_exact_reward_chain_before_advancing() {
+        let (config, parameters, genesis, chain) = release_rpc_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("before.wallet");
+        let destination = dir.path().join("restored.wallet");
+        drop(
+            WalletStore::create_from_root(&backup, "backup", RootSecret::from_bytes([3; 32]))
+                .unwrap(),
+        );
+        let store = WalletStore::recover_keys_to_fresh_wallet(
+            &backup,
+            "backup",
+            &destination,
+            "new passphrase",
+        )
+        .unwrap();
+        assert!(store.pinned_launch_context().unwrap().is_none());
+        assert!(require_rpc_identity(&config, genesis, [2; 32], None).is_err());
+        assert!(NativeScanRoute::source(&config, &parameters, [1; 32], 0).is_err());
+        require_rpc_identity(&config, genesis, chain, None).unwrap();
+        NativeScanRoute::source(&config, &parameters, genesis, 0)
+            .unwrap()
+            .initialize(&store, genesis)
+            .unwrap();
+        drop(store);
+        let reopened = WalletStore::open(&destination, "new passphrase").unwrap();
+        let pin = reopened.pinned_launch_context().unwrap().unwrap();
+        assert_eq!(pin.chain_id(), chain);
+        assert_eq!(pin.genesis_hash(), genesis);
+        assert!(require_rpc_identity(&config, [1; 32], chain, Some(pin)).is_err());
+        assert_eq!(reopened.poseidon2_v8_tip().unwrap().height, 0);
+    }
+
+    #[test]
+    fn unchanged_source_sync_preserves_reopened_snapshot_and_requires_a_writer() {
+        use crate::poseidon2_v8_coinbase::build_poseidon2_v8_coinbase_args;
+        use crate::poseidon2_v8_sync::tests::one_note_reward_action;
+        use std::{collections::HashSet, fs};
+
+        let (config, parameters, genesis, _) = release_rpc_fixture();
+        let route = NativeScanRoute::source(&config, &parameters, genesis, 1).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synced.wallet");
+        let store =
+            WalletStore::create_from_root(&path, "test", RootSecret::from_bytes([0x62; 32]))
+                .unwrap();
+        let depth = WALLET_SYNC_EXPECTED_TREE_DEPTH as u32;
+        // Start with a different cached depth so the first pass must change it.
+        store.set_tree_depth(depth - 1).unwrap();
+        assert_eq!(
+            store.commitment_tree().unwrap().depth(),
+            (depth - 1) as usize
+        );
+        let initial = fs::read(&path).unwrap();
+        store.set_genesis_hash(genesis).unwrap();
+        assert!(fs::read(&path).unwrap() != initial);
+        route.initialize(&store, genesis).unwrap();
+        let pinned = fs::read(&path).unwrap();
+        store.set_tree_depth(depth).unwrap();
+        assert!(fs::read(&path).unwrap() != pinned);
+        assert_eq!(store.commitment_tree().unwrap().depth(), depth as usize);
+        let reward = build_poseidon2_v8_coinbase_args(
+            &store.primary_address().unwrap(),
+            37,
+            &mut StdRng::seed_from_u64(7),
+        )
+        .unwrap()
+        .miner_note;
+        let block = Poseidon2V8CanonicalBlock {
+            height: 1,
+            hash: [0x64; 32],
+            parent_hash: genesis,
+            action_bytes: vec![one_note_reward_action(reward)],
+        };
+        route.apply(&store, genesis, &block).unwrap();
+        let tip = store.poseidon2_v8_tip().unwrap();
+        let balance = store.private_spend_balance().unwrap();
+        assert_eq!(balance.immature_coinbase.atoms, 37);
+        store.set_last_synced_tip(block.height, block.hash).unwrap();
+        drop(store);
+
+        let snapshot = fs::read(&path).unwrap();
+        let reopened = WalletStore::open(&path, "test").unwrap();
+        assert_eq!(reopened.genesis_hash().unwrap(), Some(genesis));
+        assert!(reopened.pinned_launch_context().unwrap().is_some());
+        assert_eq!(reopened.commitment_tree().unwrap().depth(), depth as usize);
+        assert_eq!(reopened.last_synced_height().unwrap(), block.height);
+        assert_eq!(reopened.last_synced_block_hash().unwrap(), Some(block.hash));
+        let empty = HashSet::new();
+        reopened.set_genesis_hash(genesis).unwrap();
+        route.initialize(&reopened, genesis).unwrap();
+        assert!(fs::read(&path).unwrap() == snapshot);
+        reopened.set_tree_depth(depth).unwrap();
+        assert_eq!(reopened.mark_nullifiers(&empty).unwrap(), 0);
+        reopened.refresh_pending(block.height, &empty).unwrap();
+        reopened
+            .set_last_synced_tip(block.height, block.hash)
+            .unwrap();
+        assert_eq!(reopened.poseidon2_v8_tip().unwrap(), tip);
+        assert_eq!(reopened.private_spend_balance().unwrap(), balance);
+        assert!(fs::read(&path).unwrap() == snapshot);
+
+        // No-op shortcuts must still enforce the same write permissions.
+        let reader = WalletStore::open_read_only(&path, "test").unwrap();
+        assert!(route.initialize(&reader, genesis).is_err());
+        assert!(reader.set_genesis_hash(genesis).is_err());
+        assert!(reader.set_tree_depth(depth).is_err());
+        assert!(reader.mark_nullifiers(&empty).is_err());
+        assert!(reader.refresh_pending(block.height, &empty).is_err());
+        assert!(reader
+            .set_last_synced_tip(block.height, block.hash)
+            .is_err());
+        assert!(fs::read(&path).unwrap() == snapshot);
+    }
+
+    #[test]
+    fn source_page_rejects_bad_tail_then_retries_like_serial_replay() {
+        use crate::poseidon2_v8_coinbase::build_poseidon2_v8_coinbase_args;
+        use crate::poseidon2_v8_sync::tests::one_note_reward_action;
+
+        let (config, parameters, genesis, chain) = release_rpc_fixture();
+        let route = NativeScanRoute::source(&config, &parameters, genesis, 2).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.wallet");
+        let root = RootSecret::from_bytes([0x54; 32]);
+        let store = WalletStore::create_from_root(&path, "test", root.clone()).unwrap();
+        route.initialize(&store, genesis).unwrap();
+        let address = root
+            .derive()
+            .solo_payout_keys(chain, 1)
+            .poseidon2_v8_address(0)
+            .unwrap();
+        let reward = build_poseidon2_v8_coinbase_args(
+            &address.shielded_address(),
+            37,
+            &mut StdRng::seed_from_u64(2),
+        )
+        .unwrap()
+        .miner_note;
+        let first = Poseidon2V8CanonicalBlock {
+            height: 1,
+            hash: [0x68; 32],
+            parent_hash: genesis,
+            action_bytes: vec![one_note_reward_action(reward)],
+        };
+        let second = Poseidon2V8CanonicalBlock {
+            height: 2,
+            hash: [0x69; 32],
+            parent_hash: first.hash,
+            action_bytes: vec![],
+        };
+        let before = std::fs::read(&path).unwrap();
+        let tip = store.poseidon2_v8_tip().unwrap();
+        let balance = store.private_spend_balance().unwrap();
+        // Malformed bytes fail decoding. Two valid reward actions at the
+        // same height fail ordered replay after the first block's reward.
+        for actions in [vec![vec![0xff]], vec![first.action_bytes[0].clone(); 2]] {
+            let mut bad = second.clone();
+            bad.action_bytes = actions;
+            assert!(route
+                .apply_page(&store, genesis, &[first.clone(), bad], 1, 2, second.hash)
+                .is_err());
+            assert_eq!(store.poseidon2_v8_tip().unwrap(), tip);
+            assert_eq!(store.poseidon2_v8_canonical_hash(1).unwrap(), None);
+            assert_eq!(store.private_spend_balance().unwrap(), balance);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+
+        let page = [first, second];
+        let (next, deltas) = route
+            .apply_page(&store, genesis, &page, 1, 2, page[1].hash)
+            .unwrap();
+        assert_eq!(next, 3);
+        let serial =
+            WalletStore::create_from_root(dir.path().join("serial.wallet"), "test", root).unwrap();
+        route.initialize(&serial, genesis).unwrap();
+        let expected: Vec<_> = page
+            .iter()
+            .map(|block| route.apply(&serial, genesis, block).unwrap())
+            .collect();
+        assert_eq!(deltas, expected);
+        assert_eq!(deltas[0].ciphertexts, 1);
+        assert_eq!(deltas[1], Poseidon2V8SyncDelta::default());
+        let expected_balance = serial.private_spend_balance().unwrap();
+        assert_eq!(expected_balance.immature_coinbase.atoms, 37);
+        assert_eq!(store.private_spend_balance().unwrap(), expected_balance);
+        drop(store);
+        let reopened = WalletStore::open(&path, "test").unwrap();
+        assert_eq!(reopened.private_spend_balance().unwrap(), expected_balance);
+        for block in &page {
+            assert_eq!(
+                reopened
+                    .poseidon2_v8_canonical_tip_at_height(block.height)
+                    .unwrap(),
+                serial
+                    .poseidon2_v8_canonical_tip_at_height(block.height)
+                    .unwrap()
+            );
+        }
+        // A page boundary must not limit the granularity of reorg rollback.
+        reopened.rollback_poseidon2_v8_to(1, page[0].hash).unwrap();
+        let (_, retried) = route
+            .apply_page(&reopened, genesis, &page[1..], 2, 2, page[1].hash)
+            .unwrap();
+        assert_eq!(retried, expected[1..]);
+        assert_eq!(
+            reopened.poseidon2_v8_tip().unwrap(),
+            serial.poseidon2_v8_tip().unwrap()
+        );
+        assert_eq!(reopened.private_spend_balance().unwrap(), expected_balance);
+    }
+
+    #[test]
+    fn page_checks_heights_and_pinned_target_before_any_block_write() {
+        // The historical route writes each block immediately, so a changed
+        // file here would expose validation that ran too late.
+        let route = NativeScanRoute::Historical { chain_id: [7; 32] };
+        let genesis = [1; 32];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("historical.wallet");
+        let store =
+            WalletStore::create_from_root(&path, "test", RootSecret::from_bytes([8; 32])).unwrap();
+        route.initialize(&store, genesis).unwrap();
+        let block = |height: u8| Poseidon2V8CanonicalBlock {
+            height: u64::from(height),
+            hash: [height + 1; 32],
+            parent_hash: [height; 32],
+            action_bytes: vec![],
+        };
+        let before = std::fs::read(&path).unwrap();
+        for (page, target) in [
+            (vec![], block(2)),
+            (vec![block(1), block(3)], block(3)),
+            (vec![block(1), block(2)], block(1)),
+            (
+                vec![block(1), block(2)],
+                Poseidon2V8CanonicalBlock {
+                    hash: [9; 32],
+                    ..block(2)
+                },
+            ),
+        ] {
+            assert!(route
+                .apply_page(&store, genesis, &page, 1, target.height, target.hash)
+                .is_err());
+            assert_eq!(store.poseidon2_v8_tip().unwrap().height, 0);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        let (next, deltas) = route
+            .apply_page(&store, genesis, &[block(1), block(2)], 1, 3, block(3).hash)
+            .unwrap();
+        assert_eq!(next, 3);
+        assert_eq!(deltas, vec![Poseidon2V8SyncDelta::default(); 2]);
+        assert_eq!(store.poseidon2_v8_tip().unwrap().block_hash, block(2).hash);
+    }
+
+    #[test]
+    fn fresh_birthday_checks_history_and_scans_a_replacement_after_rollback() {
+        use crate::poseidon2_v8_coinbase::build_poseidon2_v8_coinbase_args;
+        use crate::poseidon2_v8_sync::tests::one_note_reward_action;
+        let (config, parameters, genesis, chain) = release_rpc_fixture();
+        let route = NativeScanRoute::source(&config, &parameters, genesis, 1).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = WalletStore::create_full_at_tip(
+            dir.path().join("fresh"),
+            "test",
+            genesis,
+            1,
+            [0x68; 32],
+        )
+        .unwrap();
+        route.initialize(&store, genesis).unwrap();
+        let mut block = Poseidon2V8CanonicalBlock {
+            height: 1,
+            hash: [0x68; 32],
+            parent_hash: genesis,
+            action_bytes: vec![vec![0xff]],
+        };
+        assert!(route.apply(&store, genesis, &block).is_err());
+        assert_eq!(store.poseidon2_v8_tip().unwrap().height, 0);
+        // This different branch can pay the new keys at the original height.
+        let address = store
+            .derived_keys()
+            .unwrap()
+            .unwrap()
+            .solo_payout_keys(chain, 1)
+            .poseidon2_v8_address(0)
+            .unwrap();
+        let note = build_poseidon2_v8_coinbase_args(
+            &address.shielded_address(),
+            37,
+            &mut StdRng::seed_from_u64(2),
+        )
+        .unwrap()
+        .miner_note;
+        block.action_bytes = vec![one_note_reward_action(note)];
+        block.hash = [0x69; 32];
+        route.apply(&store, genesis, &block).unwrap();
+        assert_eq!(
+            store
+                .private_spend_balance()
+                .unwrap()
+                .immature_coinbase
+                .atoms,
+            37
+        );
+        // A genuinely fresh handle applies the same public history, including
+        // the reward maturity queue, without recognizing foreign ownership.
+        let other = WalletStore::create_full_at_tip(
+            dir.path().join("other"),
+            "test",
+            genesis,
+            1,
+            block.hash,
+        )
+        .unwrap();
+        route.initialize(&other, genesis).unwrap();
+        route.apply(&other, genesis, &block).unwrap();
+        assert_eq!(
+            other.poseidon2_v8_tip().unwrap(),
+            store.poseidon2_v8_tip().unwrap()
+        );
+        assert_eq!(
+            other
+                .private_spend_balance()
+                .unwrap()
+                .immature_coinbase
+                .atoms,
+            0
+        );
+        store.rollback_poseidon2_v8_to(0, genesis).unwrap();
+        block.hash = [0x70; 32];
+        route.apply(&store, genesis, &block).unwrap();
+        assert_eq!(
+            store
+                .private_spend_balance()
+                .unwrap()
+                .immature_coinbase
+                .atoms,
+            37
+        );
+    }
+
+    #[test]
+    fn birthday_skipped_prefix_never_survives_interruption_or_replacement() {
+        use crate::poseidon2_v8_coinbase::build_poseidon2_v8_coinbase_args;
+        use crate::poseidon2_v8_sync::tests::one_note_reward_action;
+        let (config, parameters, genesis, chain) = release_rpc_fixture();
+        let route = NativeScanRoute::source(&config, &parameters, genesis, 2).unwrap();
+        let NativeScanRoute::Source(source) = &route else {
+            unreachable!()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for case in ["cancel", "shorter", "replacement", "matched"] {
+            let path = dir.path().join(case);
+            let store =
+                WalletStore::create_full_at_tip(&path, "test", genesis, 2, [0x77; 32]).unwrap();
+            let stage = store.start_fresh_birth_scan(source).unwrap();
+            // The existing wallet CLI can open this snapshot while the
+            // first writer holds its lock and display an address.
+            let snapshot = WalletStore::open_read_only(&path, "test").unwrap();
+            let keys = if case == "matched" {
+                RootSecret::from_bytes([0x54; 32]).derive()
+            } else {
+                snapshot.derived_keys().unwrap().unwrap()
+            };
+            let address = keys
+                .solo_payout_keys(chain, 1)
+                .poseidon2_v8_address(0)
+                .unwrap();
+            let reward = build_poseidon2_v8_coinbase_args(
+                &address.shielded_address(),
+                37,
+                &mut StdRng::seed_from_u64(2),
+            )
+            .unwrap()
+            .miner_note;
+            let first = Poseidon2V8CanonicalBlock {
+                height: 1,
+                hash: [0x68; 32],
+                parent_hash: genesis,
+                action_bytes: vec![one_note_reward_action(reward)],
+            };
+            let second = Poseidon2V8CanonicalBlock {
+                height: 2,
+                hash: if case == "matched" {
+                    [0x77; 32]
+                } else {
+                    [0x78; 32]
+                },
+                parent_hash: first.hash,
+                action_bytes: vec![],
+            };
+            let h0 = std::fs::read(&path).unwrap();
+            stage.apply(&first, source).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), h0);
+            let resumed = if case == "cancel" {
+                drop(stage);
+                WalletStore::open(&path, "test").unwrap()
+            } else {
+                if case != "shorter" {
+                    stage.apply(&second, source).unwrap();
+                }
+                stage.finish().unwrap()
+            };
+            if case == "matched" {
+                drop(resumed);
+                let reopened = WalletStore::open(&path, "test").unwrap();
+                assert_eq!(reopened.poseidon2_v8_tip().unwrap().block_hash, second.hash);
+                assert!(reopened.start_fresh_birth_scan(source).is_err());
+                continue;
+            }
+            assert_eq!(resumed.poseidon2_v8_tip().unwrap().height, 0);
+            route.apply(&resumed, genesis, &first).unwrap();
+            drop(resumed);
+            let reopened = WalletStore::open(&path, "test").unwrap();
+            assert_eq!(
+                reopened
+                    .private_spend_balance()
+                    .unwrap()
+                    .immature_coinbase
+                    .atoms,
+                37
+            );
+        }
+    }
+
+    #[test]
+    fn upgraded_rpc_wallet_replays_historical_rewards_once() {
+        use crate::poseidon2_v8_coinbase::build_poseidon2_v8_coinbase_args;
+        use crate::poseidon2_v8_sync::tests::one_note_reward_action;
+        let (config, parameters, genesis, chain) = release_rpc_fixture();
+        let route = NativeScanRoute::source(&config, &parameters, genesis, 1).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing.wallet");
+        let root = RootSecret::from_bytes([0x54; 32]);
+        let address = root
+            .derive()
+            .solo_payout_keys(chain, 1)
+            .poseidon2_v8_address(0)
+            .unwrap();
+        let note = build_poseidon2_v8_coinbase_args(
+            &address.shielded_address(),
+            37,
+            &mut StdRng::seed_from_u64(2),
+        )
+        .unwrap()
+        .miner_note;
+        let block = Poseidon2V8CanonicalBlock {
+            height: 1,
+            hash: [0x68; 32],
+            parent_hash: genesis,
+            action_bytes: vec![one_note_reward_action(note)],
+        };
+        let store = WalletStore::create_from_root(&path, "test", root).unwrap();
+        store.ensure_poseidon2_v8_genesis(genesis).unwrap();
+        store.apply_poseidon2_v8_canonical_block(&block).unwrap();
+        store.set_last_synced_height(1).unwrap();
+        store.set_last_synced_block_hash(block.hash).unwrap();
+        assert!(store.pinned_launch_context().unwrap().is_none());
+        assert_eq!(store.poseidon2_v8_tip().unwrap().height, 1);
+        assert_eq!(
+            store
+                .private_spend_balance()
+                .unwrap()
+                .immature_coinbase
+                .notes,
+            0
+        );
+        drop(store);
+
+        let reopened = WalletStore::open(&path, "test").unwrap();
+        route.initialize(&reopened, genesis).unwrap();
+        assert_eq!(reopened.poseidon2_v8_tip().unwrap().height, 0);
+        assert_eq!(reopened.last_synced_height().unwrap(), 1);
+        assert_eq!(reopened.last_synced_block_hash().unwrap(), Some(block.hash));
+        drop(reopened);
+        let reopened = WalletStore::open(&path, "test").unwrap();
+        route.apply(&reopened, genesis, &block).unwrap();
+        route.initialize(&reopened, genesis).unwrap();
+        let tip = reopened.poseidon2_v8_tip().unwrap();
+        assert_eq!((tip.height, tip.stablecoin_root), (1, Some([0; 7])));
+        let balance = reopened.private_spend_balance().unwrap();
+        assert_eq!(
+            (
+                balance.immature_coinbase.notes,
+                balance.immature_coinbase.atoms
+            ),
+            (1, 37)
+        );
+    }
+
+    #[test]
+    fn upgraded_rpc_wallet_rejects_conflicting_or_previously_pinned_history() {
+        let (config, parameters, genesis, _) = release_rpc_fixture();
+        let route = NativeScanRoute::source(&config, &parameters, genesis, 0).unwrap();
+        let NativeScanRoute::Source(token) = &route else {
+            unreachable!()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conflict.wallet");
+        let store =
+            WalletStore::create_from_root(&path, "test", RootSecret::from_bytes([3; 32])).unwrap();
+        store
+            .ensure_poseidon2_v8_genesis_for_test(genesis, [7; 7])
+            .unwrap();
+        assert!(route.initialize(&store, genesis).is_err());
+        assert!(store.pinned_launch_context().unwrap().is_none());
+        assert_eq!(
+            store.poseidon2_v8_tip().unwrap().stablecoin_root,
+            Some([7; 7])
+        );
+
+        let path = dir.path().join("previously-pinned.wallet");
+        let store =
+            WalletStore::create_from_root(&path, "test", RootSecret::from_bytes([4; 32])).unwrap();
+        store.ensure_poseidon2_v8_genesis(genesis).unwrap();
+        store
+            .initialize_pinned_launch_context(token.context())
+            .unwrap();
+        assert!(route.initialize(&store, genesis).is_err());
+        assert_eq!(store.poseidon2_v8_tip().unwrap().stablecoin_root, None);
+        assert_eq!(
+            store.pinned_launch_context().unwrap(),
+            Some(token.context())
+        );
+    }
 
     fn sample_ciphertext_entry(index: u64) -> CiphertextEntry {
         let root = RootSecret::from_bytes([index as u8; 32]);
@@ -793,7 +1711,7 @@ mod tests {
 
         let recovered_full =
             decrypt_recovered_note(Some(&fvk), &ivk, &ciphertext).expect("full key decrypt");
-        assert_eq!(recovered_full.note_data.pk_auth, keys.spend.auth_key());
+        assert_eq!(recovered_full.note_data.pk_auth, address.pk_auth);
 
         let recovered_incoming =
             decrypt_recovered_note(None, &ivk, &ciphertext).expect("incoming key decrypt");
