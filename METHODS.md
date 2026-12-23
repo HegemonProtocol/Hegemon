@@ -666,6 +666,13 @@ See [the evidence contract](docs/releases/SMZL_REVIEW.md).
 
 #### Wallet-only maintenance qualification
 
+Start each new version-specific controller from the reviewed
+[`codex/wallet-only-publication-controller`](https://github.com/HegemonProtocol/Hegemon/tree/codex/wallet-only-publication-controller)
+branch. Record the exact commit before updating its pins and branch trigger. The
+[`codex/wallet-only-release-workflow`](https://github.com/HegemonProtocol/Hegemon/tree/codex/wallet-only-release-workflow)
+branch carries the corresponding template. Pushes to these two branches run read-only
+routing and policy checks. They cannot qualify a new release or publish a tag.
+
 Use `.github/workflows/qualify-wallet-maintenance.yml` on a separate reviewed controller branch.
 The original v0.12.0 dispatch template can test a patch. Publication requires a controller
 like the one used for v0.12.5, with the exact baseline, candidate commit and tree, wallet
