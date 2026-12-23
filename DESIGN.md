@@ -1923,7 +1923,7 @@ Implementation now follows an explicit monorepo layout so each subsystem’s tes
 - `wallet/` and `wallet/bench` – the CLI plus a Rust benchmark that derives keys, encrypts/decrypts notes, and computes nullifiers using the same derivations in §3–4. This ensures wallet UX changes keep Grover-aware 256-bit symmetric margins.
 - `docs/` – authoritative contributor docs, threat models, and API references. The new files explicitly call out which paragraphs inside this DESIGN and `METHODS.md` must change together. Any interface change now requires edits in all three locations (code, DESIGN, docs) before CI will pass.
 
-Continuous integration (see `.github/workflows/ci.yml`) mirrors this structure. Jobs cover:
+Continuous integration uses `.github/workflows/ci.yml` for node candidates and manual qualification. Its read-only counterpart `.github/workflows/main-ci.yml` validates the wallet-integrated branch. Both share the same job and dependency graph. Main verifies current products, replays frozen source checks at the historical node commit and requires the distribution gate to refuse the branch. Only the separate release workflow can publish a node. The CI job map in `METHODS.md` describes the checks.
 
 1. Rust linting/tests across the workspace (crypto, circuits, consensus, wallet, state, protocol).
 2. Targeted crypto tests to ensure ML-DSA/ML-KEM fixtures stay deterministic.

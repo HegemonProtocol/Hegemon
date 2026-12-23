@@ -11,6 +11,25 @@ sys.path.insert(0,str(Path(__file__).resolve().parent))
 import rp05_ci as ci
 
 class CiTests(unittest.TestCase):
+    def test_pinned_elan_installer_is_checked_before_execution(self):
+        workflow = (ci.package.REPO / '.github/workflows/rp05-proof.yml').read_text()
+        pinned = ('https://raw.githubusercontent.com/leanprover/elan/'
+                  '36ddaff586712bd1b667caf5ee2a55137eb5a89a/elan-init.sh')
+        digest = 'a620ff1641616222c8d37c54845492004bb84d6877cdbc944dd65c1aa685bf53'
+        self.assertNotIn('https://elan.lean-lang.org/elan-init.sh', workflow)
+        self.assertEqual(workflow.count(pinned), 1)
+        step = workflow.split('      - name: Install pinned Lean manager\n', 1)[1].split('\n      - ', 1)[0]
+        self.assertEqual([line.strip() for line in step.splitlines()], [
+            'env:',
+            'ELAN_INIT_SHA256: ' + digest,
+            'run: |',
+            "curl --proto '=https' --tlsv1.2 --fail --location --show-error "
+            f'{pinned} -o "$RUNNER_TEMP/elan-init.sh"',
+            """printf '%s  %s\\n' "$ELAN_INIT_SHA256" "$RUNNER_TEMP/elan-init.sh" | sha256sum -c -""",
+            'sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none',
+            'echo "$HOME/.elan/bin" >> "$GITHUB_PATH"',
+        ])
+
     def test_ordered_dependencies_and_compiler_policy_invalidate(self):
         k=ci.module_key('source',[['A','a'],['B','b']],'compiler')
         for args in [('new',[['A','a'],['B','b']],'compiler'),

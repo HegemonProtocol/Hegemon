@@ -2,8 +2,9 @@ name: Monorepo CI
 
 on:
   push:
-    branches: [ main, 'codex/combined-*', 'codex/v0.11.5-*' ]
+    branches: [ 'codex/combined-*', 'codex/v0.11.5-*' ]
   pull_request:
+    branches-ignore: [main]
   workflow_dispatch:
 
 env:
