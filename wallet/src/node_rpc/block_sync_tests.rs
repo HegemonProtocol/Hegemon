@@ -68,14 +68,20 @@ fn hash(n: u8) -> String {
 }
 
 fn row(height: u8) -> Value {
-    let action = canonical_test_action_bytes(height);
-    let id = canonical_action_id_exact(&action).unwrap();
-    let body = vec![action].encode();
+    row_with_actions(height, vec![canonical_test_action_bytes(height)])
+}
+
+fn row_with_actions(height: u8, actions: Vec<Vec<u8>>) -> Value {
+    let ids: Vec<_> = actions
+        .iter()
+        .map(|a| canonical_action_id_exact(a).unwrap())
+        .collect();
+    let body = actions.encode();
     let digest = blake2b_384_domain_hash(domains::NATIVE_ACTION_BODY_V3, [body.as_slice()]);
     json!({
         "schema": NATIVE_ACTION_BODY_CHUNK_RPC_SCHEMA, "height": height,
         "block_hash": hash(height), "parent_hash": hash(height - 1),
-        "tx_count": 1, "extrinsics_root": hex::encode(protocol_kernel::compute_native_action_root_v1(&[id])),
+        "tx_count": ids.len(), "extrinsics_root": hex::encode(protocol_kernel::compute_native_action_root_v1(&ids)),
         "action_body_hash": hex::encode(digest), "action_body_len": body.len(),
         "chunk_index": 0, "chunk_count": 1, "chunk_len": body.len(),
         "chunk": format!("0x{}", hex::encode(body)),
@@ -278,4 +284,59 @@ async fn oversized_first_body_uses_chunks_and_retries_exact_second_chunk() {
         ))
     ));
     server.join().unwrap();
+}
+
+#[tokio::test]
+async fn shared_replay_rechecks_final_hash_after_two_verified_rpc_pages() {
+    use crate::async_sync::tests::{release_rpc_fixture, sync_source_pages};
+    use crate::store::WalletStore;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wallet");
+    let store = Arc::new(WalletStore::create_full(&path, "test").unwrap());
+    let (_, _, genesis, _) = release_rpc_fixture();
+    let genesis_hash = format!("0x{}", hex::encode(genesis));
+    let mut rows: Vec<_> = (1..=4).map(|n| row_with_actions(n, vec![])).collect();
+    rows[0]["parent_hash"] = json!(genesis_hash);
+    for final_hash in [hash(9), hash(4)] {
+        let (client, server) = client_for(vec![
+            (
+                "chain_getBlockHash",
+                json!([0]),
+                json!({"result":genesis_hash}),
+            ),
+            lookup(1),
+            (RANGE, json!([1, 4]), json!({"result":&rows[..2]})),
+            lookup(2),
+            lookup(3),
+            (RANGE, json!([3, 2]), json!({"result":&rows[2..]})),
+            lookup(4),
+            (
+                "chain_getBlockHash",
+                json!([4]),
+                json!({"result":final_hash}),
+            ),
+        ])
+        .await;
+        let result = sync_source_pages(client, store.clone(), 4, [4; 32]).await;
+        server.join().unwrap();
+        let saved = WalletStore::open_read_only(&path, "test").unwrap();
+        if final_hash != hash(4) {
+            assert!(matches!(
+                result,
+                Err(WalletError::InvalidState(
+                    "V8 wallet sync target changed before commit"
+                ))
+            ));
+            assert_eq!(store.poseidon2_v8_tip().unwrap().height, 0);
+            assert_eq!(saved.poseidon2_v8_tip().unwrap().height, 0);
+            assert_eq!(saved.last_synced_block_hash().unwrap(), None);
+        } else {
+            assert_eq!(result.unwrap().poseidon2_v8_blocks, 4);
+            assert_eq!(saved.poseidon2_v8_tip().unwrap().height, 4);
+            assert_eq!(saved.last_synced_height().unwrap(), 4);
+            assert_eq!(saved.last_synced_block_hash().unwrap(), Some([4; 32]));
+        }
+    }
 }

@@ -45,7 +45,7 @@ The wallet crate exposes a `wallet` binary with the following common flows:
 | `cargo run -p wallet --bin wallet -- payment-proof purge --store ~/.synthetic/wallet.db --tx 0x... --output 0` | Prompts for the passphrase, then purges a retained outgoing disclosure record. Proof create/verify commands are unavailable in the SmallWood-only release. |
 | `cargo run -p wallet --bin wallet -- export-viewing-key --store ~/.synthetic/wallet.db --out ivk.json` | Exports sensitive incoming viewing material. Keep it private. A viewing key cannot issue an address. |
 
-For native node RPC commands (`node-sync`, `node-daemon`, `node-send`), pass `--ws-url`. The flag name is historical: one-shot commands such as `status`, `node-sync`, and `node-send` accept `http://` and `ws://` endpoints, while subscription-backed daemon mode still requires WebSocket. The wallet stores all secrets, tracked notes, pending transactions, and local Merkle tree cursors inside an encrypted file (Argon2 key derivation + ChaCha20-Poly1305). Wallet updates use temporary files and atomic rename. Native source sync in v0.12.4 publishes a complete verified page at a time.
+For native node RPC commands (`node-sync`, `node-daemon`, `node-send`), pass `--ws-url`. The flag name is historical: one-shot commands such as `status`, `node-sync`, and `node-send` accept `http://` and `ws://` endpoints, while subscription-backed daemon mode still requires WebSocket. The wallet stores all secrets, tracked notes, pending transactions, and local Merkle tree cursors inside an encrypted file (Argon2 key derivation + ChaCha20-Poly1305). Wallet updates use temporary files and atomic rename. Native source sync saves complete, verified pages at the checkpoint intervals described below.
 
 ### Syncing and daemon workflow
 
@@ -57,7 +57,8 @@ The sync engine (`wallet node-sync`/`wallet node-daemon`) performs the following
 
 1. Fetch note status over native node RPC to learn the current tree depth, leaf count, and cursor.
 2. Page commitments and ciphertexts over RPC to rebuild the local `state_merkle::CommitmentTree`, decrypting each ciphertext with the wallet’s incoming viewing key and recording any recovered notes.
-3. Download nullifiers and the latest block height to mark locally tracked notes as spent, refresh pending transaction status (in-mempool vs. mined + confirmation count), and snapshot the latest observed block height.
+3. Download nullifiers and the latest block height to mark locally tracked notes as spent, refresh pending transaction status (in-mempool vs. mined + confirmation count), and pin the target block hash.
+4. Roll back any detached V8 history and replay canonical block pages. After rechecking the target hash, save the remaining V8 journals and the sync cursor together.
 
 The daemon repeats that loop continuously (subscriptions or polling), while `wallet node-sync` runs it once. Address issuance and spending are unavailable in watch-only mode.
 
@@ -86,7 +87,8 @@ The native wallet uses up to four CPU workers by default, limited by the
 available parallelism. Set `HEGEMON_WALLET_SCAN_WORKERS` to an integer
 from 1 through 8 to tune CPU usage. One worker runs checks serially.
 The wallet verifies each new transaction proof and tries the recipient
-keys locally. During catch-up, `private-spend` saves an encrypted checkpoint
+keys locally. During V8 catch-up, both the private-spend CLI and the async
+wallet save an encrypted checkpoint
 at the first page boundary after at least 32 blocks or 1/256 of the last
 saved height (rounded down), whichever is larger. It saves the final page
 only after checking the target hash again. After interruption, run
@@ -96,6 +98,13 @@ source page calls still commit one page at a time. The CLI holds the sole
 writer throughout catch-up and returns it only after the final save.
 Issuance, reservations, signing and submission retain their existing
 durability boundaries.
+
+During shared sync, readers see the last published V8 checkpoint. The
+wallet keeps one working copy of the changing journals across RPC pages.
+If another task changes the wallet during a network wait, sync discards
+its unsaved work. Retry sync to include the new state. Do not resubmit a
+payment solely because sync stopped.
+
 If storage reports an error, close and reopen the wallet before retrying.
 A directory sync error after atomic rename can leave the completed page
 visible on disk while the open wallet has rolled back its in-memory tip.

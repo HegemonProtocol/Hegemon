@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -69,6 +69,8 @@ pub(crate) use private_spend_page::scan_workers;
 mod private_spend_recovery;
 mod private_spend_replay;
 pub use private_spend_replay::PrivateSpendReplay;
+mod shared_replay;
+pub(crate) use shared_replay::SharedReplay;
 mod solo_recovery;
 mod validation_checkpoint;
 pub use solo_recovery::SoloRecovery;
@@ -155,6 +157,8 @@ pub struct WalletStore {
     // Legacy with_mut keeps its completed changes in memory on write error.
     // An otherwise unchanged sync must retry that publication under the lock.
     unpublished_changes: AtomicBool,
+    // Local to this handle. Read and advanced only under the state lock.
+    generation: AtomicU64,
     commitment_tree_cache: Mutex<Option<CommitmentTree>>,
     // True only on the fresh handle created after observing a chain tip.
     initial_birth_scan: AtomicBool,
@@ -483,6 +487,7 @@ impl WalletStore {
             mirror_validated: AtomicBool::new(false),
             checkpoint: Checkpoint::new(validation_checkpoint::configured_directory()),
             unpublished_changes: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
             commitment_tree_cache: Mutex::new(None),
             initial_birth_scan: false.into(),
             staging_birth: false,
@@ -620,6 +625,7 @@ impl WalletStore {
             mirror_validated: AtomicBool::new(file.version >= FILE_VERSION),
             checkpoint,
             unpublished_changes: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
             state: Mutex::new(state),
             commitment_tree_cache: Mutex::new(None),
             initial_birth_scan: false.into(),
@@ -1022,20 +1028,6 @@ impl WalletStore {
         })
     }
 
-    /// Persist both halves of a verified sync cursor in a single snapshot.
-    #[cfg(feature = "rpc-client")]
-    pub(crate) fn set_last_synced_tip(
-        &self,
-        height: u64,
-        hash: [u8; 32],
-    ) -> Result<(), WalletError> {
-        self.update_sync_metadata(|state| {
-            state.last_synced_height = height;
-            state.last_synced_block_hash = Some(hash);
-            Ok(())
-        })
-    }
-
     pub fn last_synced_height(&self) -> Result<u64, WalletError> {
         self.with_state(|state| Ok(state.last_synced_height))
     }
@@ -1227,11 +1219,12 @@ impl WalletStore {
     #[cfg(feature = "rpc-client")]
     pub(crate) fn apply_unpinned_rpc_block(
         &self,
+        replay: Option<&mut SharedReplay<'_>>,
         block: &Poseidon2V8CanonicalBlock,
         genesis: [u8; 32],
         chain_id: [u8; 32],
     ) -> Result<Poseidon2V8SyncDelta, WalletError> {
-        self.with_poseidon2_v8_mutation(Some(block), None, |mirror, keys, was_unpinned| {
+        self.with_poseidon2_v8_mutation(replay, Some(block), None, |mirror, keys, was_unpinned| {
             if !was_unpinned || mirror.canonical_hash(0) != Some(genesis) || chain_id == [0; 32] {
                 return Err(WalletError::InvalidState("RPC reward scan chain mismatch"));
             }
@@ -1258,7 +1251,7 @@ impl WalletStore {
         block: &Poseidon2V8CanonicalBlock,
         context: crate::poseidon2_v8_sync::LaunchWalletContext,
     ) -> Result<Poseidon2V8SyncDelta, WalletError> {
-        self.with_launch_block(block, (context, true), |mirror, keys| {
+        self.with_launch_block(None, block, (context, true), |mirror, keys| {
             mirror.apply_launch_block(block, keys, context)
         })
     }
@@ -1269,7 +1262,7 @@ impl WalletStore {
         block: &Poseidon2V8CanonicalBlock,
         context: crate::poseidon2_v8_sync::LaunchWalletContext,
     ) -> Result<Poseidon2V8SyncDelta, WalletError> {
-        self.with_launch_block(block, (context, false), |mirror, keys| {
+        self.with_launch_block(None, block, (context, false), |mirror, keys| {
             mirror.apply_launch_block_for_retained_test(block, keys, context)
         })
     }
@@ -1280,7 +1273,7 @@ impl WalletStore {
         block_hash: [u8; 32],
     ) -> Result<(), WalletError> {
         self.finish_birth_scan();
-        self.with_v8_commit(None, |state, _| {
+        self.with_v8_commit(None, None, |state, _| {
             self.mirror_validated.store(false, Ordering::Relaxed);
             self.checkpoint.invalidate();
             // rollback_to rebuilds the retained tree and checks the full
@@ -2468,7 +2461,10 @@ impl WalletStore {
         F: FnOnce(&mut WalletState) -> Result<T, WalletError>,
     {
         let mut state = self.writable_state()?;
-        let result = func(&mut state)?;
+        let result = func(&mut state).inspect_err(|_| {
+            // Legacy closures can fail after touching in-memory fields.
+            self.generation.fetch_add(1, Ordering::Relaxed);
+        })?;
         self.unpublished_changes.store(true, Ordering::Relaxed);
         self.write_state(&state)?;
         Ok(result)
@@ -2490,12 +2486,15 @@ impl WalletStore {
     where
         F: FnOnce(&mut Poseidon2V8WalletState, Option<&DerivedKeys>) -> Result<T, WalletError>,
     {
-        self.with_poseidon2_v8_mutation(block, launch_context, |mirror, keys, _| func(mirror, keys))
-            .map(|(result, _)| result)
+        self.with_poseidon2_v8_mutation(None, block, launch_context, |mirror, keys, _| {
+            func(mirror, keys)
+        })
+        .map(|(result, _)| result)
     }
 
     fn with_launch_block<F>(
         &self,
+        replay: Option<&mut SharedReplay<'_>>,
         block: &Poseidon2V8CanonicalBlock,
         launch_context: (crate::poseidon2_v8_sync::LaunchWalletContext, bool),
         func: F,
@@ -2507,6 +2506,7 @@ impl WalletStore {
         ) -> Result<Poseidon2V8SyncDelta, WalletError>,
     {
         let (mut delta, private) = self.with_poseidon2_v8_mutation(
+            replay,
             Some(block),
             Some(launch_context),
             |mirror, keys, _| func(mirror, keys),
@@ -2520,6 +2520,7 @@ impl WalletStore {
 
     fn with_poseidon2_v8_mutation<F, T>(
         &self,
+        replay: Option<&mut SharedReplay<'_>>,
         block: Option<&Poseidon2V8CanonicalBlock>,
         launch_context: Option<(crate::poseidon2_v8_sync::LaunchWalletContext, bool)>,
         func: F,
@@ -2531,7 +2532,7 @@ impl WalletStore {
             bool,
         ) -> Result<T, WalletError>,
     {
-        self.with_v8_transaction(launch_context, |state, was_unpinned| {
+        self.with_v8_transaction(replay, launch_context, |state, was_unpinned| {
             let scan_owned = match (launch_context, block) {
                 (Some((context, _)), Some(block)) => {
                     self.scan_block_ownership(state, context.genesis_hash(), block)?
@@ -2545,15 +2546,16 @@ impl WalletStore {
         })
     }
 
-    // Take exactly one undo snapshot for a mutation or an entire RPC page.
-    // The lock covers preparation, projection and publication. Only mutable
-    // journals are copied, never the root secret or the derived key material.
+    // Hold the same lock for preparation, projection and any publication.
+    // Ordinary updates use one undo snapshot. Shared replay reuses a snapshot
+    // for successive updates until the next durable checkpoint.
     fn with_v8_transaction<T>(
         &self,
+        replay: Option<&mut SharedReplay<'_>>,
         launch_context: Option<(crate::poseidon2_v8_sync::LaunchWalletContext, bool)>,
         update: impl FnOnce(&mut WalletState, bool) -> Result<T, WalletError>,
     ) -> Result<T, WalletError> {
-        self.with_v8_commit(launch_context, |state, was_unpinned| {
+        self.with_v8_commit(launch_context, replay, |state, was_unpinned| {
             // Invalidate before exposing a mutable mirror, including on
             // rollback, reorg and page application. Failure is conservative.
             self.mirror_validated.store(false, Ordering::Relaxed);
@@ -2567,11 +2569,23 @@ impl WalletStore {
     fn with_v8_commit<T>(
         &self,
         launch_context: Option<(crate::poseidon2_v8_sync::LaunchWalletContext, bool)>,
+        replay: Option<&mut SharedReplay<'_>>,
         update: impl FnOnce(&mut WalletState, bool) -> Result<(T, bool), WalletError>,
     ) -> Result<T, WalletError> {
         let mut state = self.writable_state()?;
         let previous_context = state.native_launch_context.clone();
         let previous_private_pin = state.private_spend_relation_digest.clone();
+        if let Some(batch) = &replay {
+            batch.check_writer(self)?;
+            // Sync initializes the pins durably before staging any pages.
+            if launch_context.is_some()
+                && (previous_context.is_none() || previous_private_pin.is_none())
+            {
+                return Err(WalletError::InvalidState(
+                    "shared replay requires initialized wallet",
+                ));
+            }
+        }
         if let Some((context, require_authority)) = launch_context {
             if state
                 .private_spend_issued
@@ -2614,15 +2628,12 @@ impl WalletStore {
             state.validate_solo_binding()?;
             return Ok(value);
         }
-        let previous = state.poseidon2_v8.clone();
-        let previous_private_notes = state.private_spend_notes.clone();
-        let previous_asset = state.asset_spend.clone();
-        let previous_recovery = state.recovery.clone();
-        let previous_private_attempts = state.private_spend_attempts.clone();
-        let previous_treasuries = state.poseidon2_v8_treasuries.clone();
-        let previous_htlc = state.htlc_swaps.clone();
-        let previous_registry = state.private_spend_issued.clone();
-        let previous_next_index = state.next_address_index;
+        if let Some(batch) = replay {
+            return batch.stage(&mut state, |state| {
+                update(state, previous_context.is_none()).map(|(value, _)| value)
+            });
+        }
+        let mut previous = shared_replay::Journals::capture(&state);
         let pin_changed = launch_context.is_some()
             && (previous_context.is_none() || previous_private_pin.is_none());
         let result = update(&mut state, previous_context.is_none()).and_then(|(value, changed)| {
@@ -2640,15 +2651,7 @@ impl WalletStore {
         if result.is_err() {
             self.mirror_validated.store(false, Ordering::Relaxed);
             self.checkpoint.invalidate();
-            state.private_spend_issued = previous_registry;
-            state.next_address_index = previous_next_index;
-            state.poseidon2_v8 = previous;
-            state.private_spend_notes = previous_private_notes;
-            state.asset_spend = previous_asset;
-            state.recovery = previous_recovery;
-            state.private_spend_attempts = previous_private_attempts;
-            state.poseidon2_v8_treasuries = previous_treasuries;
-            state.htlc_swaps = previous_htlc;
+            previous.exchange(&mut state);
             state.native_launch_context = previous_context;
             state.private_spend_relation_digest = previous_private_pin;
         }
@@ -2766,6 +2769,8 @@ impl WalletStore {
     }
 
     fn write_state(&self, state: &WalletState) -> Result<(), WalletError> {
+        // Invalidate staged work even on a failure after atomic rename.
+        self.generation.fetch_add(1, Ordering::Relaxed);
         self.publish_state(state, true)?;
         self.unpublished_changes.store(false, Ordering::Relaxed);
         Ok(())
@@ -7653,9 +7658,18 @@ impl WalletStore {
         block: &Poseidon2V8CanonicalBlock,
         token: &crate::private_spend_rpc::DevelopmentPrivateSpendAuthority,
     ) -> Result<Poseidon2V8SyncDelta, WalletError> {
+        self.apply_development_block_inner(None, block, token)
+    }
+    #[cfg(feature = "private-spend-dev-artifacts")]
+    pub(crate) fn apply_development_block_inner(
+        &self,
+        replay: Option<&mut SharedReplay<'_>>,
+        block: &Poseidon2V8CanonicalBlock,
+        token: &crate::private_spend_rpc::DevelopmentPrivateSpendAuthority,
+    ) -> Result<Poseidon2V8SyncDelta, WalletError> {
         let context = token.context();
         token.authorize(context, block.height, 1)?;
-        self.with_launch_block(block, (context, false), |mirror, keys| {
+        self.with_launch_block(replay, block, (context, false), |mirror, keys| {
             mirror.apply_private_spend_development_block(block, keys, token)
         })
     }
@@ -7670,7 +7684,7 @@ impl WalletStore {
         token.authorize(context, token.activation_height(), 1)?;
         let (stablecoin_root, note_root) = context.source_genesis_roots()?;
         let launch = Some((context, true));
-        self.with_v8_commit(launch, |state, was_unpinned| {
+        self.with_v8_commit(launch, None, |state, was_unpinned| {
             let mirror = &mut state.poseidon2_v8;
             let initialize = was_unpinned || mirror.canonical_hash(0).is_none();
             if was_unpinned {
@@ -7695,7 +7709,7 @@ impl WalletStore {
     ) -> Result<Poseidon2V8SyncDelta, WalletError> {
         let context = token.context();
         token.authorize(context, block.height, 1)?;
-        self.with_launch_block(block, (context, true), |mirror, keys| {
+        self.with_launch_block(None, block, (context, true), |mirror, keys| {
             mirror.apply_private_spend_source_block(block, keys, context)
         })
     }
