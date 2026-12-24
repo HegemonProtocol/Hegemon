@@ -10,7 +10,7 @@ use crate::private_spend_rpc::SourcePrivateSpendAuthority;
 // interval proportionally to the durable height. This bounds replayed work
 // after interruption to roughly 1/256 of that height, while requiring only
 // O(log N) full snapshots above the initial fixed-size prefix in a full scan.
-fn checkpoint_interval(durable_height: u64) -> u64 {
+pub(super) fn checkpoint_interval(durable_height: u64) -> u64 {
     (durable_height / 256).max(32)
 }
 

@@ -310,3 +310,191 @@ fn private_spend_replay_groups_real_source_pages_and_defers_exact_final_boundary
     );
     assert!(reader.start_private_spend_replay(65).is_err());
 }
+
+#[test]
+fn shared_replay_hides_unpublished_rewards_and_resumes_after_a_fork() {
+    let (config, params, genesis, chain) = release_rpc_fixture();
+    let route = NativeScanRoute::source(&config, &params, genesis, 64).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wallet");
+    let store = WalletStore::create_full(&path, "test").unwrap();
+    route.initialize(&store, genesis).unwrap();
+    let mut blocks: Vec<_> = (1..=64u8)
+        .map(|h| block(h.into(), if h == 1 { genesis } else { [h - 1; 32] }, h))
+        .collect();
+    blocks[0].action_bytes.push(reward(&store, chain, 1));
+    let mut saved = fs::read(&path).unwrap();
+    let mut replay = store.start_shared_replay(0, 64).unwrap();
+    for page in blocks.chunks(4) {
+        let h = page[0].height;
+        route
+            .process_page(&store, Some(&mut replay), genesis, page, h, (64, [64; 32]))
+            .unwrap();
+        let visible = if h + 3 >= 32 { 32 } else { 0 };
+        assert_eq!(store.poseidon2_v8_tip().unwrap().height, visible);
+        assert_eq!(
+            store
+                .private_spend_balance()
+                .unwrap()
+                .immature_coinbase
+                .atoms,
+            if visible == 0 { 0 } else { 37 }
+        );
+        if h + 3 == 32 {
+            let current = fs::read(&path).unwrap();
+            assert!(current != saved);
+            saved = current;
+        }
+        assert!(fs::read(&path).unwrap() == saved);
+        assert_eq!(store.last_synced_height().unwrap(), 0);
+    }
+    assert!(replay.finish([99; 32]).is_err());
+    assert!(fs::read(&path).unwrap() == saved);
+    drop(store);
+
+    let store = WalletStore::open(&path, "test").unwrap();
+    assert_eq!(store.poseidon2_v8_tip().unwrap().height, 32);
+    store.rollback_poseidon2_v8_to(30, [30; 32]).unwrap();
+    let fork = [block(31, [30; 32], 71), block(32, [71; 32], 72)];
+    let mut replay = store.start_shared_replay(30, 32).unwrap();
+    route
+        .process_page(
+            &store,
+            Some(&mut replay),
+            genesis,
+            &fork,
+            31,
+            (32, [72; 32]),
+        )
+        .unwrap();
+    assert_eq!(store.poseidon2_v8_tip().unwrap().height, 30);
+    replay.finish([72; 32]).unwrap();
+    drop(store);
+    let reopened = WalletStore::open(&path, "test").unwrap();
+    assert_eq!(reopened.last_synced_height().unwrap(), 32);
+    assert_eq!(reopened.last_synced_block_hash().unwrap(), Some([72; 32]));
+    assert_eq!(reopened.poseidon2_v8_tip().unwrap().block_hash, [72; 32]);
+    assert_eq!(
+        reopened
+            .private_spend_balance()
+            .unwrap()
+            .immature_coinbase
+            .atoms,
+        37
+    );
+}
+
+#[test]
+fn shared_replay_never_overwrites_concurrent_issuance() {
+    let (config, params, genesis, _) = release_rpc_fixture();
+    let route = NativeScanRoute::source(&config, &params, genesis, 2).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wallet");
+    let store = WalletStore::create_full(&path, "test").unwrap();
+    route.initialize(&store, genesis).unwrap();
+    let first = [block(1, genesis, 1)];
+    let second = [block(2, [1; 32], 2)];
+    let mut partial = store.start_shared_replay(0, 2).unwrap();
+    let mut complete = store.start_shared_replay(0, 1).unwrap();
+    route
+        .process_page(&store, Some(&mut partial), genesis, &first, 1, (2, [2; 32]))
+        .unwrap();
+    route
+        .process_page(
+            &store,
+            Some(&mut complete),
+            genesis,
+            &first,
+            1,
+            (1, [1; 32]),
+        )
+        .unwrap();
+    let issued = std::thread::scope(|scope| {
+        scope
+            .spawn(|| store.next_private_spend_address().unwrap())
+            .join()
+            .unwrap()
+    });
+    let saved = fs::read(&path).unwrap();
+    assert!(route
+        .process_page(
+            &store,
+            Some(&mut partial),
+            genesis,
+            &second,
+            2,
+            (2, [2; 32])
+        )
+        .is_err());
+    assert!(complete.finish([1; 32]).is_err());
+    assert!(fs::read(&path).unwrap() == saved);
+    drop(partial);
+    drop(store);
+    let store = WalletStore::open(&path, "test").unwrap();
+    assert_eq!(store.poseidon2_v8_tip().unwrap().height, 0);
+    assert_eq!(
+        store
+            .private_spend_address(issued.diversifier_index)
+            .unwrap(),
+        issued
+    );
+    let mut retry = store.start_shared_replay(0, 1).unwrap();
+    route
+        .process_page(&store, Some(&mut retry), genesis, &first, 1, (1, [1; 32]))
+        .unwrap();
+    retry.finish([1; 32]).unwrap();
+    assert_eq!(
+        store
+            .next_private_spend_address()
+            .unwrap()
+            .diversifier_index,
+        issued.diversifier_index + 1
+    );
+}
+
+#[test]
+fn shared_replay_rolls_back_a_bad_page_cancellation_and_failed_save() {
+    let (config, params, genesis, chain) = release_rpc_fixture();
+    let route = NativeScanRoute::source(&config, &params, genesis, 2).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wallet");
+    let store = WalletStore::create_full(&path, "test").unwrap();
+    route.initialize(&store, genesis).unwrap();
+    let mut first = block(1, genesis, 1);
+    first.action_bytes.push(reward(&store, chain, 1));
+    let mut bad = block(2, [1; 32], 2);
+    bad.action_bytes.push(vec![0xff]);
+    let saved = fs::read(&path).unwrap();
+    let balance = store.private_spend_balance().unwrap();
+    let start = |height| {
+        let mut replay = store.start_shared_replay(0, height).unwrap();
+        route
+            .process_page(
+                &store,
+                Some(&mut replay),
+                genesis,
+                std::slice::from_ref(&first),
+                1,
+                (height, [height as u8; 32]),
+            )
+            .unwrap();
+        replay
+    };
+    drop(start(2));
+    let mut replay = start(2);
+    assert!(route
+        .process_page(&store, Some(&mut replay), genesis, &[bad], 2, (2, [2; 32]))
+        .is_err());
+    drop(replay);
+    assert!(fs::read(&path).unwrap() == saved);
+    let replay = start(1);
+    let previous = dir.path().join("saved");
+    fs::rename(&path, &previous).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(replay.finish([1; 32]).is_err());
+    assert_eq!(store.poseidon2_v8_tip().unwrap().height, 0);
+    assert_eq!(store.private_spend_balance().unwrap(), balance);
+    assert_eq!(store.last_synced_height().unwrap(), 0);
+    assert_eq!(store.last_synced_block_hash().unwrap(), None);
+    assert!(fs::read(&previous).unwrap() == saved);
+}
