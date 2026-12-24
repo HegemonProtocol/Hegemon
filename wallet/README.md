@@ -86,8 +86,16 @@ The native wallet uses up to four CPU workers by default, limited by the
 available parallelism. Set `HEGEMON_WALLET_SCAN_WORKERS` to an integer
 from 1 through 8 to tune CPU usage. One worker runs checks serially.
 The wallet verifies each new transaction proof and tries the recipient
-keys locally. It saves the completed page as one encrypted update.
-After interruption, run `status` again to resume at the last saved page.
+keys locally. During catch-up, `private-spend` saves an encrypted checkpoint
+at the first page boundary after at least 32 blocks or 1/256 of the last
+saved height (rounded down), whichever is larger. It saves the final page
+only after checking the target hash again. After interruption, run
+`status` again to resume at the last saved page. Unsaved blocks are rescanned.
+At most the checkpoint interval plus 31 blocks can be repeated. Direct
+source page calls still commit one page at a time. The CLI holds the sole
+writer throughout catch-up and returns it only after the final save.
+Issuance, reservations, signing and submission retain their existing
+durability boundaries.
 If storage reports an error, close and reopen the wallet before retrying.
 A directory sync error after atomic rename can leave the completed page
 visible on disk while the open wallet has rolled back its in-memory tip.
