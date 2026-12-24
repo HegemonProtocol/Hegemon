@@ -67,6 +67,8 @@ pub use private_spend_birthday::FreshBirthScan;
 mod private_spend_page;
 pub(crate) use private_spend_page::scan_workers;
 mod private_spend_recovery;
+mod private_spend_replay;
+pub use private_spend_replay::PrivateSpendReplay;
 mod solo_recovery;
 mod validation_checkpoint;
 pub use solo_recovery::SoloRecovery;
@@ -159,6 +161,9 @@ pub struct WalletStore {
     // Only set inside an owned FreshBirthScan. A skipped prefix must never
     // become a durable sync cursor until it reaches the exact observed block.
     staging_birth: bool,
+    // Only PrivateSpendReplay can own this mode. It discards the entire
+    // unpublished suffix on failure and never exposes the store mid-scan.
+    staging_replay: bool,
 }
 
 /// Zeroize the encryption key when the WalletStore is dropped
@@ -481,6 +486,7 @@ impl WalletStore {
             commitment_tree_cache: Mutex::new(None),
             initial_birth_scan: false.into(),
             staging_birth: false,
+            staging_replay: false,
         };
         if fail_if_exists && store.source_file_version == SOLO_FILE_VERSION {
             store.with_state(|state| store.publish_state(state, false))?;
@@ -618,6 +624,7 @@ impl WalletStore {
             commitment_tree_cache: Mutex::new(None),
             initial_birth_scan: false.into(),
             staging_birth: false,
+            staging_replay: false,
         };
         if !read_only
             && (abandoned_proving || recovered_htlc || recovered_asset || recovered_recovery)
@@ -2598,6 +2605,14 @@ impl WalletStore {
                 state.native_launch_context = previous_context;
                 return Err(error);
             }
+        }
+        if self.staging_replay {
+            // PrivateSpendReplay poisons itself before entering this path.
+            // An error drops the writer, so no per-page undo copy is needed.
+            let (value, _) = update(&mut state, previous_context.is_none())?;
+            state.validate_private_spend_birthday()?;
+            state.validate_solo_binding()?;
+            return Ok(value);
         }
         let previous = state.poseidon2_v8.clone();
         let previous_private_notes = state.private_spend_notes.clone();

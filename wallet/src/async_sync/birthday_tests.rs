@@ -233,3 +233,80 @@ fn source_page_write_failure_restores_the_complete_previous_snapshot() {
         37
     );
 }
+
+#[test]
+fn private_spend_replay_groups_real_source_pages_and_defers_exact_final_boundary() {
+    let (config, params, genesis, chain) = release_rpc_fixture();
+    let NativeScanRoute::Source(token) =
+        NativeScanRoute::source(&config, &params, genesis, 64).unwrap()
+    else {
+        unreachable!()
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("replay");
+    let immediate_path = temp.path().join("pages");
+    let store = WalletStore::create_full_if_missing(&path, "test").unwrap();
+    store
+        .initialize_private_spend_source_context(&token)
+        .unwrap();
+    fs::copy(&path, &immediate_path).unwrap();
+    let immediate = WalletStore::open(&immediate_path, "test").unwrap();
+    let mut blocks: Vec<_> = (1..=64u8)
+        .map(|h| block(h.into(), if h == 1 { genesis } else { [h - 1; 32] }, h))
+        .collect();
+    blocks[0].action_bytes.push(reward(&store, chain, 1));
+    let mut durable = fs::read(&path).unwrap();
+    let mut replay = store.start_private_spend_replay(64).unwrap();
+    let mut immediate_bytes = 0;
+    let mut replay_bytes = 0;
+    for page in blocks.chunks(4) {
+        let expected = immediate
+            .apply_private_spend_source_page(page, &token)
+            .unwrap();
+        immediate_bytes += fs::metadata(&immediate_path).unwrap().len();
+        assert_eq!(replay.apply_source_page(page, &token).unwrap(), expected);
+        let current = fs::read(&path).unwrap();
+        if page.last().unwrap().height == 32 {
+            assert!(current != durable);
+            replay_bytes += current.len() as u64;
+            durable = current;
+        } else {
+            assert!(current == durable);
+        }
+    }
+    // A changed final hash must leave the last intermediate checkpoint intact.
+    assert!(replay.finish([99; 32]).is_err());
+    assert!(fs::read(&path).unwrap() == durable);
+    let store = WalletStore::open(&path, "test").unwrap();
+    assert_eq!(store.poseidon2_v8_tip().unwrap().height, 32);
+    assert_eq!(
+        store
+            .private_spend_balance()
+            .unwrap()
+            .immature_coinbase
+            .atoms,
+        37
+    );
+    let mut replay = store.start_private_spend_replay(64).unwrap();
+    replay.apply_source_page(&blocks[32..], &token).unwrap();
+    assert!(fs::read(&path).unwrap() == durable);
+    let store = replay.finish([64; 32]).unwrap();
+    replay_bytes += fs::metadata(&path).unwrap().len();
+    eprintln!("64 blocks, four per page: immediate={immediate_bytes} replay={replay_bytes} encrypted bytes");
+    assert!(replay_bytes * 4 < immediate_bytes);
+    assert_eq!(
+        store.poseidon2_v8_tip().unwrap(),
+        immediate.poseidon2_v8_tip().unwrap()
+    );
+    assert_eq!(
+        store.private_spend_balance().unwrap(),
+        immediate.private_spend_balance().unwrap()
+    );
+    drop(store);
+    let reader = WalletStore::open_read_only(&path, "test").unwrap();
+    assert_eq!(
+        reader.poseidon2_v8_tip().unwrap(),
+        immediate.poseidon2_v8_tip().unwrap()
+    );
+    assert!(reader.start_private_spend_replay(65).is_err());
+}
