@@ -168,10 +168,68 @@ fn restored_wallet_spends_mature_solo_rewards() {
         prepare_submit_request_local_candidate(&authority, tip.height + 1, &carrier).unwrap();
     let response = dispatch_rpc_method(&node, "hegemon_submitAction", json!([request])).unwrap();
     assert_eq!(response["success"], true, "native admission: {response}");
+    assert_eq!(node.pending_private_spend_proofs.verifier_calls(), 1);
+    let pending = node
+        .state
+        .read()
+        .pending_actions
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    // The production admission function must rebuild the reference and state
+    // plan but reuse the successful cryptographic verdict for this real proof.
+    for _ in 0..2 {
+        node.preflight_pending_transfer_proof_for_test(&pending)
+            .unwrap();
+    }
+    let _ = node.prepare_work().unwrap();
+    assert_eq!(node.pending_private_spend_proofs.verifier_calls(), 1);
+
+    // A warmed cache must still produce the same state result as the
+    // uncached connector and cannot authorize either a mutated carrier or
+    // duplicate nullifiers in an uncommitted block.
+    let parent = node.best_meta();
+    let binding = node.native_proof_binding_for_replay().unwrap().unwrap();
+    let block_context = poseidon2_v8_state::Poseidon2V8BlockContext::new(
+        parent.height,
+        parent.hash,
+        parent.height + 1,
+        [0x71; 32],
+    )
+    .unwrap();
+    let state_store = store(&node);
+    let verify = |leaves: &[&[u8]], cached: bool| {
+        let mut connector = if cached {
+            binding.pending_batch_connector(Arc::clone(&node.pending_private_spend_proofs))
+        } else {
+            binding.connector()
+        };
+        let block = poseidon2_v8_state::Poseidon2V8UnverifiedBlock::new(block_context, leaves)?;
+        state_store.verify_uncommitted_block(block, &mut connector)
+    };
+    let exact = pending.public_args.as_slice();
+    assert_eq!(
+        verify(&[exact], true).unwrap(),
+        verify(&[exact], false).unwrap()
+    );
+    assert_eq!(node.pending_private_spend_proofs.verifier_calls(), 1);
+    assert!(verify(&[exact, exact], true).is_err());
+    assert!(verify(&[exact, exact], false).is_err());
+    let mut changed_proof = exact.to_vec();
+    let proof_offset = protocol_shielded_pool::private_spend_transport::PREAMBLE_BYTES
+        + 2 * protocol_shielded_pool::private_spend_transport::CIPHERTEXT_BYTES;
+    changed_proof[proof_offset + 64] ^= 1;
+    assert!(verify(&[&changed_proof], true).is_err());
+    assert!(verify(&[&changed_proof], false).is_err());
+
     let included = mine_historical_block(&node);
     assert_eq!(included.height, 2 + MATURITY);
     assert!(included.action_bytes.contains(&submitted));
     assert_eq!(store(&node).proof_lifetime_count().unwrap().get(), 1);
+    assert!(node
+        .preflight_pending_transfer_proof_for_test(&pending)
+        .is_err());
     scan_block(&restored, &authority, included);
     assert!(restored
         .poseidon2_v8_owned_notes()

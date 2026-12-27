@@ -828,6 +828,20 @@ There is no permit wait queue, but admitted work may await scheduling or locks. 
 CPU-time or local-latency guarantee. Existing peer/local/mining protections,
 canonical proof checks, caches and mempool bounds remain in force.
 
+The native pending-batch private-spend verifier retains successful proof
+verdicts in process, scoped to the source chain, genesis, manifest, full
+relation and exact canonical parent. The complete native carrier is compared
+byte for byte; the lookup hash is not proof authority. Capacity is bounded by
+the native proof-action count and block-action byte budgets, with oldest
+entries evicted when needed. The cache covers local/peer pending admission
+and work-template preflight only. Each call still checks source authority,
+canonical references, exact decoding, ciphertexts, transition effects,
+ordered state application and nullifier uniqueness. A changed parent or
+source drops the prior scope; canonical block import, reorg replay and
+restart use the ordinary uncached verifier. No consensus rule, proof format,
+wire format or persisted acceptance changes. Duplicate concurrent misses can
+still verify independently; cache entries never authorize a state transition.
+
 The wallet keeps keys, scanning, decryption, witnesses and proving local, and
 submits the existing self-contained inline action/proof bytes. Sidecar clients
 need an inline-compatible submission path. Exactly configured browser CORS

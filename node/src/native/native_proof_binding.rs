@@ -2,7 +2,9 @@
 //! A public network manifest never grants proof authority.
 use super::{
     launch_reference::{CanonicalLaunchReferences, LaunchReferenceContext},
-    launch_v8_verifier::{LaunchStartup, NativeLaunchActionView, NativeLaunchVerifier},
+    launch_v8_verifier::{
+        LaunchStartup, NativeLaunchActionView, NativeLaunchVerifier, PendingPrivateSpendProofCache,
+    },
     network_profile::{NativeNetworkIdentity, NativeNetworkProfile},
     poseidon2_v8_state::{
         Poseidon2V8BlockContext, Poseidon2V8Commitment, Poseidon2V8ExactLeafVerifier,
@@ -123,6 +125,18 @@ impl NativeProofBinding {
             Self::Launch(value) => NativeExactLeafVerifier::Launch(value.connector()),
         }
     }
+    pub(crate) fn pending_batch_connector(
+        self,
+        cache: std::sync::Arc<PendingPrivateSpendProofCache>,
+    ) -> NativeExactLeafVerifier {
+        match self {
+            Self::Historical(value) => NativeExactLeafVerifier::Historical(value.connector()),
+            Self::Launch(value) => NativeExactLeafVerifier::Launch(
+                value.connector().with_pending_private_spend_proofs(cache),
+            ),
+        }
+    }
+
     pub(crate) fn authorizes_launch_route(
         self,
         height: u64,

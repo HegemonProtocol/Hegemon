@@ -535,6 +535,23 @@ Existing canonical decoding, network/source authorization, proof checks, state,
 duplicate/cache and mempool limits still apply. Reads share public request
 capacity and retain their existing row/page/decoded-byte bounds.
 
+The pending private-spend proof cache is a bounded in-memory optimization of
+the cryptographic call inside the launch verifier. Only the pending-batch
+connector opts in; ordinary connectors keep full proof verification for
+canonical import and replay. Scope and complete carrier equality must match,
+and only successful cryptographic results are retained. An insertion after a
+parent change cannot enter the new scope. The lock covers lookup and bounded
+FIFO eviction, never proof verification. A poisoned cache is ignored and
+fresh verification is required. Recheck canonical references and
+state under all existing admission paths. Run
+`cargo test --locked --release -p hegemon-node --lib pending_private_spend_cache`
+for cumulative call count, byte/source/parent equality, stale completion,
+failure and capacity regressions. The disposable funded test
+`cargo test --locked --release -p hegemon-node --features solo-payout-rehearsal --lib restored_wallet_spends_mature_solo_rewards -- --ignored --nocapture`
+also exercises genuine proof admission, repeated preflight, template building
+and canonical mining. These internal checks are not independent production
+authorization; qualify changed node source and formal bindings separately.
+
 Qualification must compare Lean-generated policy/resource vectors with
 production helpers and check denial/capacity ordering before heavy work. Actual
 local HTTP tests must cover the valid authorized inline path, action/proof
