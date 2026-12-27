@@ -10577,6 +10577,22 @@ fn persisted_verified_marker_cannot_skip_restart_smallwood_verification() {
     );
 }
 
+fn startup_replay_scratch_paths(base: &Path) -> Vec<PathBuf> {
+    let mut paths = fs::read_dir(base)
+        .expect("read configured base path")
+        .map(|entry| entry.expect("read base entry"))
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".v8-startup-replay-")
+        })
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    paths.sort();
+    paths
+}
+
 #[test]
 fn startup_reward_replay_verifies_v8_once_without_historical_branch_plans() {
     const BLOCKS: u64 = 4;
@@ -10610,7 +10626,17 @@ fn startup_reward_replay_verifies_v8_once_without_historical_branch_plans() {
         (node.best_meta(), expected_note_state)
     };
 
+    assert!(startup_replay_scratch_paths(tmp.path()).is_empty());
+    // An uncleanly interrupted earlier replay must not be adopted or deleted.
+    let abandoned = tmp.path().join(".v8-startup-replay-abandoned");
+    fs::create_dir(&abandoned).expect("abandoned scratch directory");
+    fs::write(abandoned.join("marker"), b"preserve").expect("abandoned marker");
     let reopened = NativeNode::open(config).expect("restart reward history");
+    assert_eq!(
+        startup_replay_scratch_paths(tmp.path()),
+        vec![abandoned.clone()]
+    );
+    assert_eq!(fs::read(abandoned.join("marker")).unwrap(), b"preserve");
     assert_eq!(reopened.best_meta(), expected_tip);
     assert_eq!(
         reopened
@@ -10728,6 +10754,10 @@ fn startup_forward_v8_replay_rejects_invalid_proof_with_matching_persisted_marke
         Ok(_) => panic!("startup must reject an invalid V8 proof despite matching local markers"),
         Err(error) => error,
     };
+    assert!(
+        startup_replay_scratch_paths(tmp.path()).is_empty(),
+        "a failed proof replay must remove only its own scratch directory"
+    );
     let rendered = format!("{error:?}");
     assert!(
         rendered.contains("native V8 canonical replay state at height 1 rejected")

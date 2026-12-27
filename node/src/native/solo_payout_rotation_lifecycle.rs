@@ -72,7 +72,7 @@ fn restored_wallet_spends_mature_solo_rewards() {
     config.solo_payout_schedule = None;
     drop(schedule);
     std::fs::remove_file(schedule_path).unwrap();
-    let node = NativeNode::reopen_after_sled_release_for_test(config).unwrap();
+    let node = NativeNode::reopen_after_sled_release_for_test(config.clone()).unwrap();
     let genesis = node
         .load_canonical_block_at_height_unverified(0)
         .unwrap()
@@ -186,6 +186,32 @@ fn restored_wallet_spends_mature_solo_rewards() {
         u128::from(a.opening.value + b.opening.value - fee)
     );
     assert_eq!(balance.ordinary_available.notes, 2);
+
+    // Reopen after the genuine spend itself, not just after reward issuance.
+    // Startup must replay all reward blocks and the actual private-spend proof
+    // in the relocated scratch store before accepting durable typed state.
+    let expected_tip = node.best_meta();
+    let expected_note_state = store(&node).note_tip().unwrap();
+    node.db.flush().unwrap();
+    drop(node);
+    let reopened = NativeNode::reopen_after_sled_release_for_test(config).unwrap();
+    assert_eq!(reopened.best_meta(), expected_tip);
+    assert_eq!(
+        reopened
+            .startup_v8_scratch_block_replay_invocations
+            .load(Ordering::Relaxed),
+        expected_tip.height
+    );
+    let reopened_store = store(&reopened);
+    assert_eq!(reopened_store.note_tip().unwrap(), expected_note_state);
+    assert_eq!(reopened_store.proof_lifetime_count().unwrap().get(), 1);
+    assert!(fs::read_dir(directory.path()).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".v8-startup-replay-")
+    }));
 }
 
 /// Produce a closed donor database for an independent released binary to import over P2P.
