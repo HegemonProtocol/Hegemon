@@ -3213,11 +3213,11 @@ fn validate_wallet_state_inner(state: &WalletState, checkpointed: bool) -> Resul
     state.validate_private_spend_journal()?;
     state.validate_asset_spend_state()?;
     state.validate_recovery_state()?;
-    if checkpointed {
-        state.poseidon2_v8.validate_checkpointed()?;
+    let canonical_nullifiers = if checkpointed {
+        state.poseidon2_v8.validate_checkpointed()?
     } else {
-        state.poseidon2_v8.validate()?;
-    }
+        state.poseidon2_v8.validate_with_nullifiers()?
+    };
     if !state.private_spend_notes.is_empty() && state.native_launch_context.is_none() {
         return Err(WalletError::InvalidState(
             "private notes require pinned launch context",
@@ -3251,7 +3251,7 @@ fn validate_wallet_state_inner(state: &WalletState, checkpointed: bool) -> Resul
         if !private_positions.insert(note.position)
             || state.poseidon2_v8.canonical_hash(note.created_height)
                 != Some(note.created_block_hash)
-            || note.spent != state.poseidon2_v8.has_canonical_nullifier(note.nullifier)
+            || note.spent != canonical_nullifiers.contains(&note.nullifier)
         {
             return Err(WalletError::InvalidState(
                 "private note canonical state mismatch",
