@@ -87,12 +87,15 @@ The native wallet uses up to four CPU workers by default, limited by the
 available parallelism. Set `HEGEMON_WALLET_SCAN_WORKERS` to an integer
 from 1 through 8 to tune CPU usage. One worker runs checks serially.
 The wallet verifies each new transaction proof and tries the recipient
-keys locally. During V8 catch-up, both the private-spend CLI and the async
-wallet save an encrypted checkpoint
-at the first page boundary after at least 32 blocks or 1/256 of the last
-saved height (rounded down), whichever is larger. It saves the final page
-only after checking the target hash again. After interruption, run
-`status` again to resume at the last saved page. Unsaved blocks are rescanned.
+keys locally. During V8 catch-up, `private-spend` and the async wallet use
+a checkpoint interval of 32 blocks or 1/256 of the last saved height
+(rounded down), whichever is larger. Source sync saves an encrypted
+checkpoint at the first page boundary that reaches the interval.
+Historical and development sync check the interval after each block, so
+a checkpoint can fall within an RPC page. All routes recheck the target
+hash before saving the target block. After interruption, run `status`
+again to resume at the last saved checkpoint. Unsaved blocks are rescanned.
+
 At most the checkpoint interval plus 31 blocks can be repeated. Direct
 source page calls still commit one page at a time. The CLI holds the sole
 writer throughout catch-up and returns it only after the final save.
@@ -101,9 +104,10 @@ durability boundaries.
 
 During shared sync, readers see the last published V8 checkpoint. The
 wallet keeps one working copy of the changing journals across RPC pages.
-If another task changes the wallet during a network wait, sync discards
-its unsaved work. Retry sync to include the new state. Do not resubmit a
-payment solely because sync stopped.
+If another task writes while sync is looking up the target or a common
+ancestor, or during V8 replay, sync discards its unsaved work. Retry sync
+to include the new state. Do not resubmit a payment solely because sync
+stopped.
 
 If storage reports an error, close and reopen the wallet before retrying.
 A directory sync error after atomic rename can leave the completed page
