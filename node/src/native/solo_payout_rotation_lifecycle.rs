@@ -222,6 +222,8 @@ fn restored_wallet_spends_mature_solo_rewards() {
     changed_proof[proof_offset + 64] ^= 1;
     assert!(verify(&[&changed_proof], true).is_err());
     assert!(verify(&[&changed_proof], false).is_err());
+    // The tree keeps the database lock alive even after the node is dropped.
+    drop(state_store);
 
     let included = mine_historical_block(&node);
     assert_eq!(included.height, 2 + MATURITY);
