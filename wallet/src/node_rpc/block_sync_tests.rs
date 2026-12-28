@@ -340,3 +340,84 @@ async fn shared_replay_rechecks_final_hash_after_two_verified_rpc_pages() {
         }
     }
 }
+
+#[tokio::test]
+async fn shared_replay_rejects_stale_rollback_during_ancestor_lookup() {
+    use crate::async_sync::tests::{release_rpc_fixture, sync_source_pages};
+    use crate::store::WalletStore;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wallet");
+    let store = Arc::new(WalletStore::create_full(&path, "test").unwrap());
+    let (_, _, genesis, _) = release_rpc_fixture();
+    let genesis_hash = format!("0x{}", hex::encode(genesis));
+    let mut first = row_with_actions(1, vec![]);
+    first["parent_hash"] = json!(genesis_hash);
+    let original = [first, row_with_actions(2, vec![])];
+    let (client, server) = client_for(vec![
+        (
+            "chain_getBlockHash",
+            json!([0]),
+            json!({"result":genesis_hash}),
+        ),
+        lookup(1),
+        (RANGE, json!([1, 2]), json!({"result":original})),
+        lookup(2),
+        lookup(2),
+    ])
+    .await;
+    sync_source_pages(client, store.clone(), 2, [2; 32])
+        .await
+        .unwrap();
+    server.join().unwrap();
+
+    // Both scans see a replacement at 2. Stop polling the older scan while
+    // its first RPC is pending. Its connection closes after the ancestor lookup.
+    let replacement = ("chain_getBlockHash", json!([2]), json!({"result":hash(9)}));
+    let (client, stale_server) = client_for(vec![replacement.clone(), lookup(1)]).await;
+    let mut stale = Box::pin(sync_source_pages(client, store.clone(), 2, [9; 32]));
+    assert!(futures::poll!(&mut stale).is_pending());
+
+    // Another sync publishes the new fork through height 3.
+    let mut fork = [row_with_actions(2, vec![]), row_with_actions(3, vec![])];
+    fork[0]["block_hash"] = json!(hash(9));
+    fork[1]["parent_hash"] = json!(hash(9));
+    let (client, server) = client_for(vec![
+        replacement.clone(),
+        lookup(1),
+        replacement,
+        (RANGE, json!([2, 2]), json!({"result":fork})),
+        lookup(3),
+        lookup(3),
+    ])
+    .await;
+    sync_source_pages(client, store.clone(), 3, [3; 32])
+        .await
+        .unwrap();
+    server.join().unwrap();
+    let expected = store.poseidon2_v8_tip().unwrap();
+    assert_eq!(expected.height, 3);
+    let published = std::fs::read(&path).unwrap();
+
+    let result = stale.await;
+    stale_server.join().unwrap();
+    let reopened = WalletStore::open_read_only(&path, "test").unwrap();
+    assert_eq!(
+        (
+            store.poseidon2_v8_tip().unwrap().height,
+            reopened.poseidon2_v8_tip().unwrap().height,
+            reopened.last_synced_height().unwrap()
+        ),
+        (3, 3, 3),
+        "a stale scan changed the confirmed fork"
+    );
+    assert!(matches!(
+        result,
+        Err(WalletError::InvalidState(
+            "wallet changed during sync, retry"
+        ))
+    ));
+    assert_eq!(reopened.poseidon2_v8_tip().unwrap(), expected);
+    assert!(std::fs::read(&path).unwrap() == published);
+}

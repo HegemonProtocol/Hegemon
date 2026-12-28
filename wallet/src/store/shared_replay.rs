@@ -53,32 +53,87 @@ pub(crate) struct SharedReplay<'a> {
     pending: Option<Journals>,
 }
 
+/// Take this snapshot before requesting the target from the node. A slower
+/// request must not undo a newer sync even if the node still serves that tip.
+#[cfg(feature = "rpc-client")]
+pub(crate) struct ReplayStart<'a> {
+    store: &'a WalletStore,
+    generation: u64,
+    height: u64,
+}
+
+#[cfg(feature = "rpc-client")]
 impl WalletStore {
-    #[cfg(feature = "rpc-client")]
-    pub(crate) fn start_shared_replay(
-        &self,
-        ancestor: u64,
-        target: u64,
-    ) -> Result<SharedReplay<'_>, WalletError> {
+    pub(crate) fn prepare_shared_replay(&self) -> Result<ReplayStart<'_>, WalletError> {
         let state = self.writable_state()?;
-        if self.staging_birth
-            || self.staging_replay
-            || ancestor > target
-            || state.poseidon2_v8.tip()?.height != ancestor
-        {
+        if self.staging_birth || self.staging_replay {
             return Err(WalletError::InvalidState("unexpected shared replay prefix"));
         }
-        Ok(SharedReplay {
+        Ok(ReplayStart {
             store: self,
             generation: self.generation.load(Ordering::Relaxed),
-            durable_height: ancestor,
+            height: state.poseidon2_v8.tip()?.height,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_shared_replay(&self, target: u64) -> Result<SharedReplay<'_>, WalletError> {
+        self.prepare_shared_replay()?
+            .pin_target(target, &HashSet::new())
+    }
+}
+
+#[cfg(feature = "rpc-client")]
+impl<'a> ReplayStart<'a> {
+    pub(crate) fn pin_target(
+        self,
+        target: u64,
+        nullifiers: &HashSet<[u8; 48]>,
+    ) -> Result<SharedReplay<'a>, WalletError> {
+        let mut replay = SharedReplay {
+            store: self.store,
+            generation: self.generation,
+            durable_height: self.height,
             target,
             pending: None,
-        })
+        };
+        // Refreshing pending transactions can itself write the wallet. Only
+        // accept our own generation change while still holding the state lock.
+        let mut state = self.store.writable_state()?;
+        replay.check_writer(self.store)?;
+        self.store
+            .refresh_pending_locked(&mut state, target, nullifiers)?;
+        replay.generation = self.store.generation.load(Ordering::Relaxed);
+        Ok(replay)
     }
 }
 
 impl SharedReplay<'_> {
+    #[cfg(feature = "rpc-client")]
+    pub(crate) fn target(&self) -> u64 {
+        self.target
+    }
+
+    #[cfg(feature = "rpc-client")]
+    pub(crate) fn durable_height(&self) -> u64 {
+        self.durable_height
+    }
+
+    #[cfg(feature = "rpc-client")]
+    pub(crate) fn detach_to(&mut self, height: u64, hash: [u8; 32]) -> Result<(), WalletError> {
+        if self.pending.is_some() || height >= self.durable_height || height > self.target {
+            return Err(WalletError::InvalidState("unexpected shared replay prefix"));
+        }
+        // Keep the writer check, durable rollback and generation refresh under
+        // one lock. A competing sync may already have installed a newer fork.
+        let mut state = self.store.writable_state()?;
+        self.check_writer(self.store)?;
+        self.store.rollback_v8_locked(&mut state, height, hash)?;
+        self.generation = self.store.generation.load(Ordering::Relaxed);
+        self.durable_height = height;
+        Ok(())
+    }
+
     // The state mutex serializes these checks with every publication, including
     // writes that leave the block hash unchanged (e.g. issuing an address).
     pub(super) fn check_writer(&self, store: &WalletStore) -> Result<(), WalletError> {

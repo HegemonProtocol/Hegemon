@@ -324,7 +324,7 @@ fn shared_replay_hides_unpublished_rewards_and_resumes_after_a_fork() {
         .collect();
     blocks[0].action_bytes.push(reward(&store, chain, 1));
     let mut saved = fs::read(&path).unwrap();
-    let mut replay = store.start_shared_replay(0, 64).unwrap();
+    let mut replay = store.start_shared_replay(64).unwrap();
     for page in blocks.chunks(4) {
         let h = page[0].height;
         route
@@ -356,7 +356,7 @@ fn shared_replay_hides_unpublished_rewards_and_resumes_after_a_fork() {
     assert_eq!(store.poseidon2_v8_tip().unwrap().height, 32);
     store.rollback_poseidon2_v8_to(30, [30; 32]).unwrap();
     let fork = [block(31, [30; 32], 71), block(32, [71; 32], 72)];
-    let mut replay = store.start_shared_replay(30, 32).unwrap();
+    let mut replay = store.start_shared_replay(32).unwrap();
     route
         .process_page(
             &store,
@@ -385,6 +385,36 @@ fn shared_replay_hides_unpublished_rewards_and_resumes_after_a_fork() {
 }
 
 #[test]
+fn historical_replay_can_checkpoint_inside_the_last_page_but_defers_the_target() {
+    let route = NativeScanRoute::Historical { chain_id: [7; 32] };
+    let genesis = [1; 32];
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wallet");
+    let store = WalletStore::create_full(&path, "test").unwrap();
+    route.initialize(&store, genesis).unwrap();
+    let blocks = (1..=33u8)
+        .map(|h| block(h.into(), [h; 32], h + 1))
+        .collect::<Vec<_>>();
+    let mut replay = store.start_shared_replay(33).unwrap();
+    for page in [&blocks[..2], &blocks[2..]] {
+        route
+            .process_page(
+                &store,
+                Some(&mut replay),
+                genesis,
+                page,
+                page[0].height,
+                (33, [34; 32]),
+            )
+            .unwrap();
+    }
+    assert!(replay.finish([99; 32]).is_err());
+    let saved = WalletStore::open_read_only(&path, "test").unwrap();
+    assert_eq!(saved.poseidon2_v8_tip().unwrap().height, 32);
+    assert_eq!(saved.last_synced_block_hash().unwrap(), None);
+}
+
+#[test]
 fn shared_replay_never_overwrites_concurrent_issuance() {
     let (config, params, genesis, _) = release_rpc_fixture();
     let route = NativeScanRoute::source(&config, &params, genesis, 2).unwrap();
@@ -394,8 +424,9 @@ fn shared_replay_never_overwrites_concurrent_issuance() {
     route.initialize(&store, genesis).unwrap();
     let first = [block(1, genesis, 1)];
     let second = [block(2, [1; 32], 2)];
-    let mut partial = store.start_shared_replay(0, 2).unwrap();
-    let mut complete = store.start_shared_replay(0, 1).unwrap();
+    let selecting_target = store.prepare_shared_replay().unwrap();
+    let mut partial = store.start_shared_replay(2).unwrap();
+    let mut complete = store.start_shared_replay(1).unwrap();
     route
         .process_page(&store, Some(&mut partial), genesis, &first, 1, (2, [2; 32]))
         .unwrap();
@@ -416,6 +447,12 @@ fn shared_replay_never_overwrites_concurrent_issuance() {
             .unwrap()
     });
     let saved = fs::read(&path).unwrap();
+    assert!(matches!(
+        selecting_target.pin_target(2, &Default::default()),
+        Err(crate::error::WalletError::InvalidState(
+            "wallet changed during sync, retry"
+        ))
+    ));
     assert!(route
         .process_page(
             &store,
@@ -438,7 +475,7 @@ fn shared_replay_never_overwrites_concurrent_issuance() {
             .unwrap(),
         issued
     );
-    let mut retry = store.start_shared_replay(0, 1).unwrap();
+    let mut retry = store.start_shared_replay(1).unwrap();
     route
         .process_page(&store, Some(&mut retry), genesis, &first, 1, (1, [1; 32]))
         .unwrap();
@@ -467,7 +504,7 @@ fn shared_replay_rolls_back_a_bad_page_cancellation_and_failed_save() {
     let saved = fs::read(&path).unwrap();
     let balance = store.private_spend_balance().unwrap();
     let start = |height| {
-        let mut replay = store.start_shared_replay(0, height).unwrap();
+        let mut replay = store.start_shared_replay(height).unwrap();
         route
             .process_page(
                 &store,

@@ -1272,8 +1272,18 @@ impl WalletStore {
         height: u64,
         block_hash: [u8; 32],
     ) -> Result<(), WalletError> {
+        let mut state = self.writable_state()?;
+        self.rollback_v8_locked(&mut state, height, block_hash)
+    }
+
+    fn rollback_v8_locked(
+        &self,
+        state: &mut WalletState,
+        height: u64,
+        block_hash: [u8; 32],
+    ) -> Result<(), WalletError> {
         self.finish_birth_scan();
-        self.with_v8_commit(None, None, |state, _| {
+        self.with_v8_commit_locked(state, None, None, |state, _| {
             self.mirror_validated.store(false, Ordering::Relaxed);
             self.checkpoint.invalidate();
             // rollback_to rebuilds the retained tree and checks the full
@@ -2230,6 +2240,16 @@ impl WalletStore {
         latest_height: u64,
         nullifiers: &HashSet<[u8; 48]>,
     ) -> Result<(), WalletError> {
+        let mut state = self.writable_state()?;
+        self.refresh_pending_locked(&mut state, latest_height, nullifiers)
+    }
+
+    fn refresh_pending_locked(
+        &self,
+        state: &mut WalletState,
+        latest_height: u64,
+        nullifiers: &HashSet<[u8; 48]>,
+    ) -> Result<(), WalletError> {
         // Pending timeout: keep consolidation transactions around much longer because a large
         // consolidation can legitimately span many blocks.
         const DEFAULT_PENDING_TIMEOUT_SECS: u64 = 300;
@@ -2245,7 +2265,7 @@ impl WalletStore {
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(DEFAULT_CONSOLIDATION_PENDING_TIMEOUT_SECS);
 
-        self.update_pending(|state| {
+        self.update_pending(state, |state| {
             let mut finished = Vec::new();
 
             // Debug output contains counts only, never nullifiers/action ids.
@@ -2374,9 +2394,9 @@ impl WalletStore {
     // list is empty. Snapshot only what that operation can modify.
     fn update_pending(
         &self,
+        state: &mut WalletState,
         update: impl FnOnce(&mut WalletState) -> bool,
     ) -> Result<(), WalletError> {
-        let mut state = self.writable_state()?;
         let previous_pending = state.pending.clone();
         let previous_recent = state.recent.clone();
         let flags: Vec<_> = state
@@ -2384,8 +2404,8 @@ impl WalletStore {
             .iter()
             .map(|n| (n.spent, n.pending_spend))
             .collect();
-        if update(&mut state) || self.unpublished_changes.load(Ordering::Relaxed) {
-            if let Err(error) = self.write_state(&state) {
+        if update(state) || self.unpublished_changes.load(Ordering::Relaxed) {
+            if let Err(error) = self.write_state(state) {
                 state.pending = previous_pending;
                 state.recent = previous_recent;
                 for (note, (spent, pending)) in state.notes.iter_mut().zip(flags) {
@@ -2573,6 +2593,16 @@ impl WalletStore {
         update: impl FnOnce(&mut WalletState, bool) -> Result<(T, bool), WalletError>,
     ) -> Result<T, WalletError> {
         let mut state = self.writable_state()?;
+        self.with_v8_commit_locked(&mut state, launch_context, replay, update)
+    }
+
+    fn with_v8_commit_locked<T>(
+        &self,
+        state: &mut WalletState,
+        launch_context: Option<(crate::poseidon2_v8_sync::LaunchWalletContext, bool)>,
+        replay: Option<&mut SharedReplay<'_>>,
+        update: impl FnOnce(&mut WalletState, bool) -> Result<(T, bool), WalletError>,
+    ) -> Result<T, WalletError> {
         let previous_context = state.native_launch_context.clone();
         let previous_private_pin = state.private_spend_relation_digest.clone();
         if let Some(batch) = &replay {
@@ -2623,23 +2653,23 @@ impl WalletStore {
         if self.staging_replay {
             // PrivateSpendReplay poisons itself before entering this path.
             // An error drops the writer, so no per-page undo copy is needed.
-            let (value, _) = update(&mut state, previous_context.is_none())?;
+            let (value, _) = update(state, previous_context.is_none())?;
             state.validate_private_spend_birthday()?;
             state.validate_solo_binding()?;
             return Ok(value);
         }
         if let Some(batch) = replay {
-            return batch.stage(&mut state, |state| {
+            return batch.stage(state, |state| {
                 update(state, previous_context.is_none()).map(|(value, _)| value)
             });
         }
-        let mut previous = shared_replay::Journals::capture(&state);
+        let mut previous = shared_replay::Journals::capture(state);
         let pin_changed = launch_context.is_some()
             && (previous_context.is_none() || previous_private_pin.is_none());
-        let result = update(&mut state, previous_context.is_none()).and_then(|(value, changed)| {
+        let result = update(state, previous_context.is_none()).and_then(|(value, changed)| {
             if !self.staging_birth {
                 if pin_changed || changed || self.unpublished_changes.load(Ordering::Relaxed) {
-                    self.write_state(&state)?;
+                    self.write_state(state)?;
                 } else {
                     // Retain the metadata checks normally run by publication.
                     state.validate_private_spend_birthday()?;
@@ -2651,7 +2681,7 @@ impl WalletStore {
         if result.is_err() {
             self.mirror_validated.store(false, Ordering::Relaxed);
             self.checkpoint.invalidate();
-            previous.exchange(&mut state);
+            previous.exchange(state);
             state.native_launch_context = previous_context;
             state.private_spend_relation_digest = previous_private_pin;
         }
@@ -6763,6 +6793,42 @@ mod tests {
             reader.tracked_notes().unwrap()[0].source,
             NoteSource::MiningReward
         );
+    }
+
+    #[test]
+    #[cfg(feature = "rpc-client")]
+    fn shared_replay_distinguishes_its_pending_refresh_from_another_writer() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("pending.wallet");
+        let store = WalletStore::create_full(&path, "test").unwrap();
+        let genesis = [7; 32];
+        store.ensure_poseidon2_v8_genesis(genesis).unwrap();
+        let stale = store.prepare_shared_replay().unwrap();
+        store
+            .record_pending_submission(ActionId48::new([1; 48]), vec![[1; 48]], vec![], vec![], 0)
+            .unwrap();
+        let mined = HashSet::from([[1; 48]]);
+        let saved = fs::read(&path).unwrap();
+        assert!(matches!(
+            stale.pin_target(0, &mined),
+            Err(WalletError::InvalidState(
+                "wallet changed during sync, retry"
+            ))
+        ));
+        assert_eq!(store.pending_transactions().unwrap().len(), 1);
+        assert!(fs::read(&path).unwrap() == saved);
+
+        let replay = store
+            .prepare_shared_replay()
+            .unwrap()
+            .pin_target(0, &mined)
+            .unwrap();
+        assert!(store.pending_transactions().unwrap().is_empty());
+        replay.finish(genesis).unwrap();
+        drop(store);
+        let reopened = WalletStore::open(&path, "test").unwrap();
+        assert_eq!(reopened.recent_transactions().unwrap().len(), 1);
+        assert_eq!(reopened.last_synced_block_hash().unwrap(), Some(genesis));
     }
 
     #[test]

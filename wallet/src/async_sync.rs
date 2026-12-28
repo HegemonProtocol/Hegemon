@@ -599,14 +599,15 @@ impl AsyncWalletSyncEngine {
             let nullifier_set = self.client.nullifiers().await?;
             outcome.spent += self.store.mark_nullifiers(&nullifier_set)?;
 
-            // Update pending transactions
+            // Protect target selection, ancestor lookup and replay as one scan.
+            let start = self.store.prepare_shared_replay()?;
             let latest = self.client.latest_block().await?;
-            self.store.refresh_pending(latest.height, &nullifier_set)?;
             let latest_hash = parse_hash_32(&latest.hash)?;
+            let replay = start.pin_target(latest.height, &nullifier_set)?;
             self.sync_poseidon2_v8(
                 &route,
                 metadata.genesis_hash,
-                latest.height,
+                replay,
                 latest_hash,
                 &mut outcome,
             )
@@ -629,13 +630,14 @@ impl AsyncWalletSyncEngine {
         &self,
         route: &NativeScanRoute,
         genesis_hash: [u8; 32],
-        target_height: u64,
+        mut replay: SharedReplay<'_>,
         target_hash: [u8; 32],
         outcome: &mut SyncOutcome,
     ) -> Result<(), WalletError> {
-        let initial_tip = self.store.poseidon2_v8_tip()?;
-        let mut ancestor_height = initial_tip.height.min(target_height);
-        loop {
+        let target_height = replay.target();
+        let initial_height = replay.durable_height();
+        let mut ancestor_height = initial_height.min(target_height);
+        let ancestor_hash = loop {
             let wallet_hash = self
                 .store
                 .poseidon2_v8_canonical_hash(ancestor_height)?
@@ -643,7 +645,7 @@ impl AsyncWalletSyncEngine {
                     "V8 wallet journal height missing",
                 ))?;
             if self.client.block_hash(ancestor_height).await? == Some(wallet_hash) {
-                break;
+                break wallet_hash;
             }
             if ancestor_height == 0 {
                 return Err(WalletError::InvalidState(
@@ -651,25 +653,15 @@ impl AsyncWalletSyncEngine {
                 ));
             }
             ancestor_height -= 1;
-        }
-        if ancestor_height < initial_tip.height {
-            let ancestor_hash = self
-                .store
-                .poseidon2_v8_canonical_hash(ancestor_height)?
-                .ok_or(WalletError::InvalidState(
-                    "V8 rollback ancestor disappeared",
-                ))?;
-            self.store
-                .rollback_poseidon2_v8_to(ancestor_height, ancestor_hash)?;
+        };
+        if ancestor_height < initial_height {
+            replay.detach_to(ancestor_height, ancestor_hash)?;
             outcome.poseidon2_v8_detached_blocks =
                 outcome.poseidon2_v8_detached_blocks.saturating_add(
-                    usize::try_from(initial_tip.height - ancestor_height).unwrap_or(usize::MAX),
+                    usize::try_from(initial_height - ancestor_height).unwrap_or(usize::MAX),
                 );
         }
 
-        let mut replay = self
-            .store
-            .start_shared_replay(ancestor_height, target_height)?;
         let mut height = ancestor_height
             .checked_add(1)
             .ok_or(WalletError::InvalidState("V8 sync height overflow"))?;
@@ -978,8 +970,9 @@ pub(crate) mod tests {
         let route = NativeScanRoute::source(&config, &params, genesis, target)?;
         route.initialize(&store, genesis)?;
         let mut outcome = SyncOutcome::default();
-        AsyncWalletSyncEngine::new(Arc::new(client), store)
-            .sync_poseidon2_v8(&route, genesis, target, hash, &mut outcome)
+        let replay = store.start_shared_replay(target)?;
+        AsyncWalletSyncEngine::new(Arc::new(client), store.clone())
+            .sync_poseidon2_v8(&route, genesis, replay, hash, &mut outcome)
             .await?;
         Ok(outcome)
     }
@@ -1271,7 +1264,7 @@ pub(crate) mod tests {
         let balance = store.private_spend_balance().unwrap();
         assert_eq!(balance.immature_coinbase.atoms, 37);
         store
-            .start_shared_replay(block.height, block.height)
+            .start_shared_replay(block.height)
             .and_then(|replay| replay.finish(block.hash))
             .unwrap();
         drop(store);
@@ -1291,7 +1284,7 @@ pub(crate) mod tests {
         assert_eq!(reopened.mark_nullifiers(&empty).unwrap(), 0);
         reopened.refresh_pending(block.height, &empty).unwrap();
         reopened
-            .start_shared_replay(block.height, block.height)
+            .start_shared_replay(block.height)
             .and_then(|replay| replay.finish(block.hash))
             .unwrap();
         assert_eq!(reopened.poseidon2_v8_tip().unwrap(), tip);
@@ -1306,7 +1299,7 @@ pub(crate) mod tests {
         assert!(reader.mark_nullifiers(&empty).is_err());
         assert!(reader.refresh_pending(block.height, &empty).is_err());
         assert!(reader
-            .start_shared_replay(block.height, block.height)
+            .start_shared_replay(block.height)
             .and_then(|replay| replay.finish(block.hash))
             .is_err());
         assert!(fs::read(&path).unwrap() == snapshot);

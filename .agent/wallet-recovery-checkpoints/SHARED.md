@@ -15,11 +15,16 @@ write must never be replaced by an older replay.
 - [x] (2026-12-24 03:22Z) Reviewed publication and reconciliation paths.
 - [x] (2026-12-24 04:03Z) Stage only mutable journals and guard publication against a changed store.
 - [x] (2026-12-24 04:09Z) Verify cancellation, interleaved writes, final hash and reorg handling.
+- [x] (2026-12-28) Protect target selection and common-ancestor rollback from overlapping writes.
 
 ## Surprises & Discoveries
 
 Source pages already run parallel preparation and serial reconciliation in one
 transaction. The sync cursor is currently written in a separate transaction.
+
+A scan waiting for a common ancestor can outlive a second scan that has
+already published the replacement branch. Starting the writer check only
+after rollback lets the older scan detach that branch before it notices.
 
 ## Decision Log
 
@@ -32,9 +37,12 @@ mutex or buffering unbounded RPC pages between requests.
 ## Plan of work and interfaces
 
 Implement the shared replay in wallet/src/store/shared_replay.rs. Reuse the
-checked page code and checkpoint interval in wallet/src/store. Drive the
-replay from wallet/src/async_sync.rs after common-ancestor rollback. Keep direct
-wallet calls immediate and keep network and proof validation unchanged.
+checked page code and checkpoint interval in wallet/src/store. Capture the
+tip height and writer generation before requesting the target. In
+wallet/src/async_sync.rs, carry that guard through pending refresh, ancestor
+lookup, rollback and replay. Check and refresh the generation under the
+state lock for each write. Keep direct wallet calls immediate and keep
+network and proof validation unchanged.
 
 ## Concrete steps and validation
 
