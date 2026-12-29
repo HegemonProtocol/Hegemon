@@ -170,16 +170,13 @@ impl P2PService {
             .collect();
     }
 
-    pub(super) fn start_cached_peers(
-        &mut self,
-        cmd: mpsc::Sender<P2PCommand>,
-    ) -> Result<(), NetworkError> {
+    pub(super) fn start_cached_peers(&mut self, cmd: mpsc::Sender<P2PCommand>) {
         if self.loopback_seeds_only {
-            return Ok(());
+            return;
         }
         let mut excluded = self.persistent_dial_addresses.clone();
         excluded.extend(self.bootstrap.targets.iter().copied());
-        let recent = self.startup_targets(Vec::new(), Vec::new(), &excluded)?;
+        let recent = self.startup_targets(Vec::new(), Vec::new(), &excluded);
         let mut attempted = 0;
         for addr in recent {
             if self.try_spawn_oneoff_connect(addr, cmd.clone()) {
@@ -200,7 +197,6 @@ impl P2PService {
                     },
             );
         }
-        Ok(())
     }
 
     pub(super) fn maintain_bootstrap(&mut self, cmd: mpsc::Sender<P2PCommand>) {

@@ -454,16 +454,16 @@ async fn public_get_response(
     };
     let worker_node = Arc::clone(&node);
     let result = tokio::task::spawn_blocking(move || {
-        let value = if health {
-            json!({"ok": true, "height": worker_node.best_height(), "syncing": false})
+        let (status, value) = if health {
+            native_health_payload(&worker_node)
         } else {
-            json!({"name": "hegemon-node", "version": protocol_versioning::RELEASE_VERSION, "best": worker_node.consensus_status()})
+            (StatusCode::OK, json!({"name": "hegemon-node", "version": protocol_versioning::RELEASE_VERSION, "best": worker_node.consensus_status()}))
         };
-        (value, permit)
+        (status, value, permit)
     }).await;
     match result {
-        Ok((value, permit)) => public_admission::hold_public_response_permit(
-            json_response(&node, StatusCode::OK, value),
+        Ok((status, value, permit)) => public_admission::hold_public_response_permit(
+            json_response(&node, status, value),
             permit,
         ),
         Err(_) => json_response(
@@ -486,16 +486,27 @@ pub(crate) async fn root_handler(State(node): State<Arc<NativeNode>>) -> Respons
     )
 }
 
-pub(crate) async fn health_handler(State(node): State<Arc<NativeNode>>) -> Response {
-    json_response(
-        &node,
-        StatusCode::OK,
+fn native_health_payload(node: &NativeNode) -> (StatusCode, Value) {
+    // Preserve the normal health response, but never report a successful
+    // health check after critical P2P/sync termination during shutdown.
+    let failed = node.network_service_failed.load(Ordering::SeqCst);
+    (
+        if failed {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::OK
+        },
         json!({
-            "ok": true,
+            "ok": !failed,
             "height": node.best_height(),
             "syncing": false,
         }),
     )
+}
+
+pub(crate) async fn health_handler(State(node): State<Arc<NativeNode>>) -> Response {
+    let (status, payload) = native_health_payload(&node);
+    json_response(&node, status, payload)
 }
 
 pub(crate) async fn options_handler(State(node): State<Arc<NativeNode>>) -> Response {

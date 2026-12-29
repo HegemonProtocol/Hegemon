@@ -4711,6 +4711,7 @@ pub struct NativeNode {
     mining_sync_gate_open: AtomicBool,
     sync_import_in_flight: AtomicBool,
     network_peer_count: Arc<AtomicUsize>,
+    network_service_failed: AtomicBool,
     network_local_peer_id: Arc<StdRwLock<Option<PeerId>>>,
     network_peer_snapshot: Arc<StdRwLock<Vec<ConnectedPeerSnapshot>>>,
     sync_request_rate_limits: Mutex<BTreeMap<PeerId, NativeSyncRequestRateState>>,

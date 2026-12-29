@@ -554,6 +554,21 @@ pub struct P2PService {
     peer_snapshot_observer: Option<Arc<RwLock<Vec<ConnectedPeerSnapshot>>>>,
 }
 
+impl Drop for P2PService {
+    fn drop(&mut self) {
+        // The listener and all active session ownership are being dropped.
+        // Do not leave the node's RPC observers showing the last live peers.
+        if let Some(observer) = &self.peer_count_observer {
+            observer.store(0, Ordering::Relaxed);
+        }
+        if let Some(observer) = &self.peer_snapshot_observer
+            && let Ok(mut snapshot) = observer.write()
+        {
+            snapshot.clear();
+        }
+    }
+}
+
 impl P2PService {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -710,7 +725,7 @@ impl P2PService {
             .broadcast_addresses(self.advertised_addrs.clone());
         self.nat_result = Some(nat_result);
 
-        self.peer_store.load()?;
+        self.peer_store.load();
         let loaded_addresses = self.peer_store.addresses();
         let admitted_addresses = self.admit_learned_addresses(loaded_addresses.iter().copied());
         let admitted_set: HashSet<_> = admitted_addresses.iter().copied().collect();
@@ -719,12 +734,12 @@ impl P2PService {
                 .iter()
                 .copied()
                 .filter(|addr| !admitted_set.contains(addr)),
-        )?;
+        );
         self.peer_manager
             .record_static_addresses(self.learned_addresses.iter().copied());
         let local_addrs: HashSet<_> = self.advertised_addrs.iter().copied().collect();
         self.peer_store
-            .remove_addresses(local_addrs.iter().copied())?;
+            .remove_addresses(local_addrs.iter().copied());
 
         let imported_peers =
             Self::resolve_seeds(self.imported_peers.clone(), self.addr.port()).await;
@@ -735,7 +750,7 @@ impl P2PService {
 
         let relays = Self::resolve_seeds(self.relay_config.relays.clone(), self.addr.port()).await;
         let mut seed_updates = self.configure_bootstrap(imported_peers, relays, cmd_tx.clone());
-        self.start_cached_peers(cmd_tx.clone())?;
+        self.start_cached_peers(cmd_tx.clone());
         let mut bootstrap_tick = interval(bootstrap::TICK);
         bootstrap_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut overflow = overflow::Overflow::default();
@@ -828,7 +843,7 @@ impl P2PService {
                             }
                             // An authenticated callback confirms a listening port
                             // without replacing an existing inbound session.
-                            if !inbound && self.confirm_listener(peer_id, addr)? {
+                            if !inbound && self.confirm_listener(peer_id, addr) {
                                 let _ = admit.send(Admission::CallbackVerified);
                                 self.advertise_new_peer_to_others(peer_id, addr).await;
                                 continue;
@@ -879,7 +894,7 @@ impl P2PService {
                             self.publish_peer_state();
                             if !inbound && is_dialable_addr(addr) {
                                 self.candidates.remove(&addr);
-                                self.peer_store.record_connected(addr)?;
+                                self.peer_store.record_connected(addr);
                                 self.admit_learned_addresses([addr]);
                             }
                             self.request_addresses(peer_id).await;
@@ -917,7 +932,7 @@ impl P2PService {
                                     self.outbound_since.remove(&active_addr);
                                 }
                                 if !inbound && is_dialable_addr(active_addr) {
-                                    self.peer_store.record_disconnected(active_addr)?;
+                                    self.peer_store.record_disconnected(active_addr);
                                 }
                             } else {
                                 warn!(
@@ -1048,7 +1063,7 @@ impl P2PService {
                         if let Some(addr) = self.peer_manager.remove_peer_session(&peer_id, session_id) {
                             self.prune_rate_limit_maps_for_peer(&peer_id);
                             if self.outbound_since.remove(&addr).is_some() && is_dialable_addr(addr) {
-                                self.peer_store.record_disconnected(addr)?;
+                                self.peer_store.record_disconnected(addr);
                             }
                             self.publish_peer_state();
                         }
@@ -1071,12 +1086,13 @@ impl P2PService {
                         warn!("peer timed out: {} ({:?})", addr, peer_id);
                         self.prune_rate_limit_maps_for_peer(&peer_id);
                         if self.outbound_since.remove(&addr).is_some() && is_dialable_addr(addr) {
-                            self.peer_store.record_disconnected(addr)?;
+                            self.peer_store.record_disconnected(addr);
                         }
                     }
                     if pruned_any {
                         self.publish_peer_state();
                     }
+                    self.peer_store.retry_pending();
                     self.dial_learned_candidates(cmd_tx.clone());
                 }
 
@@ -1750,7 +1766,7 @@ impl P2PService {
         changed
     }
 
-    fn confirm_listener(&mut self, peer: PeerId, addr: SocketAddr) -> Result<bool, NetworkError> {
+    fn confirm_listener(&mut self, peer: PeerId, addr: SocketAddr) -> bool {
         if !self.candidates.is_listener(&addr)
             || !self.inflight_dial_addresses.contains(&addr)
             || self
@@ -1758,13 +1774,13 @@ impl P2PService {
                 .peer_address(&peer)
                 .is_none_or(|active| active.ip() != addr.ip())
         {
-            return Ok(false);
+            return false;
         }
-        self.peer_store.record_connected(addr)?;
+        self.peer_store.record_connected(addr);
         self.candidates.remove(&addr);
         self.record_dial_success(addr);
         self.confirmed_listeners.insert(peer, addr);
-        Ok(true)
+        true
     }
 
     async fn handle_coordination(
@@ -2078,7 +2094,7 @@ impl P2PService {
         imported_peers: Vec<SocketAddr>,
         resolved_seeds: Vec<SocketAddr>,
         connected: &HashSet<SocketAddr>,
-    ) -> Result<Vec<SocketAddr>, NetworkError> {
+    ) -> Vec<SocketAddr> {
         let mut exclude = connected.clone();
         exclude.extend(self.advertised_addrs.iter().copied());
 
@@ -2102,7 +2118,7 @@ impl P2PService {
 
         let mut recent = self
             .peer_store
-            .recent_connected_peers(MAX_LEARNED_ADDRESSES, &exclude)?;
+            .recent_connected_peers(MAX_LEARNED_ADDRESSES, &exclude);
         referrals::prefer_distinct_subnets(&mut recent);
         let mut recent_count = 0usize;
         let mut recent_ips = HashSet::new();
@@ -2125,7 +2141,7 @@ impl P2PService {
             }
         }
 
-        Ok(targets)
+        targets
     }
 
     fn admit_learned_addresses(
@@ -2774,6 +2790,8 @@ mod tests {
         let observer = Arc::new(RwLock::new(Vec::new()));
 
         service.set_peer_snapshot_observer(Arc::clone(&observer));
+        let count = Arc::new(AtomicUsize::new(0));
+        service.set_peer_count_observer(Arc::clone(&count));
         assert!(observer.read().expect("snapshot read").is_empty());
 
         assert_eq!(
@@ -2789,6 +2807,15 @@ mod tests {
                 peer_id: peer,
                 addr,
             }]
+        );
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        drop(service);
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        assert!(
+            observer
+                .read()
+                .expect("snapshot after service drop")
+                .is_empty()
         );
     }
 
@@ -3154,6 +3181,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn authenticated_callback_survives_peer_cache_write_failure() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("p2p-callback-cache-failure-{}", random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("peers.bin");
+        std::fs::create_dir(path.with_extension("tmp")).unwrap();
+        let mut service = test_service("callback-cache-failure", 8);
+        service.peer_store = PeerStore::new(PeerStoreConfig::with_path(&path));
+        let peer = [29u8; 32];
+        let observed: SocketAddr = "8.8.8.8:49000".parse().unwrap();
+        let listener: SocketAddr = "8.8.8.8:30333".parse().unwrap();
+        let (tx, _rx) = mpsc::channel(4);
+        assert_eq!(
+            service
+                .peer_manager
+                .try_add_peer(peer, observed, tx, 1, false),
+            AddPeerResult::Accepted
+        );
+        assert!(
+            service
+                .candidates
+                .admit(listener, peer, true, Instant::now())
+        );
+        // No callback may be accepted unless the correct peer is involved
+        // and a corresponding outbound dial is actually in flight.
+        assert!(!service.confirm_listener(peer, listener));
+        service.inflight_dial_addresses.insert(listener);
+        assert!(!service.confirm_listener([30; 32], listener));
+        assert!(service.confirm_listener(peer, listener));
+        assert_eq!(service.confirmed_listeners.get(&peer), Some(&listener));
+        assert_eq!(service.peer_store.addresses(), vec![listener]);
+        assert_eq!(service.peer_manager.peer_address(&peer), Some(observed));
+        assert!(!path.exists());
+        drop(service);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn relay_registration_requires_authenticated_callback_before_propagation() {
         let mut service = test_service("registration-propagation", 3);
@@ -3205,12 +3270,12 @@ mod tests {
         assert!(service.candidates.is_listener(&expected));
         assert!(other_rx.try_recv().is_err());
         assert!(service.peer_store.addresses().is_empty());
-        assert!(!service.confirm_listener(origin, expected).unwrap());
+        assert!(!service.confirm_listener(origin, expected));
         assert!(service.reserve_dial_candidates(1).is_empty());
         service.peer_manager.remove_peer(&third);
         assert_eq!(service.reserve_dial_candidates(1), vec![expected]);
-        assert!(!service.confirm_listener(other, expected).unwrap());
-        assert!(service.confirm_listener(origin, expected).unwrap());
+        assert!(!service.confirm_listener(other, expected));
+        assert!(service.confirm_listener(origin, expected));
         assert!(!service.inflight_dial_addresses.contains(&expected));
         assert_eq!(service.peer_store.addresses(), vec![expected]);
         assert!(!service.learned_addresses.contains(&expected));
@@ -3623,7 +3688,7 @@ mod tests {
             .map(|octet| format!("127.0.1.{octet}:9600").parse().unwrap())
             .collect();
         for peer in &peers {
-            service.peer_store.record_connected(*peer).unwrap();
+            service.peer_store.record_connected(*peer);
             sleep(StdDuration::from_millis(2));
         }
 
@@ -3632,9 +3697,7 @@ mod tests {
             .map(|s| s.parse().unwrap())
             .collect();
 
-        let targets = service
-            .startup_targets(Vec::new(), seeds.clone(), &HashSet::new())
-            .unwrap();
+        let targets = service.startup_targets(Vec::new(), seeds.clone(), &HashSet::new());
 
         let expected_peers: Vec<_> = peers
             .iter()
@@ -3672,7 +3735,7 @@ mod tests {
             .map(|octet| format!("127.0.3.{octet}:9700").parse().unwrap())
             .collect();
         for peer in &cached {
-            service.peer_store.record_connected(*peer).unwrap();
+            service.peer_store.record_connected(*peer);
             sleep(StdDuration::from_millis(2));
         }
 
@@ -3681,13 +3744,11 @@ mod tests {
             .map(|addr| addr.parse().unwrap())
             .collect();
 
-        let targets = service
-            .startup_targets(
-                imported.clone(),
-                vec!["127.0.0.1:9810".parse().unwrap()],
-                &HashSet::new(),
-            )
-            .unwrap();
+        let targets = service.startup_targets(
+            imported.clone(),
+            vec!["127.0.0.1:9810".parse().unwrap()],
+            &HashSet::new(),
+        );
 
         assert_eq!(
             targets
@@ -3722,18 +3783,14 @@ mod tests {
         for port in 30_000..30_006 {
             service
                 .peer_store
-                .record_connected(SocketAddr::new("8.8.8.8".parse().unwrap(), port))
-                .unwrap();
+                .record_connected(SocketAddr::new("8.8.8.8".parse().unwrap(), port));
         }
         service
             .peer_store
-            .record_connected("1.1.1.1:30333".parse().unwrap())
-            .unwrap();
+            .record_connected("1.1.1.1:30333".parse().unwrap());
 
         let seed: SocketAddr = "8.8.8.8:30333".parse().unwrap();
-        let targets = service
-            .startup_targets(Vec::new(), vec![seed], &HashSet::new())
-            .unwrap();
+        let targets = service.startup_targets(Vec::new(), vec![seed], &HashSet::new());
 
         assert_eq!(
             targets

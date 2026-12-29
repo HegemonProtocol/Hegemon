@@ -113,7 +113,7 @@ pub(super) async fn run_with_config(config: NativeConfig) -> Result<()> {
     let node = NativeNode::open(config.clone())?;
     #[cfg(all(test, feature = "poseidon2-v8-retained-test-support"))]
     poseidon2_v8_verifier::retained_carrier_node_opened(&node);
-    start_native_p2p(Arc::clone(&node), &config)?;
+    let mut p2p_tasks = start_native_p2p(Arc::clone(&node), &config)?;
 
     info!(
         rpc = %config.rpc_addr,
@@ -145,15 +145,28 @@ pub(super) async fn run_with_config(config: NativeConfig) -> Result<()> {
     poseidon2_v8_verifier::retained_carrier_rpc_bound(listener.local_addr()?);
     let app = native_rpc_router(Arc::clone(&node));
 
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal(Arc::clone(&node)))
-    .await
-    .context("native JSON-RPC server failed")?;
-
-    Ok(())
+    // A terminated critical network task is not a healthy running node.
+    // Propagate its failure to the operator/process supervisor instead of
+    // leaving the independent RPC server (and miner) running indefinitely.
+    let outcome = tokio::select! {
+        result = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        ).with_graceful_shutdown(shutdown_signal(Arc::clone(&node))) => {
+            result.context("native JSON-RPC server failed")
+        }
+        result = p2p_tasks.join_next() => {
+            node.network_service_failed.store(true, Ordering::SeqCst);
+            Err(match result {
+                Some(Ok(Err(err))) => err,
+                Some(Err(err)) => anyhow!("native network task failed: {err}"),
+                _ => anyhow!("native network task exited unexpectedly"),
+            })
+        }
+    };
+    node.stop_mining();
+    p2p_tasks.shutdown().await;
+    outcome
 }
 
 /// Production router shared by service startup and isolated socket tests.
@@ -240,7 +253,39 @@ fn v012_loopback_transport_identity_is_process_local() {
     assert!(!dir.path().join(PQ_IDENTITY_SEED_FILE).exists());
 }
 
-pub(crate) fn start_native_p2p(node: Arc<NativeNode>, config: &NativeConfig) -> Result<()> {
+#[cfg(test)]
+#[tokio::test]
+async fn p2p_bind_failure_terminates_native_node_instead_of_serving_healthy_rpc() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocked_p2p = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let rpc_reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let rpc_addr = rpc_reservation.local_addr().unwrap();
+    drop(rpc_reservation);
+    let mut config = super::tests::test_config(dir.path(), 0x207f_ffff, "safe", false);
+    config.p2p_listen_addr = blocked_p2p.local_addr().unwrap().to_string();
+    config.rpc_addr = rpc_addr;
+
+    let err = tokio::time::timeout(Duration::from_secs(15), run_with_config(config))
+        .await
+        .expect("node must fail rather than keep RPC alive")
+        .expect_err("bind failure is a node service failure");
+    let message = err.to_string();
+    assert!(
+        message.contains("native PQ service stopped")
+            || message.contains("native sync service stopped")
+            || message.contains("native gossip receiver stopped"),
+        "{message}"
+    );
+    assert!(
+        tokio::net::TcpStream::connect(rpc_addr).await.is_err(),
+        "RPC listener must not survive a critical network task exit"
+    );
+}
+
+fn start_native_p2p(
+    node: Arc<NativeNode>,
+    config: &NativeConfig,
+) -> Result<tokio::task::JoinSet<Result<()>>> {
     let listen_addr = config
         .p2p_listen_addr
         .parse::<SocketAddr>()
@@ -273,28 +318,44 @@ pub(crate) fn start_native_p2p(node: Arc<NativeNode>, config: &NativeConfig) -> 
     service.set_peer_snapshot_observer(Arc::clone(&node.network_peer_snapshot));
     node.set_sync_sender(sync_handle.sender());
 
-    tokio::spawn(async move {
-        if let Err(err) = service.run().await {
+    let mut tasks = tokio::task::JoinSet::new();
+    let service_node = Arc::clone(&node);
+    tasks.spawn(async move {
+        let result = service.run().await;
+        service_node
+            .network_service_failed
+            .store(true, Ordering::SeqCst);
+        if let Err(err) = &result {
             warn!(error = %err, "native PQ service stopped");
         }
+        result.context("native PQ service stopped")
+    });
+    let sync_node = Arc::clone(&node);
+    tasks.spawn(async move {
+        native_sync_loop(Arc::clone(&sync_node), sync_handle).await;
+        sync_node
+            .network_service_failed
+            .store(true, Ordering::SeqCst);
+        Err(anyhow!("native sync service stopped unexpectedly"))
     });
 
-    tokio::spawn(native_sync_loop(Arc::clone(&node), sync_handle));
-
     let mut gossip_rx = gossip_router.handle().subscribe();
-    tokio::spawn(async move {
+    tasks.spawn(async move {
         loop {
             match gossip_rx.recv().await {
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                     warn!(skipped, "native gossip receiver lagged");
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    node.network_service_failed.store(true, Ordering::SeqCst);
+                    return Err(anyhow!("native gossip receiver stopped unexpectedly"));
+                }
             }
         }
     });
 
-    Ok(())
+    Ok(tasks)
 }
 
 pub(crate) fn admit_native_sync_request_from_peer(

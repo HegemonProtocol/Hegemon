@@ -2607,6 +2607,7 @@ impl NativeNode {
             mining_sync_gate_open: AtomicBool::new(initial_mining_sync_gate_open),
             sync_import_in_flight: AtomicBool::new(false),
             network_peer_count: Arc::new(AtomicUsize::new(0)),
+            network_service_failed: AtomicBool::new(false),
             network_local_peer_id: Arc::new(StdRwLock::new(None)),
             network_peer_snapshot: Arc::new(StdRwLock::new(Vec::new())),
             sync_request_rate_limits: Mutex::new(BTreeMap::new()),
