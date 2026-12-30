@@ -3,6 +3,8 @@ use super::node_impl::validate_poseidon2_v8_replay_window;
 use super::*;
 #[path = "fork_recovery_qualification_tests.rs"]
 mod fork_recovery_qualification_tests;
+#[path = "memory_tests.rs"]
+mod memory_tests;
 #[path = "mining_recovery_qualification_tests.rs"]
 mod mining_recovery_qualification_tests;
 #[path = "sync_liveness_tests.rs"]
@@ -10577,6 +10579,22 @@ fn persisted_verified_marker_cannot_skip_restart_smallwood_verification() {
     );
 }
 
+fn startup_replay_scratch_paths(base: &Path) -> Vec<PathBuf> {
+    let mut paths = fs::read_dir(base)
+        .expect("read configured base path")
+        .map(|entry| entry.expect("read base entry"))
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".v8-startup-replay-")
+        })
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    paths.sort();
+    paths
+}
+
 #[test]
 fn startup_reward_replay_verifies_v8_once_without_historical_branch_plans() {
     const BLOCKS: u64 = 4;
@@ -10610,7 +10628,25 @@ fn startup_reward_replay_verifies_v8_once_without_historical_branch_plans() {
         (node.best_meta(), expected_note_state)
     };
 
+    assert!(startup_replay_scratch_paths(tmp.path()).is_empty());
+    // An uncleanly interrupted earlier replay must not be adopted or deleted.
+    let abandoned = tmp.path().join(".v8-startup-replay-abandoned");
+    fs::create_dir(&abandoned).expect("abandoned scratch directory");
+    fs::write(abandoned.join("marker"), b"preserve").expect("abandoned marker");
     let reopened = NativeNode::open(config).expect("restart reward history");
+    let path = reopened
+        .startup_v8_scratch_path
+        .lock()
+        .clone()
+        .expect("full verification opened a disk-backed scratch store");
+    assert_eq!(path.parent(), Some(tmp.path()));
+    assert_ne!(path, abandoned);
+    assert!(!path.exists());
+    assert_eq!(
+        startup_replay_scratch_paths(tmp.path()),
+        vec![abandoned.clone()]
+    );
+    assert_eq!(fs::read(abandoned.join("marker")).unwrap(), b"preserve");
     assert_eq!(reopened.best_meta(), expected_tip);
     assert_eq!(
         reopened
@@ -10728,6 +10764,10 @@ fn startup_forward_v8_replay_rejects_invalid_proof_with_matching_persisted_marke
         Ok(_) => panic!("startup must reject an invalid V8 proof despite matching local markers"),
         Err(error) => error,
     };
+    assert!(
+        startup_replay_scratch_paths(tmp.path()).is_empty(),
+        "a failed proof replay must remove only its own scratch directory"
+    );
     let rendered = format!("{error:?}");
     assert!(
         rendered.contains("native V8 canonical replay state at height 1 rejected")
@@ -29378,6 +29418,89 @@ fn recovery_cursor_request_test_protocol(path: &std::path::Path) -> (P2PService,
 }
 
 #[tokio::test]
+async fn higher_tip_ancestor_recovery_bounds_both_schedulers_and_advances_known_page() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bits = 0x207f_ffff;
+    let mut config = test_config(tmp.path(), bits, "safe", false);
+    config.seeds.push("127.0.0.1:30333".to_owned());
+    let node = NativeNode::open(config).expect("node");
+    let (_service, handle) = recovery_cursor_request_test_protocol(tmp.path());
+    let tx = handle.sender();
+    let mut chain = vec![node.best_meta()];
+    for height in 1..=65 {
+        let timestamp =
+            chain[0].timestamp_ms + height * consensus::reward::TARGET_BLOCK_INTERVAL_MS;
+        let child = mined_empty_child_for_chain_at(&chain, bits, height, timestamp);
+        persist_block(&node.meta_tree, &node.height_tree, &node.block_tree, &child).unwrap();
+        chain.push(child);
+    }
+    publish_test_canonical_chain(&node, &chain);
+    let peer = [0x98; 32];
+    let target = 131;
+    let hash = [0x99; 32];
+    assert!(node.observe_pending_sync_peer_tip(Some(peer), target, Some(hash)));
+    // The first higher-tip probe must remain an ordinary extension.
+    queue_missing_blocks_from_sync_target(&node, &tx).await;
+    let probe = node.outbound_sync_requests.lock()[&Some(peer)];
+    assert_eq!(probe.range.from_height, 66);
+    assert!(!probe.context.recovery_page);
+    node.complete_outbound_sync_request_target(Some(peer));
+
+    // Expand the search far enough that a full first page ends below our tip.
+    assert_eq!(node.escalate_sync_reorg_backfill(), 64);
+    assert_eq!(node.escalate_sync_reorg_backfill(), 128);
+    let page = NativeSyncRange {
+        from_height: 1,
+        to_height: 64,
+    };
+    request_missing_blocks(&node, &tx, peer, target, Some(hash), true).await;
+    let announced = node.outbound_sync_requests.lock()[&Some(peer)];
+    assert_eq!(announced.range, page);
+    assert!(announced.context.recovery_page);
+    assert_eq!(announced.context.target_tip, Some((target, hash)));
+    node.complete_outbound_sync_request_target(Some(peer));
+    queue_missing_blocks_from_sync_target(&node, &tx).await;
+    let completed = node
+        .complete_outbound_sync_response(peer, Some(page))
+        .unwrap();
+    assert_eq!(completed.range, page);
+    assert_eq!(completed.context, announced.context);
+
+    let report = import_native_sync_response_blocks(
+        &node,
+        chain[1..=64].to_vec(),
+        page.to_height,
+        NativeSyncResponseImportProgress::new(64),
+        completed.context.recovery_page,
+    );
+    assert!(report.failure.is_none());
+    assert!(report.progress.completed_with_only_known_blocks());
+    preserve_native_sync_partial_prefix_progress(
+        &node,
+        peer,
+        completed,
+        Some(page),
+        Some(chain[64].hash),
+        report.progress,
+    );
+    queue_missing_blocks_from_sync_target(&node, &tx).await;
+    let next = node.outbound_sync_requests.lock()[&Some(peer)];
+    assert_eq!(next.state, NativeOutboundSyncRequestState::InFlight);
+    assert_eq!(
+        next.range,
+        NativeSyncRange {
+            from_height: 65,
+            to_height: 128,
+        }
+    );
+    assert_eq!(next.context.expected_parent_hash, Some(chain[64].hash));
+    assert_eq!(next.context.target_tip, Some((target, hash)));
+    assert!(next.context.recovery_page);
+    assert_eq!(node.best_meta(), chain[65]);
+    assert!(!node.mining_sync_gate_allows_work());
+}
+
+#[tokio::test]
 async fn request_missing_blocks_recovery_cursor_survives_expired_request() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let mut config = test_config(tmp.path(), 0x207f_ffff, "safe", false);
@@ -29465,6 +29588,11 @@ async fn request_missing_blocks_recovery_cursor_tracks_same_peer_target_advance(
         from_height: 257,
         to_height: 512,
     };
+    // Recovery remembers a wider search range than one outbound page.
+    let page = NativeSyncRange {
+        from_height: 257,
+        to_height: 320,
+    };
     let expected_parent_hash = Some([0x87; 32]);
     assert!(node.observe_pending_sync_peer_tip(Some(peer), old_height, Some(old_hash)));
     node.set_sync_recovery_cursor(
@@ -29502,7 +29630,7 @@ async fn request_missing_blocks_recovery_cursor_tracks_same_peer_target_advance(
         .get(&Some(peer))
         .expect("advanced target must retain the recovery page");
     assert_eq!(request.state, NativeOutboundSyncRequestState::InFlight);
-    assert_eq!(request.range, range);
+    assert_eq!(request.range, page);
     assert_eq!(
         request.context,
         NativeOutboundSyncRequestContext {
@@ -29599,6 +29727,11 @@ async fn request_missing_blocks_recovery_cursor_rebinds_exact_hash_after_peer_ti
         from_height: 257,
         to_height: 512,
     };
+    // Recovery remembers a wider search range than one outbound page.
+    let page = NativeSyncRange {
+        from_height: 257,
+        to_height: 320,
+    };
     let context = NativeOutboundSyncRequestContext {
         recovery_page: true,
         expected_parent_hash: Some([0x90; 32]),
@@ -29616,7 +29749,7 @@ async fn request_missing_blocks_recovery_cursor_rebinds_exact_hash_after_peer_ti
         range,
         context.expected_parent_hash,
     );
-    assert!(node.begin_outbound_sync_request_with_context(Some(previous_peer), range, context));
+    assert!(node.begin_outbound_sync_request_with_context(Some(previous_peer), page, context));
     let previous_request = *node
         .outbound_sync_requests
         .lock()
@@ -29694,10 +29827,10 @@ async fn request_missing_blocks_recovery_cursor_rebinds_exact_hash_after_peer_ti
         rebound_request.state,
         NativeOutboundSyncRequestState::InFlight
     );
-    assert_eq!(rebound_request.range, range);
+    assert_eq!(rebound_request.range, page);
     assert_eq!(rebound_request.context, context);
     assert_eq!(
-        node.complete_outbound_sync_response(previous_peer, Some(range)),
+        node.complete_outbound_sync_response(previous_peer, Some(page)),
         None
     );
     assert_eq!(
@@ -41875,3 +42008,6 @@ fn wallet_rpc_mainnet_keeps_the_p2p_listener_separate_from_rpc() {
     assert_eq!(config.rpc_methods, "public-submit");
     assert!(!config.rpc_external && config.rpc_cors.is_none());
 }
+
+#[path = "restart_tests.rs"]
+mod restart_tests;

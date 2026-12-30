@@ -15,6 +15,9 @@
 //! ./target/release/hegemon-node --dev
 //! ```
 
+/// Candidate package label, independent of network and proof identity.
+pub const NODE_VERSION: &str = "0.12.6";
+
 pub mod chain_spec;
 pub mod config;
 pub mod error;

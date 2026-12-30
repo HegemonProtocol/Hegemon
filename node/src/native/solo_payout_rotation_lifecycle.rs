@@ -31,6 +31,40 @@ fn scan_block(
         .unwrap();
 }
 
+#[cfg(unix)]
+fn reopen_spend_fixture(
+    config: &NativeConfig,
+    key_dir: &std::path::Path,
+    tip: &NativeBlockMeta,
+    force_full: bool,
+) -> Arc<NativeNode> {
+    // macOS can briefly retain the old sled lock after the last handle drops.
+    // Never retry a verification error or substitute an uncached open.
+    for attempt in 0..100 {
+        let result =
+            NativeNode::open_with_restart(config.clone(), Some(key_dir.to_owned()), force_full);
+        if attempt < 99
+            && result.as_ref().is_err_and(|err| {
+                err.chain()
+                    .any(|cause| cause.to_string().contains("could not acquire lock"))
+            })
+        {
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        let node = result.unwrap();
+        assert!(node.restart.is_some());
+        assert_eq!(node.best_meta(), *tip);
+        assert_eq!(
+            node.startup_v8_scratch_block_replay_invocations
+                .load(Ordering::Relaxed),
+            if force_full { tip.height } else { 0 }
+        );
+        return node;
+    }
+    unreachable!()
+}
+
 #[test]
 #[ignore = "real 122-block native mining, encrypted backup restoration and ordinary proof"]
 fn restored_wallet_spends_mature_solo_rewards() {
@@ -72,7 +106,7 @@ fn restored_wallet_spends_mature_solo_rewards() {
     config.solo_payout_schedule = None;
     drop(schedule);
     std::fs::remove_file(schedule_path).unwrap();
-    let node = NativeNode::reopen_after_sled_release_for_test(config).unwrap();
+    let node = NativeNode::reopen_after_sled_release_for_test(config.clone()).unwrap();
     let genesis = node
         .load_canonical_block_at_height_unverified(0)
         .unwrap()
@@ -168,10 +202,103 @@ fn restored_wallet_spends_mature_solo_rewards() {
         prepare_submit_request_local_candidate(&authority, tip.height + 1, &carrier).unwrap();
     let response = dispatch_rpc_method(&node, "hegemon_submitAction", json!([request])).unwrap();
     assert_eq!(response["success"], true, "native admission: {response}");
+    assert_eq!(node.pending_private_spend_proofs.verifier_calls(), 1);
+    let pending = node
+        .state
+        .read()
+        .pending_actions
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    // The production admission function must rebuild the reference and state
+    // plan but reuse the successful cryptographic verdict for this real proof.
+    for _ in 0..2 {
+        node.preflight_pending_transfer_proof_for_test(&pending)
+            .unwrap();
+    }
+    let _ = node.prepare_work().unwrap();
+    assert_eq!(node.pending_private_spend_proofs.verifier_calls(), 1);
+
+    // A warmed cache must still produce the same state result as the
+    // uncached connector and cannot authorize either a mutated carrier or
+    // duplicate nullifiers in an uncommitted block.
+    let parent = node.best_meta();
+    let binding = node.native_proof_binding_for_replay().unwrap().unwrap();
+    let block_context = poseidon2_v8_state::Poseidon2V8BlockContext::new(
+        parent.height,
+        parent.hash,
+        parent.height + 1,
+        [0x71; 32],
+    )
+    .unwrap();
+    let state_store = store(&node);
+    let verify = |leaves: &[&[u8]], cached: bool| {
+        let mut connector = if cached {
+            binding.pending_batch_connector(Arc::clone(&node.pending_private_spend_proofs))
+        } else {
+            binding.connector()
+        };
+        let block = poseidon2_v8_state::Poseidon2V8UnverifiedBlock::new(block_context, leaves)?;
+        state_store.verify_uncommitted_block(block, &mut connector)
+    };
+    let exact = pending.public_args.as_slice();
+    assert_eq!(
+        verify(&[exact], true).unwrap(),
+        verify(&[exact], false).unwrap()
+    );
+    assert_eq!(node.pending_private_spend_proofs.verifier_calls(), 1);
+    assert!(verify(&[exact, exact], true).is_err());
+    assert!(verify(&[exact, exact], false).is_err());
+    let mut changed_proof = exact.to_vec();
+    let proof_offset = protocol_shielded_pool::private_spend_transport::PREAMBLE_BYTES
+        + 2 * protocol_shielded_pool::private_spend_transport::CIPHERTEXT_BYTES;
+    changed_proof[proof_offset + 64] ^= 1;
+    assert!(verify(&[&changed_proof], true).is_err());
+    assert!(verify(&[&changed_proof], false).is_err());
+    // The tree keeps the database lock alive even after the node is dropped.
+    drop(state_store);
+
+    // The canonical checkpoint never authenticates the pending proof cache.
+    // Both startup modes must verify the persisted spend afresh, then reuse
+    // that verdict when building a template at the same parent.
+    #[cfg(unix)]
+    let key_root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    let key_dir = key_root.path().canonicalize().unwrap().join("keys");
+    #[cfg(unix)]
+    let node = {
+        node.db.flush().unwrap();
+        drop(node);
+        let reopen_pending = |force_full| {
+            let reopened = reopen_spend_fixture(&config, &key_dir, &parent, force_full);
+            assert_eq!(reopened.pending_private_spend_proofs.verifier_calls(), 1);
+            {
+                let state = reopened.state.read();
+                assert_eq!(state.pending_actions.len(), 1);
+                assert!(state.pending_actions[&pending.tx_hash].encode() == submitted);
+            }
+            let work = reopened.prepare_work().unwrap();
+            assert!(work
+                .prepared_actions
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|action| action.tx_hash == pending.tx_hash));
+            assert_eq!(reopened.pending_private_spend_proofs.verifier_calls(), 1);
+            reopened
+        };
+        drop(reopen_pending(true));
+        reopen_pending(false)
+    };
+
     let included = mine_historical_block(&node);
     assert_eq!(included.height, 2 + MATURITY);
     assert!(included.action_bytes.contains(&submitted));
     assert_eq!(store(&node).proof_lifetime_count().unwrap().get(), 1);
+    assert!(node
+        .preflight_pending_transfer_proof_for_test(&pending)
+        .is_err());
     scan_block(&restored, &authority, included);
     assert!(restored
         .poseidon2_v8_owned_notes()
@@ -186,6 +313,42 @@ fn restored_wallet_spends_mature_solo_rewards() {
         u128::from(a.opening.value + b.opening.value - fee)
     );
     assert_eq!(balance.ordinary_available.notes, 2);
+
+    // The mined spend advanced the authenticated checkpoint and left no
+    // pending proofs. Compare that resume with an independent full replay.
+    let expected_tip = node.best_meta();
+    let expected_note_state = store(&node).note_tip().unwrap();
+    node.db.flush().unwrap();
+    drop(node);
+    #[cfg(unix)]
+    {
+        let resumed = reopen_spend_fixture(&config, &key_dir, &expected_tip, false);
+        assert!(resumed.state.read().pending_actions.is_empty());
+        assert_eq!(resumed.pending_private_spend_proofs.verifier_calls(), 0);
+        let resumed_store = store(&resumed);
+        assert_eq!(resumed_store.note_tip().unwrap(), expected_note_state);
+        assert_eq!(resumed_store.proof_lifetime_count().unwrap().get(), 1);
+    }
+    let reopened = NativeNode::reopen_after_sled_release_for_test(config).unwrap();
+    assert_eq!(reopened.best_meta(), expected_tip);
+    assert!(reopened.state.read().pending_actions.is_empty());
+    assert_eq!(reopened.pending_private_spend_proofs.verifier_calls(), 0);
+    assert_eq!(
+        reopened
+            .startup_v8_scratch_block_replay_invocations
+            .load(Ordering::Relaxed),
+        expected_tip.height
+    );
+    let reopened_store = store(&reopened);
+    assert_eq!(reopened_store.note_tip().unwrap(), expected_note_state);
+    assert_eq!(reopened_store.proof_lifetime_count().unwrap().get(), 1);
+    assert!(fs::read_dir(directory.path()).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".v8-startup-replay-")
+    }));
 }
 
 /// Produce a closed donor database for an independent released binary to import over P2P.

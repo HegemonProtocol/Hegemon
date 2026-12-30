@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use argon2::Argon2;
@@ -67,6 +67,10 @@ pub use private_spend_birthday::FreshBirthScan;
 mod private_spend_page;
 pub(crate) use private_spend_page::scan_workers;
 mod private_spend_recovery;
+mod private_spend_replay;
+pub use private_spend_replay::PrivateSpendReplay;
+mod shared_replay;
+pub(crate) use shared_replay::SharedReplay;
 mod solo_recovery;
 mod validation_checkpoint;
 pub use solo_recovery::SoloRecovery;
@@ -132,6 +136,44 @@ struct PrivateSpendNoteDelta {
     spent: usize,
 }
 
+// If a replacement becomes visible but finalization fails, memory may
+// roll back to the previous image. Reject even a reader or writer that was
+// already waiting for the lock. Only opening a fresh handle clears this.
+#[derive(Debug)]
+struct WalletStateLock {
+    inner: Mutex<WalletState>,
+    publication_error: OnceLock<String>,
+    #[cfg(test)]
+    fail_after_install: AtomicBool,
+}
+
+impl WalletStateLock {
+    fn new(state: WalletState) -> Self {
+        Self {
+            inner: Mutex::new(state),
+            publication_error: OnceLock::new(),
+            #[cfg(test)]
+            fail_after_install: AtomicBool::new(false),
+        }
+    }
+
+    fn ensure_open(&self) -> Result<(), WalletError> {
+        if let Some(reason) = self.publication_error.get() {
+            return Err(WalletError::StoreReopenRequired(reason.clone()));
+        }
+        Ok(())
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, WalletState>, WalletError> {
+        let state = self
+            .inner
+            .lock()
+            .map_err(|_| WalletError::InvalidState("wallet poisoned"))?;
+        self.ensure_open()?;
+        Ok(state)
+    }
+}
+
 /// Wallet store - manages encrypted wallet state on disk.
 /// The encryption key is zeroized on drop to prevent key material from persisting in memory.
 #[derive(Debug)]
@@ -145,7 +187,7 @@ pub struct WalletStore {
     snapshot_digest: Option<[u8; 32]>,
     key: [u8; KEY_LEN],
     salt: [u8; SALT_LEN],
-    state: Mutex<WalletState>,
+    state: WalletStateLock,
     // Handle-local only. All accesses occur under the state mutex. This is
     // never loaded from disk or inferred from a matching node tip.
     mirror_validated: AtomicBool,
@@ -153,12 +195,17 @@ pub struct WalletStore {
     // Legacy with_mut keeps its completed changes in memory on write error.
     // An otherwise unchanged sync must retry that publication under the lock.
     unpublished_changes: AtomicBool,
+    // Local to this handle. Read and advanced only under the state lock.
+    generation: AtomicU64,
     commitment_tree_cache: Mutex<Option<CommitmentTree>>,
     // True only on the fresh handle created after observing a chain tip.
     initial_birth_scan: AtomicBool,
     // Only set inside an owned FreshBirthScan. A skipped prefix must never
     // become a durable sync cursor until it reaches the exact observed block.
     staging_birth: bool,
+    // Only PrivateSpendReplay can own this mode. It discards the entire
+    // unpublished suffix on failure and never exposes the store mid-scan.
+    staging_replay: bool,
 }
 
 /// Zeroize the encryption key when the WalletStore is dropped
@@ -250,11 +297,7 @@ impl WalletStore {
             &mut Vec<crate::rp06_transfer_store::StoredRp06TransferCandidate>,
         ) -> Result<T, WalletError>,
     ) -> Result<T, WalletError> {
-        self.ensure_writable()?;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| WalletError::InvalidState("wallet poisoned"))?;
+        let mut state = self.writable_state()?;
         state
             .native_launch_context
             .as_ref()
@@ -297,11 +340,7 @@ impl WalletStore {
             &HashSet<[u64; 7]>,
         ) -> Result<T, WalletError>,
     ) -> Result<T, WalletError> {
-        self.ensure_writable()?;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| WalletError::InvalidState("wallet poisoned"))?;
+        let mut state = self.writable_state()?;
         if state.mode != WalletMode::Full {
             return Err(WalletError::WatchOnly);
         }
@@ -474,13 +513,15 @@ impl WalletStore {
             snapshot_digest: None,
             key,
             salt,
-            state: Mutex::new(state),
+            state: WalletStateLock::new(state),
             mirror_validated: AtomicBool::new(false),
             checkpoint: Checkpoint::new(validation_checkpoint::configured_directory()),
             unpublished_changes: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
             commitment_tree_cache: Mutex::new(None),
             initial_birth_scan: false.into(),
             staging_birth: false,
+            staging_replay: false,
         };
         if fail_if_exists && store.source_file_version == SOLO_FILE_VERSION {
             store.with_state(|state| store.publish_state(state, false))?;
@@ -614,10 +655,12 @@ impl WalletStore {
             mirror_validated: AtomicBool::new(file.version >= FILE_VERSION),
             checkpoint,
             unpublished_changes: AtomicBool::new(false),
-            state: Mutex::new(state),
+            generation: AtomicU64::new(0),
+            state: WalletStateLock::new(state),
             commitment_tree_cache: Mutex::new(None),
             initial_birth_scan: false.into(),
             staging_birth: false,
+            staging_replay: false,
         };
         if !read_only
             && (abandoned_proving || recovered_htlc || recovered_asset || recovered_recovery)
@@ -886,11 +929,7 @@ impl WalletStore {
         &self,
         requested: Option<u32>,
     ) -> Result<ShieldedAddress, WalletError> {
-        self.ensure_writable()?;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| WalletError::InvalidState("wallet poisoned"))?;
+        let mut state = self.writable_state()?;
         let index = requested.unwrap_or(state.next_address_index);
         let next = index
             .checked_add(1)
@@ -1010,20 +1049,6 @@ impl WalletStore {
 
     pub fn set_last_synced_block_hash(&self, hash: [u8; 32]) -> Result<(), WalletError> {
         self.update_sync_metadata(|state| {
-            state.last_synced_block_hash = Some(hash);
-            Ok(())
-        })
-    }
-
-    /// Persist both halves of a verified sync cursor in a single snapshot.
-    #[cfg(feature = "rpc-client")]
-    pub(crate) fn set_last_synced_tip(
-        &self,
-        height: u64,
-        hash: [u8; 32],
-    ) -> Result<(), WalletError> {
-        self.update_sync_metadata(|state| {
-            state.last_synced_height = height;
             state.last_synced_block_hash = Some(hash);
             Ok(())
         })
@@ -1220,11 +1245,12 @@ impl WalletStore {
     #[cfg(feature = "rpc-client")]
     pub(crate) fn apply_unpinned_rpc_block(
         &self,
+        replay: Option<&mut SharedReplay<'_>>,
         block: &Poseidon2V8CanonicalBlock,
         genesis: [u8; 32],
         chain_id: [u8; 32],
     ) -> Result<Poseidon2V8SyncDelta, WalletError> {
-        self.with_poseidon2_v8_mutation(Some(block), None, |mirror, keys, was_unpinned| {
+        self.with_poseidon2_v8_mutation(replay, Some(block), None, |mirror, keys, was_unpinned| {
             if !was_unpinned || mirror.canonical_hash(0) != Some(genesis) || chain_id == [0; 32] {
                 return Err(WalletError::InvalidState("RPC reward scan chain mismatch"));
             }
@@ -1251,7 +1277,7 @@ impl WalletStore {
         block: &Poseidon2V8CanonicalBlock,
         context: crate::poseidon2_v8_sync::LaunchWalletContext,
     ) -> Result<Poseidon2V8SyncDelta, WalletError> {
-        self.with_launch_block(block, (context, true), |mirror, keys| {
+        self.with_launch_block(None, block, (context, true), |mirror, keys| {
             mirror.apply_launch_block(block, keys, context)
         })
     }
@@ -1262,7 +1288,7 @@ impl WalletStore {
         block: &Poseidon2V8CanonicalBlock,
         context: crate::poseidon2_v8_sync::LaunchWalletContext,
     ) -> Result<Poseidon2V8SyncDelta, WalletError> {
-        self.with_launch_block(block, (context, false), |mirror, keys| {
+        self.with_launch_block(None, block, (context, false), |mirror, keys| {
             mirror.apply_launch_block_for_retained_test(block, keys, context)
         })
     }
@@ -1272,8 +1298,18 @@ impl WalletStore {
         height: u64,
         block_hash: [u8; 32],
     ) -> Result<(), WalletError> {
+        let mut state = self.writable_state()?;
+        self.rollback_v8_locked(&mut state, height, block_hash)
+    }
+
+    fn rollback_v8_locked(
+        &self,
+        state: &mut WalletState,
+        height: u64,
+        block_hash: [u8; 32],
+    ) -> Result<(), WalletError> {
         self.finish_birth_scan();
-        self.with_v8_commit(None, |state, _| {
+        self.with_v8_commit_locked(state, None, None, |state, _| {
             self.mirror_validated.store(false, Ordering::Relaxed);
             self.checkpoint.invalidate();
             // rollback_to rebuilds the retained tree and checks the full
@@ -1888,6 +1924,7 @@ impl WalletStore {
     }
 
     pub fn commitment_tree(&self) -> Result<CommitmentTree, WalletError> {
+        self.state.ensure_open()?;
         if let Some(tree) = self.cached_commitment_tree()? {
             return Ok(tree);
         }
@@ -2230,6 +2267,16 @@ impl WalletStore {
         latest_height: u64,
         nullifiers: &HashSet<[u8; 48]>,
     ) -> Result<(), WalletError> {
+        let mut state = self.writable_state()?;
+        self.refresh_pending_locked(&mut state, latest_height, nullifiers)
+    }
+
+    fn refresh_pending_locked(
+        &self,
+        state: &mut WalletState,
+        latest_height: u64,
+        nullifiers: &HashSet<[u8; 48]>,
+    ) -> Result<(), WalletError> {
         // Pending timeout: keep consolidation transactions around much longer because a large
         // consolidation can legitimately span many blocks.
         const DEFAULT_PENDING_TIMEOUT_SECS: u64 = 300;
@@ -2245,7 +2292,7 @@ impl WalletStore {
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(DEFAULT_CONSOLIDATION_PENDING_TIMEOUT_SECS);
 
-        self.update_pending(|state| {
+        self.update_pending(state, |state| {
             let mut finished = Vec::new();
 
             // Debug output contains counts only, never nullifiers/action ids.
@@ -2374,9 +2421,9 @@ impl WalletStore {
     // list is empty. Snapshot only what that operation can modify.
     fn update_pending(
         &self,
+        state: &mut WalletState,
         update: impl FnOnce(&mut WalletState) -> bool,
     ) -> Result<(), WalletError> {
-        let mut state = self.writable_state()?;
         let previous_pending = state.pending.clone();
         let previous_recent = state.recent.clone();
         let flags: Vec<_> = state
@@ -2384,8 +2431,8 @@ impl WalletStore {
             .iter()
             .map(|n| (n.spent, n.pending_spend))
             .collect();
-        if update(&mut state) || self.unpublished_changes.load(Ordering::Relaxed) {
-            if let Err(error) = self.write_state(&state) {
+        if update(state) || self.unpublished_changes.load(Ordering::Relaxed) {
+            if let Err(error) = self.write_state(state) {
                 state.pending = previous_pending;
                 state.recent = previous_recent;
                 for (note, (spent, pending)) in state.notes.iter_mut().zip(flags) {
@@ -2442,18 +2489,13 @@ impl WalletStore {
     where
         F: FnOnce(&WalletState) -> Result<T, WalletError>,
     {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| WalletError::InvalidState("wallet poisoned"))?;
+        let state = self.state.lock()?;
         func(&state)
     }
 
     fn writable_state(&self) -> Result<std::sync::MutexGuard<'_, WalletState>, WalletError> {
         self.ensure_writable()?;
-        self.state
-            .lock()
-            .map_err(|_| WalletError::InvalidState("wallet poisoned"))
+        self.state.lock()
     }
 
     fn with_mut<F, T>(&self, func: F) -> Result<T, WalletError>
@@ -2461,7 +2503,10 @@ impl WalletStore {
         F: FnOnce(&mut WalletState) -> Result<T, WalletError>,
     {
         let mut state = self.writable_state()?;
-        let result = func(&mut state)?;
+        let result = func(&mut state).inspect_err(|_| {
+            // Legacy closures can fail after touching in-memory fields.
+            self.generation.fetch_add(1, Ordering::Relaxed);
+        })?;
         self.unpublished_changes.store(true, Ordering::Relaxed);
         self.write_state(&state)?;
         Ok(result)
@@ -2483,12 +2528,15 @@ impl WalletStore {
     where
         F: FnOnce(&mut Poseidon2V8WalletState, Option<&DerivedKeys>) -> Result<T, WalletError>,
     {
-        self.with_poseidon2_v8_mutation(block, launch_context, |mirror, keys, _| func(mirror, keys))
-            .map(|(result, _)| result)
+        self.with_poseidon2_v8_mutation(None, block, launch_context, |mirror, keys, _| {
+            func(mirror, keys)
+        })
+        .map(|(result, _)| result)
     }
 
     fn with_launch_block<F>(
         &self,
+        replay: Option<&mut SharedReplay<'_>>,
         block: &Poseidon2V8CanonicalBlock,
         launch_context: (crate::poseidon2_v8_sync::LaunchWalletContext, bool),
         func: F,
@@ -2500,6 +2548,7 @@ impl WalletStore {
         ) -> Result<Poseidon2V8SyncDelta, WalletError>,
     {
         let (mut delta, private) = self.with_poseidon2_v8_mutation(
+            replay,
             Some(block),
             Some(launch_context),
             |mirror, keys, _| func(mirror, keys),
@@ -2513,6 +2562,7 @@ impl WalletStore {
 
     fn with_poseidon2_v8_mutation<F, T>(
         &self,
+        replay: Option<&mut SharedReplay<'_>>,
         block: Option<&Poseidon2V8CanonicalBlock>,
         launch_context: Option<(crate::poseidon2_v8_sync::LaunchWalletContext, bool)>,
         func: F,
@@ -2524,7 +2574,7 @@ impl WalletStore {
             bool,
         ) -> Result<T, WalletError>,
     {
-        self.with_v8_transaction(launch_context, |state, was_unpinned| {
+        self.with_v8_transaction(replay, launch_context, |state, was_unpinned| {
             let scan_owned = match (launch_context, block) {
                 (Some((context, _)), Some(block)) => {
                     self.scan_block_ownership(state, context.genesis_hash(), block)?
@@ -2538,15 +2588,16 @@ impl WalletStore {
         })
     }
 
-    // Take exactly one undo snapshot for a mutation or an entire RPC page.
-    // The lock covers preparation, projection and publication. Only mutable
-    // journals are copied, never the root secret or the derived key material.
+    // Hold the same lock for preparation, projection and any publication.
+    // Ordinary updates use one undo snapshot. Shared replay reuses a snapshot
+    // for successive updates until the next durable checkpoint.
     fn with_v8_transaction<T>(
         &self,
+        replay: Option<&mut SharedReplay<'_>>,
         launch_context: Option<(crate::poseidon2_v8_sync::LaunchWalletContext, bool)>,
         update: impl FnOnce(&mut WalletState, bool) -> Result<T, WalletError>,
     ) -> Result<T, WalletError> {
-        self.with_v8_commit(launch_context, |state, was_unpinned| {
+        self.with_v8_commit(launch_context, replay, |state, was_unpinned| {
             // Invalidate before exposing a mutable mirror, including on
             // rollback, reorg and page application. Failure is conservative.
             self.mirror_validated.store(false, Ordering::Relaxed);
@@ -2560,11 +2611,33 @@ impl WalletStore {
     fn with_v8_commit<T>(
         &self,
         launch_context: Option<(crate::poseidon2_v8_sync::LaunchWalletContext, bool)>,
+        replay: Option<&mut SharedReplay<'_>>,
         update: impl FnOnce(&mut WalletState, bool) -> Result<(T, bool), WalletError>,
     ) -> Result<T, WalletError> {
         let mut state = self.writable_state()?;
+        self.with_v8_commit_locked(&mut state, launch_context, replay, update)
+    }
+
+    fn with_v8_commit_locked<T>(
+        &self,
+        state: &mut WalletState,
+        launch_context: Option<(crate::poseidon2_v8_sync::LaunchWalletContext, bool)>,
+        replay: Option<&mut SharedReplay<'_>>,
+        update: impl FnOnce(&mut WalletState, bool) -> Result<(T, bool), WalletError>,
+    ) -> Result<T, WalletError> {
         let previous_context = state.native_launch_context.clone();
         let previous_private_pin = state.private_spend_relation_digest.clone();
+        if let Some(batch) = &replay {
+            batch.check_writer(self)?;
+            // Sync initializes the pins durably before staging any pages.
+            if launch_context.is_some()
+                && (previous_context.is_none() || previous_private_pin.is_none())
+            {
+                return Err(WalletError::InvalidState(
+                    "shared replay requires initialized wallet",
+                ));
+            }
+        }
         if let Some((context, require_authority)) = launch_context {
             if state
                 .private_spend_issued
@@ -2599,21 +2672,26 @@ impl WalletStore {
                 return Err(error);
             }
         }
-        let previous = state.poseidon2_v8.clone();
-        let previous_private_notes = state.private_spend_notes.clone();
-        let previous_asset = state.asset_spend.clone();
-        let previous_recovery = state.recovery.clone();
-        let previous_private_attempts = state.private_spend_attempts.clone();
-        let previous_treasuries = state.poseidon2_v8_treasuries.clone();
-        let previous_htlc = state.htlc_swaps.clone();
-        let previous_registry = state.private_spend_issued.clone();
-        let previous_next_index = state.next_address_index;
+        if self.staging_replay {
+            // PrivateSpendReplay poisons itself before entering this path.
+            // An error drops the writer, so no per-page undo copy is needed.
+            let (value, _) = update(state, previous_context.is_none())?;
+            state.validate_private_spend_birthday()?;
+            state.validate_solo_binding()?;
+            return Ok(value);
+        }
+        if let Some(batch) = replay {
+            return batch.stage(state, |state| {
+                update(state, previous_context.is_none()).map(|(value, _)| value)
+            });
+        }
+        let mut previous = shared_replay::Journals::capture(state);
         let pin_changed = launch_context.is_some()
             && (previous_context.is_none() || previous_private_pin.is_none());
-        let result = update(&mut state, previous_context.is_none()).and_then(|(value, changed)| {
+        let result = update(state, previous_context.is_none()).and_then(|(value, changed)| {
             if !self.staging_birth {
                 if pin_changed || changed || self.unpublished_changes.load(Ordering::Relaxed) {
-                    self.write_state(&state)?;
+                    self.write_state(state)?;
                 } else {
                     // Retain the metadata checks normally run by publication.
                     state.validate_private_spend_birthday()?;
@@ -2625,15 +2703,7 @@ impl WalletStore {
         if result.is_err() {
             self.mirror_validated.store(false, Ordering::Relaxed);
             self.checkpoint.invalidate();
-            state.private_spend_issued = previous_registry;
-            state.next_address_index = previous_next_index;
-            state.poseidon2_v8 = previous;
-            state.private_spend_notes = previous_private_notes;
-            state.asset_spend = previous_asset;
-            state.recovery = previous_recovery;
-            state.private_spend_attempts = previous_private_attempts;
-            state.poseidon2_v8_treasuries = previous_treasuries;
-            state.htlc_swaps = previous_htlc;
+            previous.exchange(state);
             state.native_launch_context = previous_context;
             state.private_spend_relation_digest = previous_private_pin;
         }
@@ -2743,14 +2813,13 @@ impl WalletStore {
     }
 
     fn write_locked(&self) -> Result<(), WalletError> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| WalletError::InvalidState("wallet poisoned"))?;
+        let state = self.writable_state()?;
         self.write_state(&state)
     }
 
     fn write_state(&self, state: &WalletState) -> Result<(), WalletError> {
+        // Invalidate staged work even on a failure after atomic rename.
+        self.generation.fetch_add(1, Ordering::Relaxed);
         self.publish_state(state, true)?;
         self.unpublished_changes.store(false, Ordering::Relaxed);
         Ok(())
@@ -2800,13 +2869,19 @@ impl WalletStore {
             ciphertext,
         };
         let bytes = bincode::serialize(&file)?;
-        publish_private_file(&self.path, &bytes, replace)?;
+        install_private_file(&self.path, &bytes, replace, Some(&self.state))?;
         self.checkpoint
             .remember(&bytes, self.mirror_validated.load(Ordering::Relaxed));
         Ok(())
     }
 
-    fn ensure_writable(&self) -> Result<(), WalletError> {
+    #[cfg(test)]
+    pub(crate) fn fail_next_wallet_finalization(&self) {
+        self.state.fail_after_install.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn ensure_writable(&self) -> Result<(), WalletError> {
+        self.state.ensure_open()?;
         if self.read_only {
             return Err(WalletError::InvalidState("wallet snapshot is read-only"));
         }
@@ -2996,6 +3071,17 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), WalletError> 
 }
 
 fn publish_private_file(path: &Path, bytes: &[u8], replace: bool) -> Result<(), WalletError> {
+    install_private_file(path, bytes, replace, None)
+}
+
+// Only the encrypted wallet image owns a live state lock. An error writing
+// a disposable validation tag or a separate export must not disable it.
+fn install_private_file(
+    path: &Path,
+    bytes: &[u8],
+    replace: bool,
+    wallet: Option<&WalletStateLock>,
+) -> Result<(), WalletError> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -3007,19 +3093,42 @@ fn publish_private_file(path: &Path, bytes: &[u8], replace: bool) -> Result<(), 
     let tmp_id = u64::from_le_bytes(tmp_suffix);
     let tmp = path.with_extension(format!("tmp-{tmp_id:x}"));
     write_private_new_file(&tmp, bytes)?;
-    if replace {
+    let cleanup = if replace {
         if let Err(err) = fs::rename(&tmp, path) {
             let _ = fs::remove_file(&tmp);
             return Err(err.into());
         }
+        Ok(())
     } else {
         // Publish the completed inode without clobbering a concurrently created file.
         let installed = fs::hard_link(&tmp, path);
         let cleaned = fs::remove_file(&tmp);
         installed?;
-        cleaned?;
+        cleaned
+    };
+    // The destination has changed. Neither permission nor directory sync
+    // errors can be treated as failure to install the new image.
+    let result = cleanup
+        .map_err(WalletError::from)
+        .and_then(|()| finalize_private_file(path, wallet));
+    match wallet {
+        Some(state) => result.map_err(|error| {
+            let reason = state.publication_error.get_or_init(|| error.to_string());
+            WalletError::StoreReopenRequired(reason.clone())
+        }),
+        None => result,
     }
+}
+
+fn finalize_private_file(
+    path: &Path,
+    _wallet: Option<&WalletStateLock>,
+) -> Result<(), WalletError> {
     set_private_file_permissions(path)?;
+    #[cfg(test)]
+    if _wallet.is_some_and(|state| state.fail_after_install.swap(false, Ordering::Relaxed)) {
+        return Err(std::io::Error::other("injected directory sync failure").into());
+    }
     // The reservation must survive a process/OS restart before RPC can run:
     // sync the rename's directory entry, not only the staged file contents.
     #[cfg(unix)]
@@ -3213,11 +3322,11 @@ fn validate_wallet_state_inner(state: &WalletState, checkpointed: bool) -> Resul
     state.validate_private_spend_journal()?;
     state.validate_asset_spend_state()?;
     state.validate_recovery_state()?;
-    if checkpointed {
-        state.poseidon2_v8.validate_checkpointed()?;
+    let canonical_nullifiers = if checkpointed {
+        state.poseidon2_v8.validate_checkpointed()?
     } else {
-        state.poseidon2_v8.validate()?;
-    }
+        state.poseidon2_v8.validate_with_nullifiers()?
+    };
     if !state.private_spend_notes.is_empty() && state.native_launch_context.is_none() {
         return Err(WalletError::InvalidState(
             "private notes require pinned launch context",
@@ -3251,7 +3360,7 @@ fn validate_wallet_state_inner(state: &WalletState, checkpointed: bool) -> Resul
         if !private_positions.insert(note.position)
             || state.poseidon2_v8.canonical_hash(note.created_height)
                 != Some(note.created_block_hash)
-            || note.spent != state.poseidon2_v8.has_canonical_nullifier(note.nullifier)
+            || note.spent != canonical_nullifiers.contains(&note.nullifier)
         {
             return Err(WalletError::InvalidState(
                 "private note canonical state mismatch",
@@ -6746,6 +6855,87 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "rpc-client")]
+    fn shared_replay_distinguishes_its_pending_refresh_from_another_writer() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("pending.wallet");
+        let store = WalletStore::create_full(&path, "test").unwrap();
+        let genesis = [7; 32];
+        store.ensure_poseidon2_v8_genesis(genesis).unwrap();
+        let stale = store.prepare_shared_replay().unwrap();
+        store
+            .record_pending_submission(ActionId48::new([1; 48]), vec![[1; 48]], vec![], vec![], 0)
+            .unwrap();
+        let mined = HashSet::from([[1; 48]]);
+        let saved = fs::read(&path).unwrap();
+        assert!(matches!(
+            stale.pin_target(0, &mined),
+            Err(WalletError::InvalidState(
+                "wallet changed during sync, retry"
+            ))
+        ));
+        assert_eq!(store.pending_transactions().unwrap().len(), 1);
+        assert!(fs::read(&path).unwrap() == saved);
+
+        let replay = store
+            .prepare_shared_replay()
+            .unwrap()
+            .pin_target(0, &mined)
+            .unwrap();
+        assert!(store.pending_transactions().unwrap().is_empty());
+        replay.finish(genesis).unwrap();
+        drop(store);
+        let reopened = WalletStore::open(&path, "test").unwrap();
+        assert_eq!(reopened.recent_transactions().unwrap().len(), 1);
+        assert_eq!(reopened.last_synced_block_hash().unwrap(), Some(genesis));
+    }
+
+    #[test]
+    fn uncertain_wallet_install_requires_reopen_before_more_addresses() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("issuance.wallet");
+        let store = WalletStore::create_full(&path, "test").unwrap();
+        let first = store
+            .next_private_spend_address()
+            .unwrap()
+            .diversifier_index;
+        // Populate the read cache before the real replacement. Even a cache
+        // hit must not serve state from a handle with uncertain publication.
+        store.commitment_tree().unwrap();
+        let previous = fs::read(&path).unwrap();
+        store.fail_next_wallet_finalization();
+        assert!(matches!(
+            store.next_private_spend_address(),
+            Err(WalletError::StoreReopenRequired(_))
+        ));
+        let installed = fs::read(&path).unwrap();
+        assert_ne!(installed, previous);
+        assert!(matches!(
+            store.commitment_tree(),
+            Err(WalletError::StoreReopenRequired(_))
+        ));
+        assert!(matches!(
+            store.signing_seed(),
+            Err(WalletError::StoreReopenRequired(_))
+        ));
+        assert!(matches!(
+            store.next_private_spend_address(),
+            Err(WalletError::StoreReopenRequired(_))
+        ));
+        assert!(fs::read(&path).unwrap() == installed);
+        drop(store);
+
+        let reopened = WalletStore::open(&path, "test").unwrap();
+        assert_eq!(
+            reopened
+                .next_private_spend_address()
+                .unwrap()
+                .diversifier_index,
+            first + 2
+        );
+    }
+
+    #[test]
     fn sync_fields_retry_failed_writes_and_reconcile_mixed_pending_rows() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("pending.wallet");
@@ -7638,9 +7828,18 @@ impl WalletStore {
         block: &Poseidon2V8CanonicalBlock,
         token: &crate::private_spend_rpc::DevelopmentPrivateSpendAuthority,
     ) -> Result<Poseidon2V8SyncDelta, WalletError> {
+        self.apply_development_block_inner(None, block, token)
+    }
+    #[cfg(feature = "private-spend-dev-artifacts")]
+    pub(crate) fn apply_development_block_inner(
+        &self,
+        replay: Option<&mut SharedReplay<'_>>,
+        block: &Poseidon2V8CanonicalBlock,
+        token: &crate::private_spend_rpc::DevelopmentPrivateSpendAuthority,
+    ) -> Result<Poseidon2V8SyncDelta, WalletError> {
         let context = token.context();
         token.authorize(context, block.height, 1)?;
-        self.with_launch_block(block, (context, false), |mirror, keys| {
+        self.with_launch_block(replay, block, (context, false), |mirror, keys| {
             mirror.apply_private_spend_development_block(block, keys, token)
         })
     }
@@ -7655,7 +7854,7 @@ impl WalletStore {
         token.authorize(context, token.activation_height(), 1)?;
         let (stablecoin_root, note_root) = context.source_genesis_roots()?;
         let launch = Some((context, true));
-        self.with_v8_commit(launch, |state, was_unpinned| {
+        self.with_v8_commit(launch, None, |state, was_unpinned| {
             let mirror = &mut state.poseidon2_v8;
             let initialize = was_unpinned || mirror.canonical_hash(0).is_none();
             if was_unpinned {
@@ -7680,7 +7879,7 @@ impl WalletStore {
     ) -> Result<Poseidon2V8SyncDelta, WalletError> {
         let context = token.context();
         token.authorize(context, block.height, 1)?;
-        self.with_launch_block(block, (context, true), |mirror, keys| {
+        self.with_launch_block(None, block, (context, true), |mirror, keys| {
             mirror.apply_private_spend_source_block(block, keys, context)
         })
     }

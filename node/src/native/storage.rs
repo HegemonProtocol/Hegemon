@@ -1054,12 +1054,46 @@ pub(crate) fn load_best_or_genesis_for_network(
 
 pub(crate) struct ValidatedCanonicalChainSnapshot {
     blocks: Vec<NativeBlockMeta>,
+    record_digests: Vec<[u8; 48]>,
+    block_tree: sled::Tree,
     block_index_reload_admission: NativeBlockIndexReloadAdmission,
 }
 
+/// Local record identity, including the complete, exact stored action bytes.
+/// This detects changes between startup passes. It does not prove validity.
+pub(crate) fn native_startup_record_digest(encoded: &[u8]) -> [u8; 48] {
+    crypto::hashes::blake2b_384_domain_hash(
+        b"hegemon-native-startup-record-v1",
+        [&(encoded.len() as u64).to_le_bytes()[..], encoded],
+    )
+}
+
 impl ValidatedCanonicalChainSnapshot {
+    /// Header projection for ancestry, difficulty, MMR and tip checks only.
+    /// Interior records have no action bytes here. Use load for replay.
     pub(crate) fn blocks(&self) -> &[NativeBlockMeta] {
         &self.blocks
+    }
+
+    pub(crate) fn record_digests(&self) -> &[[u8; 48]] {
+        &self.record_digests
+    }
+
+    /// Reload one complete record. Startup owns the database exclusively, but
+    /// also check the original row digest on every read, before decoding it.
+    pub(crate) fn load(&self, index: usize) -> Result<NativeBlockMeta> {
+        let header = self
+            .blocks
+            .get(index)
+            .ok_or_else(|| anyhow!("startup block index out of range: {index}"))?;
+        let bytes = self
+            .block_tree
+            .get(header.hash)?
+            .ok_or_else(|| anyhow!("missing startup block at height {index}"))?;
+        if self.record_digests().get(index) != Some(&native_startup_record_digest(&bytes)) {
+            return Err(anyhow!("startup block changed at height {index}"));
+        }
+        decode_stored_block_meta(&bytes, &header.hash)
     }
 
     pub(crate) const fn block_index_reload_admission(&self) -> NativeBlockIndexReloadAdmission {
@@ -1215,27 +1249,28 @@ pub(crate) fn load_block_meta_by_hash(
     hash: &[u8; 32],
 ) -> Result<Option<NativeBlockMeta>> {
     match block_tree.get(hash)? {
-        Some(bytes) => {
-            let meta =
-                bincode_deserialize_native_block_meta_exact(&bytes, "native block metadata")?;
-            if meta.hash != *hash {
-                return Err(anyhow!(
-                    "stored native block hash mismatch: key={} embedded={}",
-                    hex32(hash),
-                    hex32(&meta.hash)
-                ));
-            }
-            if meta.hash != meta.work_hash {
-                return Err(anyhow!(
-                    "stored native block work-hash mismatch: hash={} work_hash={}",
-                    hex32(&meta.hash),
-                    hex32(&meta.work_hash)
-                ));
-            }
-            Ok(Some(meta))
-        }
+        Some(bytes) => Ok(Some(decode_stored_block_meta(&bytes, hash)?)),
         None => Ok(None),
     }
+}
+
+fn decode_stored_block_meta(bytes: &[u8], hash: &[u8; 32]) -> Result<NativeBlockMeta> {
+    let meta = bincode_deserialize_native_block_meta_exact(bytes, "native block metadata")?;
+    if meta.hash != *hash {
+        return Err(anyhow!(
+            "stored native block hash mismatch: key={} embedded={}",
+            hex32(hash),
+            hex32(&meta.hash)
+        ));
+    }
+    if meta.hash != meta.work_hash {
+        return Err(anyhow!(
+            "stored native block work-hash mismatch: hash={} work_hash={}",
+            hex32(&meta.hash),
+            hex32(&meta.work_hash)
+        ));
+    }
+    Ok(meta)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1246,9 +1281,18 @@ pub(crate) enum NativeChainLoadError {
     Corrupt(#[from] anyhow::Error),
 }
 
+#[cfg(test)]
 pub(crate) fn load_chain_to_hash(
     block_tree: &sled::Tree,
     hash: [u8; 32],
+) -> std::result::Result<Vec<NativeBlockMeta>, NativeChainLoadError> {
+    load_chain_to_hash_with(block_tree, hash, |_, _| {})
+}
+
+fn load_chain_to_hash_with(
+    block_tree: &sled::Tree,
+    hash: [u8; 32],
+    mut project: impl FnMut(&mut NativeBlockMeta, &[u8]),
 ) -> std::result::Result<Vec<NativeBlockMeta>, NativeChainLoadError> {
     #[cfg(test)]
     record_native_chain_load_call();
@@ -1262,22 +1306,18 @@ pub(crate) fn load_chain_to_hash(
                 hex32(&cursor)
             )));
         }
-        let meta = load_block_meta_by_hash(block_tree, &cursor)
-            .map_err(NativeChainLoadError::Corrupt)?
+        let bytes = block_tree
+            .get(cursor)
+            .map_err(anyhow::Error::from)?
             .ok_or_else(|| NativeChainLoadError::MissingAncestor {
                 hash_hex: hex32(&cursor),
             })?;
+        let mut meta = decode_stored_block_meta(&bytes, &cursor)?;
         #[cfg(test)]
         record_native_chain_load_decoded_meta();
-        if meta.hash != cursor {
-            return Err(NativeChainLoadError::Corrupt(anyhow!(
-                "stored native block hash mismatch: key={} embedded={}",
-                hex32(&cursor),
-                hex32(&meta.hash)
-            )));
-        }
         let parent = meta.parent_hash;
         let is_genesis = meta.height == 0;
+        project(&mut meta, &bytes);
         chain.push(meta);
         if is_genesis {
             break;
@@ -1664,7 +1704,16 @@ pub(crate) fn validate_loaded_block_indexes_for_network(
     network: &NativeNetworkIdentity,
 ) -> Result<ValidatedCanonicalChainSnapshot> {
     let expected_genesis = genesis_meta_for_network(pow_bits, network)?;
-    let chain = load_chain_to_hash(block_tree, best.hash)?;
+    // Walk from tip to genesis once. Preserve complete endpoints for the exact
+    // genesis and best comparisons, but never accumulate historical payloads.
+    let mut record_digests = Vec::new();
+    let chain = load_chain_to_hash_with(block_tree, best.hash, |meta, bytes| {
+        record_digests.push(native_startup_record_digest(bytes));
+        if meta.height != 0 && meta.hash != best.hash {
+            meta.action_bytes = Vec::new();
+        }
+    })?;
+    record_digests.reverse();
 
     let chain_nonempty = !chain.is_empty();
     let genesis_matches_expected = chain
@@ -1814,6 +1863,8 @@ pub(crate) fn validate_loaded_block_indexes_for_network(
 
     Ok(ValidatedCanonicalChainSnapshot {
         blocks: chain,
+        record_digests,
+        block_tree: block_tree.clone(),
         block_index_reload_admission: admission,
     })
 }
@@ -2703,12 +2754,13 @@ pub(crate) struct ExpectedBridgeReplayReloadState {
 }
 
 pub(crate) fn expected_consumed_bridge_messages_from_chain(
-    chain: &[NativeBlockMeta],
+    chain: &ValidatedCanonicalChainSnapshot,
 ) -> Result<ExpectedBridgeReplayReloadState> {
     let mut consumed = BTreeSet::new();
     let mut duplicate_replay_key = None;
-    for meta in chain.iter().skip(1) {
-        for action in decode_block_actions(meta)? {
+    for index in 1..chain.blocks().len() {
+        let meta = chain.load(index)?;
+        for action in decode_block_actions(&meta)? {
             if let Some(replay_key) = bridge_inbound_replay_key_from_action(&action)? {
                 if !consumed.insert(replay_key) && duplicate_replay_key.is_none() {
                     duplicate_replay_key = Some(replay_key);
@@ -2726,7 +2778,7 @@ pub(crate) fn validate_loaded_bridge_replay_state(
     canonical_chain: &ValidatedCanonicalChainSnapshot,
     consumed_bridge_messages: &PersistentKeySet48,
 ) -> Result<()> {
-    let expected_state = expected_consumed_bridge_messages_from_chain(canonical_chain.blocks())?;
+    let expected_state = expected_consumed_bridge_messages_from_chain(canonical_chain)?;
     let expected = &expected_state.consumed;
     let missing = expected
         .iter()

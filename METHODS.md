@@ -535,6 +535,23 @@ Existing canonical decoding, network/source authorization, proof checks, state,
 duplicate/cache and mempool limits still apply. Reads share public request
 capacity and retain their existing row/page/decoded-byte bounds.
 
+The pending private-spend proof cache is a bounded in-memory optimization of
+the cryptographic call inside the launch verifier. The pending-batch
+connector also handles persisted pending actions on startup. Its cache
+starts empty. Ordinary connectors verify canonical import and replay in full. Scope and complete carrier equality must match,
+and only successful cryptographic results are retained. An insertion after a
+parent change cannot enter the new scope. The lock covers lookup and bounded
+FIFO eviction, never proof verification. A poisoned cache is ignored and
+fresh verification is required. Recheck canonical references and
+state under all existing admission paths. Run
+`cargo test --locked --release -p hegemon-node --lib pending_private_spend_cache`
+for cumulative call count, byte/source/parent equality, stale completion,
+failure and capacity regressions. The disposable funded test
+`cargo test --locked --release -p hegemon-node --features solo-payout-rehearsal --lib restored_wallet_spends_mature_solo_rewards -- --ignored --nocapture`
+also exercises genuine proof admission, repeated preflight, template building
+and canonical mining. These internal checks are not independent production
+authorization; qualify changed node source and formal bindings separately.
+
 Qualification must compare Lean-generated policy/resource vectors with
 production helpers and check denial/capacity ordering before heavy work. Actual
 local HTTP tests must cover the valid authorized inline path, action/proof
@@ -585,14 +602,56 @@ extraction endpoints are the model foundation; historical V4/RP03 statements
 and old SMZ9 diagnostics must retain their own scope. [The security policy](SECURITY.md)
 records the finite implementation trust and remaining cryptographic assumptions.
 
-#### Restart verification (v0.11.1)
+#### Authenticated restart (v0.12.6 candidate)
 
-Startup reconstructs the ordinary canonical state without invoking V8 fork
+By default a native node verifies history from genesis. On a Unix mainnet
+host, add `--restart-checkpoint-dir /absolute/private/key-directory` to the
+normal node command to reuse prior local validation. Choose an unused
+directory outside the node base, with no symlinks, owned by the service
+account and accessible only to that account (0700). The node creates the
+last component and its random 64-byte `validation.key` (0600) if absent.
+Keep the key separate from all database copies. Do not use a wallet or
+peer identity key. Someone who controls both the key and the database
+can fabricate local validation evidence.
+
+The first verification, a changed binary or manifest, a stale or missing
+tag, or an unavailable key requires full verification. The tag is stored
+in the local metadata tree alongside a bounded window of authenticated
+parent states for competing blocks. A successful reuse logs
+`authenticated local restart checkpoint matched`. The node still reads
+history for integrity and indexes. A match saves historical reconstruction
+and scratch proof replay. A mismatch never authorizes a repair that a
+normal full verification would reject. A cache budget of two million
+typed rows limits retention. Beyond that budget the node uses full
+verification.
+
+Add `--verify-history-from-genesis` to ignore the tag and refresh it only
+after successful verification. Omit the directory option to disable reuse.
+Unsupported configurations fall back to full verification. The last
+completed tag survives abrupt termination. Interruption between a canonical
+transaction and publication of its new tag, and branch changes, can cost
+a full replay. A clean shutdown is unnecessary for a previously saved
+matching tag. This mechanism does not bootstrap new nodes from snapshots.
+
+For reproducible comparisons, use two isolated copies of the same verified
+chain at a fixed height. Copy only the database, leaving keys and peers
+behind. Disable mining and seeding, bind both services to loopback on
+unused ports and confirm the same height and block hash using
+`hegemon_latestBlock`. Measure process spawn to the first valid response
+and peak resident memory. Stop the first successful open with SIGTERM,
+time the next open, kill that isolated child with SIGKILL and time the
+third open. Keep the first full verification separate. Test torn
+publication, changed state, forced replay and reorganization using
+`cargo test -p hegemon-node --locked --release --lib restart_tests`.
+
+#### Full restart verification (introduced in v0.11.1)
+
+The full path reconstructs the ordinary canonical state without invoking V8 fork
 rollback planning for each historical block. It then verifies every canonical
 V8 block sequentially from genesis in an independent scratch store, and requires
 exact durable row equality before state validation, index repair or opening
 RPC/P2P. Standalone replay, live import and reorganization retain full verifier
-behavior. Persisted checkpoints and verified markers never authorize skipping
+behavior. Unkeyed checkpoints and database markers cannot authorize skipping
 historical proofs. Progress logs identify reconstruction and V8 verification
 separately. The startup regressions require zero historical branch-verifier calls,
 one forward V8 application per canonical block, and rejection of an invalid
@@ -2334,6 +2393,8 @@ Once an authenticated PQ connection is established, peers exchange bounded coord
 
 Nodes store successful outbound contacts in `<base-path>/pq-peers.bin`. Loading an old cache discards entries with no successful connection. Up to eight recent successes receive a head start. Only authenticated outbound successes are offered to other peers. Legacy gossip, ordinary `Addr` lists and registration hints enter a local memory queue. A callback to an observed-IP listener can verify that port using the existing handshake while the original inbound session stays open. Its confirmed endpoint becomes a reconnect target when the session ends.
 
+Peer-cache persistence is best effort. The current filtered snapshot is still written via the existing temporary file and rename. On error the cache becomes dirty; subsequent changes coalesce in memory, and attempts resume no earlier than 30 seconds later on a mutation or the 30-second heartbeat. No deferred writes hold old peer snapshots. The ordinary native service tracks P2P, native sync and gossip worker completion; an unexpected exit marks health unavailable (HTTP 503 with ok false under both Safe and PublicSubmit), stops mining, closes the other network tasks and propagates failure instead of leaving a healthy-looking RPC listener. Peer count and snapshot observers are emptied on P2P drop. Healthy /health responses are unchanged; zero peers alone is not fatal. Network crate tests exercise a blocked temporary file, filtered startup cleanup, recovery and authenticated loopback gossip after a failed write. Node regressions exercise the actual native entry point with a locally occupied P2P listener and both HTTP health policies. These are implementation tests, not a universal liveness or release-qualification claim.
+
 Unverified suggestions expire 15 minutes after first sighting. Repetition does not extend this lifetime. The limits are 256 suggestions total, 48 per introducing peer, eight per IPv4 /24 or IPv6 /48 and four per IP. The separate reconnect set retains up to 1,024 endpoints and four ports per IP. Discovery rotates over the remaining candidates and contacts up to eight peers once a minute. Each batch prefers one registered listener and then proven contacts. Across all batches, up to four unverified dials may start in a rolling 30 seconds. At most 16 one-off attempts run concurrently with one per IP. TCP connect and handshake each have a ten-second timeout.
 
 One-off failures use exponential cooldown by endpoint and shared IP from 30 seconds to a 15-minute base with up to 20 percent positive jitter. Persistent handshake failures use the same floor and cap. Persistent links retry after a live disconnect with a two-second base. Only outbound admission or a successful callback clears outbound failure history. The two public mainnet seed names are refused before dialing by Legacy and v0.11.8 pre-mainnet clients running this code. Older installed binaries still need to be stopped or upgraded. Heartbeat logs distinguish incoming accepts and invalid signature events. Handshakes can finish in a different reporting interval from their start.
@@ -2961,7 +3022,11 @@ A non-tip announced block and a noncanonical sync page first walk stored ancestr
 
 Winning fork adoption never retains a `Vec<NativeBlockMeta>` for the replacement chain. After the unknown rows are durability-flushed, reorganization rebuilds a compact height/hash/parent/PoW ancestry, exact-checks genesis and every durable row under the state write lock, and performs separate one-stored-body-at-a-time passes for action hashes, old-branch orphan recovery, consensus replay, canonical-index planning, and staged-ciphertext removal. Replay releases the winning tip's action/signature payload before later body passes and reloads the exact durable tip just before commit. The persistence admission gate requires connected exact rows, complete suffix validation, the classified missing count to equal the noncanonical batch writes, a crossed durability barrier, a complete durable replacement, and `canonical_transaction_block_record_writes = 0`. The canonical sled transaction then replaces the height/canonical-state/pending indexes and best pointer before publication. This removes chain-depth-proportional block-body ownership from active announced/sync reorganization, but it is not a constant-memory claim: replay state, action-hash/orphan/pending/staged collections, the complete canonical output plan (including ciphertext bytes), height rows, and atomic transaction key collections remain proportional to history, state, or output size.
 
-Startup similarly reconstructs the canonical metadata chain once as part of the existing block-index validation gate. Only after that validation succeeds does `NativeNode::open` borrow the non-cloneable snapshot for bridge replay validation, exact header-MMR peak derivation, canonical state replay, and ciphertext index/archive verification; the snapshot is released before open returns. The loaded-state, repair, and publication order is unchanged. Replay and canonical-index planning still make separate streaming passes over action bodies, and the one snapshot remains proportional to chain height for the duration of startup, so this is a repeated-allocation reduction rather than a constant-memory startup claim. A thread-local structural regression counts the lowest-level chain loader and decoded metadata rows across reopen and requires exactly one load and one decoded row per canonical height.
+Startup retains a canonical header and digest per height plus the full genesis and tip. Bridge validation, historical replay and canonical-index planning use checked per-record reads. The durable and scratch sled cache targets are 256 MiB and 64 MiB. These targets do not bound total process memory. Headers, the authenticated row digests, live state, verifier workspaces and index plans also consume memory. The structural regression checks that interior action vectors are released and mutated or missing rows are rejected on reload.
+
+Full V8 replay uses a new `.v8-startup-replay-<random>` directory under the configured base path. On Linux, this avoids the default shared memory volume used by pathless temporary sled stores. Budget for both the temporary database and the chain on a private disk. No other scratch attempt is opened or removed. If a crash leaves directories behind, stop the service before inspecting them. Never remove the canonical `native-chain.sled` database. Scratch creation or replay failure stops startup. Test with `cargo test --locked --release -p hegemon-node --lib startup_replay_scratch` and the startup reward and invalid-proof regressions.
+
+After an uncertain wallet file replacement close the affected handle and open the wallet from disk before continuing. A stale scan must restart after any concurrent write. Public peer-cache errors are separate from these wallet errors. HTTP health can report a failed network task, and a supervisor should restart the exited service. Sync caps the transfer size but allows the ancestor search to expand. Check the full-page recovery tests in `node/src/native/transport_tests.rs`.
 
 Auto-recursive candidate actions duplicate artifact bytes in both the route `public_args` and the embedded `candidate_artifact`. The bounded same-tip cache remains useful while the canonical parent is unchanged, but every successful mined, announced-tip, sync-tip-batch, or reorg state publication clears it immediately. Already-known, missing-parent, nonwinning, and failed imports do not clear it because they publish no new canonical state.
 

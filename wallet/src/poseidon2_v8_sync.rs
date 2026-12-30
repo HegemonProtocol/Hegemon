@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashSet};
 
 use codec::{Decode, DecodeWithMemLimit, DecodeWithMemTracking, Encode};
 use hegemon_hash384::{blake2b_384_domain_hash, domains};
@@ -1525,13 +1525,22 @@ impl Poseidon2V8WalletState {
     }
 
     pub(crate) fn validate(&self) -> Result<(), WalletError> {
+        self.validate_with_nullifiers().map(|_| ())
+    }
+
+    /// Return the validated canonical nullifier values for further read-only
+    /// wallet checks. This index borrows the snapshot and cannot outlive a
+    /// mutation of the mirror (including a rollback).
+    pub(crate) fn validate_with_nullifiers(
+        &self,
+    ) -> Result<HashSet<&Poseidon2V8Digest>, WalletError> {
         self.validate_inner(MirrorValidation::Full)
     }
 
     /// Only for an authenticated, unchanged snapshot whose exact tree and
     /// historical roots were fully validated previously. A matching tip or
     /// the presence of a birthday does not establish that precondition.
-    pub(crate) fn validate_checkpointed(&self) -> Result<(), WalletError> {
+    pub(crate) fn validate_checkpointed(&self) -> Result<HashSet<&Poseidon2V8Digest>, WalletError> {
         self.validate_inner(MirrorValidation::Checkpointed)
     }
 
@@ -1548,9 +1557,13 @@ impl Poseidon2V8WalletState {
             ));
         }
         self.validate_inner(MirrorValidation::LegacyReadOnly)
+            .map(|_| ())
     }
 
-    fn validate_inner(&self, mode: MirrorValidation) -> Result<(), WalletError> {
+    fn validate_inner(
+        &self,
+        mode: MirrorValidation,
+    ) -> Result<HashSet<&Poseidon2V8Digest>, WalletError> {
         if self.genesis_hash.is_none()
             && (!self.blocks.is_empty()
                 || !self.tree_levels.is_empty()
@@ -1565,7 +1578,7 @@ impl Poseidon2V8WalletState {
             ));
         }
         if self.genesis_hash.is_none() {
-            return Ok(());
+            return Ok(HashSet::new());
         }
         if mode != MirrorValidation::LegacyReadOnly
             && self.maturity_blocks != protocol_versioning::COINBASE_MATURITY
@@ -1704,6 +1717,16 @@ impl Poseidon2V8WalletState {
         {
             return Err(WalletError::InvalidState("corrupt V8 tip root"));
         }
+        // Retain exact (value, block hash) pairs even for malformed snapshots
+        // containing duplicate values. A map keyed only by value would lose
+        // rows and could change the spent-note check's rejection precedence.
+        // These indexes are ephemeral: no checkpoint or persisted state is
+        // trusted as a substitute for any of the original checks.
+        let nullifier_rows: HashSet<_> = self
+            .nullifiers
+            .iter()
+            .map(|entry| (&entry.value, &entry.block_hash))
+            .collect();
         for note in &self.owned_notes {
             let position = usize::try_from(note.position)
                 .map_err(|_| WalletError::InvalidState("V8 note position overflow"))?;
@@ -1717,47 +1740,41 @@ impl Poseidon2V8WalletState {
                 ));
             }
             let _ = note_path_from_levels(&self.tree_levels, note.position)?;
-            if note.spent_by.is_some_and(|hash| {
-                !self
-                    .nullifiers
-                    .iter()
-                    .any(|entry| entry.value == note.nullifier && entry.block_hash == hash)
-            }) {
+            if note
+                .spent_by
+                .as_ref()
+                .is_some_and(|hash| !nullifier_rows.contains(&(&note.nullifier, hash)))
+            {
                 return Err(WalletError::InvalidState(
                     "stored V8 spent note has no nullifier row",
                 ));
             }
         }
-        for (index, nullifier) in self.nullifiers.iter().enumerate() {
+        let block_hashes: HashSet<_> = if self.nullifiers.is_empty() {
+            HashSet::new()
+        } else {
+            self.blocks.iter().map(|block| &block.block_hash).collect()
+        };
+        let mut nullifier_values = HashSet::with_capacity(self.nullifiers.len());
+        for nullifier in &self.nullifiers {
             ensure_digest("V8 nullifier", nullifier.value)?;
-            if self.nullifiers[..index]
-                .iter()
-                .any(|prior| prior.value == nullifier.value)
-            {
+            if !nullifier_values.insert(&nullifier.value) {
                 return Err(WalletError::InvalidState("duplicate stored V8 nullifier"));
             }
-            if !self
-                .blocks
-                .iter()
-                .any(|block| block.block_hash == nullifier.block_hash)
-            {
+            if !block_hashes.contains(&nullifier.block_hash) {
                 return Err(WalletError::InvalidState("orphaned V8 nullifier row"));
             }
         }
         for block in &self.blocks {
             for nullifier in &block.introduced_nullifiers {
-                if !self
-                    .nullifiers
-                    .iter()
-                    .any(|entry| entry.value == *nullifier && entry.block_hash == block.block_hash)
-                {
+                if !nullifier_rows.contains(&(nullifier, &block.block_hash)) {
                     return Err(WalletError::InvalidState(
                         "V8 block journal nullifier is missing",
                     ));
                 }
             }
         }
-        Ok(())
+        Ok(nullifier_values)
     }
 
     fn validate_tree_history(
@@ -4172,6 +4189,277 @@ pub(crate) mod tests {
         reject(|s| s.blocks.last_mut().unwrap().root_after[0] ^= 1);
         reject(|s| s.root_log.last_mut().unwrap()[0] ^= 1);
         reject(|s| s.blocks[0].introduced_nullifiers.push([47; 7]));
+    }
+
+    // Synthetic mirror rows, not a transaction or proof acceptance fixture.
+    // Keep the pre-index implementation as a small, independent oracle for
+    // the exact nullifier predicates and their rejection order.
+    fn scan_nullifier_validation(state: &Poseidon2V8WalletState) -> Result<(), WalletError> {
+        for note in &state.owned_notes {
+            if note.spent_by.is_some_and(|hash| {
+                !state
+                    .nullifiers
+                    .iter()
+                    .any(|entry| entry.value == note.nullifier && entry.block_hash == hash)
+            }) {
+                return Err(WalletError::InvalidState(
+                    "stored V8 spent note has no nullifier row",
+                ));
+            }
+        }
+        for (index, nullifier) in state.nullifiers.iter().enumerate() {
+            ensure_digest("V8 nullifier", nullifier.value)?;
+            if state.nullifiers[..index]
+                .iter()
+                .any(|prior| prior.value == nullifier.value)
+            {
+                return Err(WalletError::InvalidState("duplicate stored V8 nullifier"));
+            }
+            if !state
+                .blocks
+                .iter()
+                .any(|block| block.block_hash == nullifier.block_hash)
+            {
+                return Err(WalletError::InvalidState("orphaned V8 nullifier row"));
+            }
+        }
+        for block in &state.blocks {
+            for nullifier in &block.introduced_nullifiers {
+                if !state
+                    .nullifiers
+                    .iter()
+                    .any(|entry| entry.value == *nullifier && entry.block_hash == block.block_hash)
+                {
+                    return Err(WalletError::InvalidState(
+                        "V8 block journal nullifier is missing",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn add_test_nullifier(
+        state: &mut Poseidon2V8WalletState,
+        block_index: usize,
+        value: Poseidon2V8Digest,
+    ) {
+        let block = &mut state.blocks[block_index];
+        state.nullifiers.push(StoredPoseidon2V8Nullifier {
+            value,
+            block_hash: block.block_hash,
+        });
+        block.introduced_nullifiers.push(value);
+    }
+
+    fn assert_nullifier_validation_matches_scan(state: &Poseidon2V8WalletState) {
+        let expected = scan_nullifier_validation(state)
+            .err()
+            .map(|e| e.to_string());
+        for actual in [
+            state.validate_with_nullifiers(),
+            state.validate_checkpointed(),
+        ] {
+            match actual {
+                Ok(values) => {
+                    assert_eq!(expected, None);
+                    assert_eq!(values.len(), state.nullifiers.len());
+                    for row in &state.nullifiers {
+                        assert!(values.contains(&row.value));
+                    }
+                    assert!(!values.contains(&[FIELD_MODULUS_U64; 7]));
+                }
+                Err(error) => assert_eq!(Some(error.to_string()), expected),
+            }
+        }
+    }
+
+    #[test]
+    fn nullifier_validation_matches_scan_for_corrupt_rows_and_journal() {
+        let mut state = prefix_validation_fixture();
+        assert_nullifier_validation_matches_scan(&state);
+        // All seven limbs matter: equal prefixes or equal block hashes alone
+        // do not imply equal nullifier values.
+        add_test_nullifier(&mut state, 1, [11, 12, 13, 14, 15, 16, 17]);
+        add_test_nullifier(&mut state, 5, [11, 12, 13, 14, 15, 16, 18]);
+        add_test_nullifier(&mut state, 5, [21; 7]);
+        state.nullifiers.reverse(); // No ordering assumption.
+        assert_nullifier_validation_matches_scan(&state);
+        let mutations: [fn(&mut Poseidon2V8WalletState); 9] = [
+            |s| s.nullifiers.push(s.nullifiers[0]),
+            |s| {
+                let mut entry = s.nullifiers[0];
+                entry.block_hash = s.blocks[0].block_hash;
+                s.nullifiers.push(entry);
+            },
+            |s| s.nullifiers[0].value[6] = FIELD_MODULUS_U64,
+            |s| s.nullifiers[0].block_hash = [255; 32],
+            |s| s.nullifiers[0].block_hash = s.blocks[0].block_hash,
+            |s| {
+                s.nullifiers.pop();
+            },
+            |s| s.blocks[0].introduced_nullifiers.push([21; 7]),
+            |s| s.blocks[5].introduced_nullifiers.push([22; 7]),
+            // Preserve the existing predicate, which is one-way: a row
+            // referencing a canonical block need not occur in its journal.
+            |s| s.blocks[5].introduced_nullifiers.clear(),
+        ];
+        for mutate in mutations {
+            let mut changed = state.clone();
+            mutate(&mut changed);
+            assert_nullifier_validation_matches_scan(&changed);
+            // The legacy reader must preserve the same nullifier predicates.
+            changed.maturity_blocks = 0;
+            assert_eq!(
+                changed
+                    .validate_legacy_read_only()
+                    .err()
+                    .map(|e| e.to_string()),
+                scan_nullifier_validation(&changed)
+                    .err()
+                    .map(|e| e.to_string()),
+            );
+        }
+    }
+
+    #[test]
+    fn nullifier_validation_spent_note_rollback_and_reopen() {
+        let root = RootSecret::from_bytes([0x68; 32]);
+        let keys = root.derive();
+        let mut state = Poseidon2V8WalletState::default();
+        state
+            .ensure_genesis_for_test(GENESIS, TEST_STABLECOIN_ROOT)
+            .unwrap();
+        for height in 1..=121 {
+            let actions = if height == 1 {
+                vec![coinbase_action(&coinbase_args(&root, 41, 201))]
+            } else {
+                Vec::new()
+            };
+            state
+                .apply_block(
+                    &canonical_block(
+                        height,
+                        [height as u8 + 32; 32],
+                        state.tip().unwrap().block_hash,
+                        actions,
+                    ),
+                    Some(&keys),
+                )
+                .unwrap();
+        }
+        assert_eq!(state.owned_notes.len(), 1);
+        let value = state.owned_notes[0].nullifier;
+        let block_index = state.blocks.len() - 1;
+        let expected_hash = state.blocks[block_index].block_hash;
+        add_test_nullifier(&mut state, block_index, value);
+        state.owned_notes[0].spent_by = Some(expected_hash);
+        assert_nullifier_validation_matches_scan(&state);
+
+        for mutate in [
+            // Wrong block even though the requested value is present.
+            0, 1, 2,
+        ] {
+            let mut changed = state.clone();
+            match mutate {
+                0 => changed.owned_notes[0].spent_by = Some(changed.blocks[0].block_hash),
+                1 => changed.nullifiers.clear(),
+                _ => {
+                    // A duplicate with a different block must not obscure the
+                    // matching row or change which validation check rejects.
+                    let block_hash = changed.blocks[0].block_hash;
+                    changed
+                        .nullifiers
+                        .insert(0, StoredPoseidon2V8Nullifier { value, block_hash });
+                }
+            }
+            assert_nullifier_validation_matches_scan(&changed);
+        }
+
+        let bytes = bincode::serialize(&state).unwrap();
+        let mut reopened: Poseidon2V8WalletState = bincode::deserialize(&bytes).unwrap();
+        assert_nullifier_validation_matches_scan(&reopened);
+        assert_eq!(bincode::serialize(&reopened).unwrap(), bytes);
+
+        let parent = reopened.canonical_hash(120).unwrap();
+        reopened.rollback_to(120, parent).unwrap();
+        assert_eq!(reopened.owned_notes[0].spent_by, None);
+        assert!(!reopened
+            .validate_with_nullifiers()
+            .unwrap()
+            .contains(&value));
+        assert_nullifier_validation_matches_scan(&reopened);
+        // Attach a different block and spend the same note on the new fork.
+        let replacement = canonical_block(121, [240; 32], parent, vec![]);
+        reopened.apply_block(&replacement, Some(&keys)).unwrap();
+        add_test_nullifier(&mut reopened, block_index, value);
+        reopened.owned_notes[0].spent_by = Some(replacement.hash);
+        assert_nullifier_validation_matches_scan(&reopened);
+    }
+
+    fn large_nullifier_validation_fixture(rows: usize) -> Poseidon2V8WalletState {
+        let mut state = Poseidon2V8WalletState::default();
+        state
+            .ensure_genesis_for_test(GENESIS, TEST_STABLECOIN_ROOT)
+            .unwrap();
+        for start in (0..rows).step_by(100) {
+            let height = state.blocks.len() as u64 + 1;
+            let mut hash = [0x91; 32];
+            hash[..8].copy_from_slice(&height.to_le_bytes());
+            let block = canonical_block(height, hash, state.tip().unwrap().block_hash, vec![]);
+            state.apply_block(&block, None).unwrap();
+            let index = state.blocks.len() - 1;
+            for i in start..rows.min(start + 100) {
+                add_test_nullifier(&mut state, index, [i as u64 + 1; 7]);
+            }
+        }
+        state
+    }
+
+    #[test]
+    fn nullifier_validation_large_snapshot_and_late_duplicate() {
+        let mut state = large_nullifier_validation_fixture(100_000);
+        for checkpoint in [false, true] {
+            let start = std::time::Instant::now();
+            let values = if checkpoint {
+                state.validate_checkpointed()
+            } else {
+                state.validate_with_nullifiers()
+            }
+            .unwrap();
+            assert_eq!(values.len(), 100_000);
+            assert!(values.contains(&[1; 7]));
+            assert!(values.contains(&[100_000; 7]));
+            assert!(!values.contains(&[100_001; 7]));
+            eprintln!(
+                "nullifier validation 100000 rows checkpoint={checkpoint}: {:?}",
+                start.elapsed()
+            );
+        }
+        state.nullifiers.push(state.nullifiers[0]);
+        for result in [
+            state.validate_with_nullifiers(),
+            state.validate_checkpointed(),
+        ] {
+            assert!(matches!(
+                result,
+                Err(WalletError::InvalidState("duplicate stored V8 nullifier"))
+            ));
+        }
+    }
+
+    #[test]
+    #[ignore = "synthetic scaling comparison; run in release mode"]
+    fn nullifier_validation_scaling_comparison() {
+        for rows in [5_000, 10_000, 20_000] {
+            let state = large_nullifier_validation_fixture(rows);
+            let start = std::time::Instant::now();
+            scan_nullifier_validation(&state).unwrap();
+            let scans = start.elapsed();
+            let start = std::time::Instant::now();
+            assert_eq!(state.validate_checkpointed().unwrap().len(), rows);
+            eprintln!("{rows} rows: old nullifier scans {scans:?}; entire indexed checkpoint validation {:?}", start.elapsed());
+        }
     }
 
     #[test]

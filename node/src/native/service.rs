@@ -18,6 +18,15 @@ mod sync_control_backpressure_tests {
 }
 
 pub async fn run(cli: NativeCli) -> Result<()> {
+    run_with_restart(cli, None, false).await
+}
+
+/// Select an explicit local restart policy independently of network configuration.
+pub async fn run_with_restart(
+    cli: NativeCli,
+    directory: Option<PathBuf>,
+    force_full: bool,
+) -> Result<()> {
     #[cfg(feature = "development-candidate")]
     if cli.print_development_candidate_manifest {
         if cli.print_crypto_profile
@@ -104,16 +113,34 @@ pub async fn run(cli: NativeCli) -> Result<()> {
         return Ok(());
     }
     let config = NativeConfig::from_cli(cli)?;
-    run_with_config(config).await
+    start_with_restart(config, directory, force_full).await
 }
 
 /// Run the same native services from the already resolved configuration. The
 /// retained process harness passes the exact configuration checked by its guard.
 pub(super) async fn run_with_config(config: NativeConfig) -> Result<()> {
-    let node = NativeNode::open(config.clone())?;
+    start_with_restart(config, None, false).await
+}
+
+async fn start_with_restart(
+    config: NativeConfig,
+    directory: Option<PathBuf>,
+    force_full: bool,
+) -> Result<()> {
+    let node = NativeNode::open_with_restart(config, directory, force_full)?;
     #[cfg(all(test, feature = "poseidon2-v8-retained-test-support"))]
     poseidon2_v8_verifier::retained_carrier_node_opened(&node);
-    start_native_p2p(Arc::clone(&node), &config)?;
+    serve_open_node(node).await
+}
+
+async fn serve_open_node(node: Arc<NativeNode>) -> Result<()> {
+    let config = &node.config;
+    // A failed RPC bind must not leave a miner or network workers running on
+    // an otherwise live runtime. Reserve the listener before starting either.
+    let listener = TcpListener::bind(config.rpc_addr)
+        .await
+        .with_context(|| format!("bind native JSON-RPC {}", config.rpc_addr))?;
+    let mut p2p_tasks = start_native_p2p(Arc::clone(&node), config)?;
 
     info!(
         rpc = %config.rpc_addr,
@@ -124,7 +151,7 @@ pub(super) async fn run_with_config(config: NativeConfig) -> Result<()> {
         chain_id = %hex32(&config.chain_id()),
         seeds = ?config.seeds,
         miner_address = ?config.miner_address.as_deref().map(|address| {
-            if isolated_smzl_transport(&config) {
+            if isolated_smzl_transport(config) {
                 "[rehearsal payout]"
             } else {
                 address
@@ -134,26 +161,35 @@ pub(super) async fn run_with_config(config: NativeConfig) -> Result<()> {
         "starting native Hegemon node"
     );
 
+    #[cfg(all(test, feature = "poseidon2-v8-retained-test-support"))]
+    poseidon2_v8_verifier::retained_carrier_rpc_bound(listener.local_addr()?);
+    let app = native_rpc_router(Arc::clone(&node));
     if config.mine {
         node.start_mining(config.mine_threads);
     }
 
-    let listener = TcpListener::bind(config.rpc_addr)
-        .await
-        .with_context(|| format!("bind native JSON-RPC {}", config.rpc_addr))?;
-    #[cfg(all(test, feature = "poseidon2-v8-retained-test-support"))]
-    poseidon2_v8_verifier::retained_carrier_rpc_bound(listener.local_addr()?);
-    let app = native_rpc_router(Arc::clone(&node));
-
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal(Arc::clone(&node)))
-    .await
-    .context("native JSON-RPC server failed")?;
-
-    Ok(())
+    // A terminated critical network task is not a healthy running node.
+    // Propagate its failure to the operator/process supervisor instead of
+    // leaving the independent RPC server (and miner) running indefinitely.
+    let outcome = tokio::select! {
+        result = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        ).with_graceful_shutdown(shutdown_signal(Arc::clone(&node))) => {
+            result.context("native JSON-RPC server failed")
+        }
+        result = p2p_tasks.join_next() => {
+            node.network_service_failed.store(true, Ordering::SeqCst);
+            Err(match result {
+                Some(Ok(Err(err))) => err,
+                Some(Err(err)) => anyhow!("native network task failed: {err}"),
+                _ => anyhow!("native network task exited unexpectedly"),
+            })
+        }
+    };
+    node.stop_mining();
+    p2p_tasks.shutdown().await;
+    outcome
 }
 
 /// Production router shared by service startup and isolated socket tests.
@@ -240,7 +276,55 @@ fn v012_loopback_transport_identity_is_process_local() {
     assert!(!dir.path().join(PQ_IDENTITY_SEED_FILE).exists());
 }
 
-pub(crate) fn start_native_p2p(node: Arc<NativeNode>, config: &NativeConfig) -> Result<()> {
+#[cfg(test)]
+#[tokio::test]
+async fn rpc_bind_failure_starts_neither_mining_nor_p2p() {
+    let dir = tempfile::tempdir().unwrap();
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut config = super::tests::test_config(dir.path(), 0x207f_ffff, "safe", false);
+    config.rpc_addr = occupied.local_addr().unwrap();
+    config.mine = true;
+    let node = NativeNode::open(config).unwrap();
+    let error = serve_open_node(Arc::clone(&node)).await.unwrap_err();
+    assert!(error.to_string().contains("bind native JSON-RPC"));
+    assert!(!node.mining.load(Ordering::SeqCst));
+    assert!(node.mining_tasks.lock().is_empty());
+    assert!(node.network_local_peer_id.read().unwrap().is_none());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn p2p_bind_failure_terminates_native_node_instead_of_serving_healthy_rpc() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocked_p2p = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let rpc_reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let rpc_addr = rpc_reservation.local_addr().unwrap();
+    drop(rpc_reservation);
+    let mut config = super::tests::test_config(dir.path(), 0x207f_ffff, "safe", false);
+    config.p2p_listen_addr = blocked_p2p.local_addr().unwrap().to_string();
+    config.rpc_addr = rpc_addr;
+
+    let err = tokio::time::timeout(Duration::from_secs(15), run_with_config(config))
+        .await
+        .expect("node must fail rather than keep RPC alive")
+        .expect_err("bind failure is a node service failure");
+    let message = err.to_string();
+    assert!(
+        message.contains("native PQ service stopped")
+            || message.contains("native sync service stopped")
+            || message.contains("native gossip receiver stopped"),
+        "{message}"
+    );
+    assert!(
+        tokio::net::TcpStream::connect(rpc_addr).await.is_err(),
+        "RPC listener must not survive a critical network task exit"
+    );
+}
+
+fn start_native_p2p(
+    node: Arc<NativeNode>,
+    config: &NativeConfig,
+) -> Result<tokio::task::JoinSet<Result<()>>> {
     let listen_addr = config
         .p2p_listen_addr
         .parse::<SocketAddr>()
@@ -273,28 +357,44 @@ pub(crate) fn start_native_p2p(node: Arc<NativeNode>, config: &NativeConfig) -> 
     service.set_peer_snapshot_observer(Arc::clone(&node.network_peer_snapshot));
     node.set_sync_sender(sync_handle.sender());
 
-    tokio::spawn(async move {
-        if let Err(err) = service.run().await {
+    let mut tasks = tokio::task::JoinSet::new();
+    let service_node = Arc::clone(&node);
+    tasks.spawn(async move {
+        let result = service.run().await;
+        service_node
+            .network_service_failed
+            .store(true, Ordering::SeqCst);
+        if let Err(err) = &result {
             warn!(error = %err, "native PQ service stopped");
         }
+        result.context("native PQ service stopped")
+    });
+    let sync_node = Arc::clone(&node);
+    tasks.spawn(async move {
+        native_sync_loop(Arc::clone(&sync_node), sync_handle).await;
+        sync_node
+            .network_service_failed
+            .store(true, Ordering::SeqCst);
+        Err(anyhow!("native sync service stopped unexpectedly"))
     });
 
-    tokio::spawn(native_sync_loop(Arc::clone(&node), sync_handle));
-
     let mut gossip_rx = gossip_router.handle().subscribe();
-    tokio::spawn(async move {
+    tasks.spawn(async move {
         loop {
             match gossip_rx.recv().await {
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                     warn!(skipped, "native gossip receiver lagged");
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    node.network_service_failed.store(true, Ordering::SeqCst);
+                    return Err(anyhow!("native gossip receiver stopped unexpectedly"));
+                }
             }
         }
     });
 
-    Ok(())
+    Ok(tasks)
 }
 
 pub(crate) fn admit_native_sync_request_from_peer(
@@ -6000,8 +6100,34 @@ pub(crate) fn native_sync_verified_response_observed_height(
     None
 }
 
-/// Derive the follow-up cursor when a successful response imported only a
-/// prefix of the requested range before the peer's target.
+// Adapted from William Doyle's Pauli-Group/Hegemon#224 (25d5506).
+// The search window and the transfer page are separate: moving the search
+// farther back must not increase the fixed per-block import reservation.
+fn native_sync_transfer_page(range: NativeSyncRange) -> NativeSyncRange {
+    NativeSyncRange {
+        from_height: range.from_height,
+        to_height: range.to_height.min(
+            range
+                .from_height
+                .saturating_add(NATIVE_SYNC_REQUEST_BLOCKS - 1),
+        ),
+    }
+}
+
+fn native_sync_starts_ancestor_recovery(
+    range: NativeSyncRange,
+    best_height: u64,
+    best_hash: [u8; 32],
+    target_height: u64,
+    target_hash: Option<[u8; 32]>,
+) -> bool {
+    range.from_height <= best_height
+        && target_height >= best_height
+        && target_hash.is_some_and(|hash| hash != best_hash)
+}
+
+/// Derive a follow-up cursor after a verified prefix. A full transfer page
+/// can still be only a prefix of an anchored recovery traversal.
 pub(super) fn native_sync_partial_prefix_recovery_cursor(
     peer_id: PeerId,
     completed_request: NativeCompletedSyncRequest,
@@ -6028,9 +6154,17 @@ pub(super) fn native_sync_partial_prefix_recovery_cursor(
         return None;
     }
     let response_range = response_range?;
+    let traversal_end = if completed_request.context.recovery_page
+        && response_range.to_height == completed_request.range.to_height
+    {
+        target_height
+    } else {
+        completed_request.range.to_height.min(target_height)
+    };
     if response_range.from_height != completed_request.range.from_height
         || response_range.from_height > response_range.to_height
-        || response_range.to_height >= completed_request.range.to_height.min(target_height)
+        || response_range.to_height > completed_request.range.to_height
+        || response_range.to_height >= traversal_end
     {
         return None;
     }
@@ -6044,8 +6178,8 @@ pub(super) fn native_sync_partial_prefix_recovery_cursor(
     let response_tip_hash = response_tip_hash?;
     let next_range = native_sync_follow_response_request_range(
         response_range,
-        completed_request.range.to_height.min(target_height),
-        max_blocks,
+        traversal_end,
+        max_blocks.min(NATIVE_SYNC_REQUEST_BLOCKS),
     )?;
     Some(NativeSyncRecoveryCursor {
         // Completed work remains authorized by its original peer/request. Only
@@ -6947,7 +7081,8 @@ pub(crate) async fn queue_missing_blocks_from_sync_target_avoiding(
         .flatten();
     let persisted_recovery_range = persisted_recovery_cursor.map(|cursor| cursor.range);
     let candidate_range =
-        native_sync_preferred_target_request_range(persisted_recovery_range, canonical_candidate);
+        native_sync_preferred_target_request_range(persisted_recovery_range, canonical_candidate)
+            .map(native_sync_transfer_page);
     let changed_canonical_candidate =
         native_sync_request_range_avoiding(current_request, candidate_range);
     let range = match current_request {
@@ -6956,7 +7091,7 @@ pub(crate) async fn queue_missing_blocks_from_sync_target_avoiding(
             response_range,
             changed_canonical_candidate,
             target,
-            native_sync_request_max_blocks(backfill_blocks),
+            NATIVE_SYNC_REQUEST_BLOCKS,
             stopped_on_missing_parent,
         ),
         None => changed_canonical_candidate,
@@ -6974,15 +7109,11 @@ pub(crate) async fn queue_missing_blocks_from_sync_target_avoiding(
         }
         return;
     };
-    // An equal-height fork starts with an ancestor window. Its first bounded
-    // prefix may be entirely known and end before the target; it still needs
-    // recovery admission so verification can establish the next page cursor.
-    let initial_equal_height_recovery = target == best_height
-        && target_hash.is_some_and(|hash| hash != best_hash)
-        && range.from_height <= best_height;
+    // A bounded ancestor page can end below an existing local tip, even
+    // when the exact target is higher. Keep it in the recovery traversal.
     let recovery_page = current_request.is_some()
         || persisted_recovery_cursor.is_some()
-        || initial_equal_height_recovery;
+        || native_sync_starts_ancestor_recovery(range, best_height, best_hash, target, target_hash);
     let request_peer = target_peer
         .or_else(|| persisted_recovery_cursor.and_then(|cursor| cursor.peer_id))
         .or(response_peer);
@@ -7197,11 +7328,16 @@ pub(crate) async fn request_missing_blocks(
     ) else {
         return;
     };
-    let initial_equal_height_recovery = announced_height == best_height
-        && anchored_target_hash.is_some_and(|hash| hash != best_hash)
-        && range.from_height <= best_height;
+    let range = native_sync_transfer_page(range);
     let request_context = NativeOutboundSyncRequestContext {
-        recovery_page: persisted_recovery_cursor.is_some() || initial_equal_height_recovery,
+        recovery_page: persisted_recovery_cursor.is_some()
+            || native_sync_starts_ancestor_recovery(
+                range,
+                best_height,
+                best_hash,
+                announced_height,
+                anchored_target_hash,
+            ),
         expected_parent_hash: persisted_recovery_cursor
             .and_then(|cursor| cursor.expected_parent_hash),
         target_tip: anchored_target_hash.map(|hash| (announced_height, hash)),

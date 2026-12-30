@@ -4680,6 +4680,7 @@ pub struct NativeNode {
     da_ciphertext_tree: sled::Tree,
     da_proof_tree: sled::Tree,
     poseidon2_v8_tree: sled::Tree,
+    restart: Option<restart::Cache>,
     state: RwLock<NativeState>,
     start_instant: Instant,
     mining: AtomicBool,
@@ -4711,6 +4712,7 @@ pub struct NativeNode {
     mining_sync_gate_open: AtomicBool,
     sync_import_in_flight: AtomicBool,
     network_peer_count: Arc<AtomicUsize>,
+    network_service_failed: AtomicBool,
     network_local_peer_id: Arc<StdRwLock<Option<PeerId>>>,
     network_peer_snapshot: Arc<StdRwLock<Vec<ConnectedPeerSnapshot>>>,
     sync_request_rate_limits: Mutex<BTreeMap<PeerId, NativeSyncRequestRateState>>,
@@ -4765,6 +4767,7 @@ pub struct NativeNode {
     pending_action_group_commit: NativePendingActionGroupCommit,
     pending_proof_admissions_in_flight: Arc<Mutex<BTreeSet<ActionSemanticId48>>>,
     rejected_pending_actions: Mutex<RejectedPendingActionCache>,
+    pending_private_spend_proofs: Arc<launch_v8_verifier::PendingPrivateSpendProofCache>,
     block_body_send_cache: Mutex<NativeBlockBodySendCache>,
     da_encoding_cache: Mutex<NativeDaEncodingCache>,
     da_encoding_build_lock: Mutex<()>,
@@ -4788,6 +4791,8 @@ pub struct NativeNode {
     full_v8_block_replay_invocations: AtomicU64,
     #[cfg(test)]
     startup_v8_scratch_block_replay_invocations: AtomicU64,
+    #[cfg(test)]
+    startup_v8_scratch_path: Mutex<Option<PathBuf>>,
     #[cfg(test)]
     fail_next_canonical_readback: AtomicBool,
     #[cfg(test)]
@@ -4843,6 +4848,7 @@ mod mining_telemetry;
 mod native_proof_binding;
 pub mod network_profile;
 mod node_impl;
+mod restart;
 pub(crate) use node_impl::{
     NativeAsertResolutionDeferred, MAX_NATIVE_ASERT_ANCESTRY_HOPS_PER_CALL,
 };
@@ -4908,8 +4914,8 @@ pub(crate) use node_impl::{
 pub(crate) use nullifier_accumulator::*;
 pub(crate) use pow::*;
 pub(crate) use rpc::*;
-pub use service::run;
 pub(crate) use service::*;
+pub use service::{run, run_with_restart};
 pub(crate) use storage::*;
 pub(crate) use sync_chunks::*;
 pub(crate) use timestamp_admission::*;

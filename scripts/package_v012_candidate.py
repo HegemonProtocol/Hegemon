@@ -41,14 +41,15 @@ PINS_SHA = "2f317e1b9a0c0b0b67654868ca395ef9688ce09ab067f94ee96b222f7589c8b5"
 MARKER = (b"UNPUBLISHED SMZL candidate awaiting approval. Do not distribute or deploy.\n"
           b"Use only the explicit isolated selection in docs/releases/V0.12.md.\n"
           b"Production and publication are not authorized.\n")
-VERSION = "0.12.3"
+VERSION = "0.12.6"
 
 
 def inputs(host):
     data = {name: build.read(ROOT / name) for name in (PINS, NETWORK, NOTES)}
     pins = build.parse(data[PINS])
     require(sha(data[PINS]) == PINS_SHA and pins["proof"] == "SMZL"
-            and pins["version"] == VERSION == build.VERSION and pins["mode"] == "release"
+            and pins["version"] == build.NETWORK_VERSION == "0.12.3"
+            and VERSION == build.VERSION and pins["mode"] == "release"
             and sha(data[NETWORK]) == pins["manifest_sha256"], "wrong release network inputs")
     require(build.parse(data[NETWORK])["profile"] == pins["network"] == "mainnet",
             "unexpected network profile")

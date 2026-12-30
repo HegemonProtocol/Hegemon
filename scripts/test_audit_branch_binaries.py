@@ -28,7 +28,7 @@ class BranchAudit(unittest.TestCase):
             + "No Plonky3 runtime dependency\nApproved primitives found: 5/5\nAUDIT PASSED\n"
         )
         self.denial = (1, b"", b"v0.12 private launch authorization failed: "
-                       b"SMZL release check failed. release control mismatch DESIGN.md\n")
+                       b"SMZL release check failed. release control mismatch .github/workflows/ntime-rolling.yml\n")
         self.strings = audit.profile.PROFILE_MARKER.encode()
         self.scan_code = 0
 
@@ -127,7 +127,8 @@ class BranchAudit(unittest.TestCase):
 
     def test_distribution_must_refuse_exactly(self):
         error = self.denial[2]
-        for result in ((0, b"{}", b""), (0, b"", error), (2, b"", error), (1, b"{}", error),
+        old = error.replace(b".github/workflows/ntime-rolling.yml", b"DESIGN.md")
+        for result in ((1, b"", old), (0, b"{}", b""), (0, b"", error), (2, b"", error), (1, b"{}", error),
                        (1, b"", b"unrelated error\n"), (1, b"", error + b"extra\n")):
             self.denial = result
             with self.subTest(result=result), self.assertRaisesRegex(ValueError, "distribution result"):

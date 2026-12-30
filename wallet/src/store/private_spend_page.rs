@@ -1,4 +1,4 @@
-//! One bounded source page is one durable wallet transaction. Workers only
+//! Process one bounded page in a direct transaction or replay. Workers only
 //! borrow the input blocks and read-only wallet keys during preparation.
 use super::*;
 use crate::poseidon2_v8_sync::launch_sync::{prepare_source_page, PreparedSourceBlock};
@@ -37,6 +37,15 @@ impl WalletStore {
         blocks: &[Poseidon2V8CanonicalBlock],
         token: &SourcePrivateSpendAuthority,
     ) -> Result<Vec<Poseidon2V8SyncDelta>, WalletError> {
+        self.apply_source_page_inner(None, blocks, token)
+    }
+
+    pub(crate) fn apply_source_page_inner(
+        &self,
+        replay: Option<&mut SharedReplay<'_>>,
+        blocks: &[Poseidon2V8CanonicalBlock],
+        token: &SourcePrivateSpendAuthority,
+    ) -> Result<Vec<Poseidon2V8SyncDelta>, WalletError> {
         if blocks.is_empty() || blocks.len() > MAX_NATIVE_PAGE_BLOCKS as usize {
             return Err(WalletError::InvalidArgument(
                 "invalid canonical page length",
@@ -67,7 +76,7 @@ impl WalletStore {
             }
         }
         let launch = Some((context, true));
-        self.with_v8_commit(launch, |state, _| {
+        self.with_v8_commit(launch, replay, |state, _| {
             // Preserve checkpoint eligibility only by extending an already
             // validated prefix through the ordered, verified source path.
             // The marker is never promoted here. with_v8_commit clears it

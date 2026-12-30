@@ -3,9 +3,23 @@ use serde::{Deserialize, Serialize};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
+
+const PERSIST_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+// The decoder checks the frame length only after reading. Bound the read
+// itself and keep one extra byte so an oversized file cannot be truncated
+// to a valid-looking prefix, even if it grows while being read.
+fn read_peer_cache(reader: impl Read) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(wire::MAX_PEER_STORE_LEN as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct PeerRecord {
@@ -44,6 +58,8 @@ impl PeerStoreConfig {
 pub struct PeerStore {
     config: PeerStoreConfig,
     entries: HashMap<SocketAddr, PeerRecord>,
+    dirty: bool,
+    retry_after: Option<Instant>,
 }
 
 impl PeerStore {
@@ -51,6 +67,8 @@ impl PeerStore {
         Self {
             config,
             entries: HashMap::new(),
+            dirty: false,
+            retry_after: None,
         }
     }
 
@@ -86,38 +104,47 @@ impl PeerStore {
             .is_some_and(|age| age <= self.config.ttl)
     }
 
-    pub fn load(&mut self) -> Result<(), NetworkError> {
-        if let Ok(bytes) = fs::read(&self.config.path) {
-            match wire::decode::<Vec<PeerRecord>>(&bytes, wire::MAX_PEER_STORE_LEN) {
-                Ok(records) => {
-                    // Older stores also held unverified announcements. Drop those
-                    // before deduplication and capacity selection so they cannot
-                    // displace successes or re-enter discovery after a restart.
-                    let decoded_count = records.len();
-                    self.entries = records
-                        .into_iter()
-                        .filter(|record| record.last_connected.is_some())
-                        .map(|record| (record.addr, record))
-                        .collect();
-                    self.prune_stale();
-                    self.enforce_max_entries();
-                    if self.entries.len() != decoded_count {
-                        self.persist()?;
-                    }
+    /// Load this advisory reconnect cache. Unreadable or corrupt cache data
+    /// must not prevent discovery from configured seeds.
+    pub fn load(&mut self) {
+        let bytes = match fs::File::open(&self.config.path).and_then(read_peer_cache) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(path = %self.config.path.display(), error = %err, "could not read peer cache; using in-memory contacts");
                 }
-                Err(_) => {
-                    let corrupt_path = self.config.path.with_extension("corrupt");
-                    let _ = fs::rename(&self.config.path, corrupt_path);
-                    self.entries.clear();
+                return;
+            }
+        };
+        match wire::decode::<Vec<PeerRecord>>(&bytes, wire::MAX_PEER_STORE_LEN) {
+            Ok(records) => {
+                // Older stores also held unverified announcements. Drop those
+                // before deduplication and capacity selection so they cannot
+                // displace successes or re-enter discovery after a restart.
+                let decoded_count = records.len();
+                self.entries = records
+                    .into_iter()
+                    .filter(|record| record.last_connected.is_some())
+                    .map(|record| (record.addr, record))
+                    .collect();
+                self.prune_stale();
+                self.enforce_max_entries();
+                if self.entries.len() != decoded_count {
+                    self.mark_dirty();
                 }
             }
+            Err(_) => {
+                let corrupt_path = self.config.path.with_extension("corrupt");
+                if let Err(err) = fs::rename(&self.config.path, corrupt_path) {
+                    tracing::warn!(path = %self.config.path.display(), error = %err, "could not quarantine corrupt peer cache");
+                }
+                self.entries.clear();
+            }
         }
-
-        Ok(())
     }
 
     /// Record an admitted outbound connection to this listening endpoint.
-    pub fn record_connected(&mut self, addr: SocketAddr) -> Result<(), NetworkError> {
+    pub fn record_connected(&mut self, addr: SocketAddr) {
         let now = SystemTime::now();
         let mut changed = self.prune_stale();
 
@@ -145,16 +172,14 @@ impl PeerStore {
 
         let capped = self.enforce_max_entries();
         if changed || capped {
-            self.persist()?;
+            self.mark_dirty();
         }
-
-        Ok(())
     }
 
-    pub fn record_disconnected(&mut self, addr: SocketAddr) -> Result<(), NetworkError> {
+    pub fn record_disconnected(&mut self, addr: SocketAddr) {
         // Only an outbound success can create a persistent record.
         if !self.entries.contains_key(&addr) {
-            return Ok(());
+            return;
         }
         let mut changed = self.prune_stale();
         let now = SystemTime::now();
@@ -165,33 +190,28 @@ impl PeerStore {
             changed = true;
         }
         if changed {
-            self.persist()?;
+            self.mark_dirty();
         }
-        Ok(())
     }
 
-    pub fn remove_addresses(
-        &mut self,
-        addrs: impl IntoIterator<Item = SocketAddr>,
-    ) -> Result<(), NetworkError> {
+    pub fn remove_addresses(&mut self, addrs: impl IntoIterator<Item = SocketAddr>) {
         let mut changed = false;
         for addr in addrs {
             changed |= self.entries.remove(&addr).is_some();
         }
         if changed {
-            self.persist()?;
+            self.mark_dirty();
         }
-        Ok(())
     }
 
     pub fn recent_connected_peers(
         &mut self,
         limit: usize,
         exclude: &HashSet<SocketAddr>,
-    ) -> Result<Vec<SocketAddr>, NetworkError> {
+    ) -> Vec<SocketAddr> {
         let pruned = self.prune_stale();
         if pruned {
-            self.persist()?;
+            self.mark_dirty();
         }
 
         let mut entries: Vec<_> = self
@@ -208,11 +228,11 @@ impl PeerStore {
                 .then_with(|| a.addr.cmp(&b.addr))
         });
 
-        Ok(entries
+        entries
             .into_iter()
             .take(limit)
             .map(|entry| entry.addr)
-            .collect())
+            .collect()
     }
 
     fn prune_stale(&mut self) -> bool {
@@ -246,6 +266,37 @@ impl PeerStore {
         let before = self.entries.len();
         self.entries.retain(|addr, _| allowed.contains(addr));
         before != self.entries.len()
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.retry_pending();
+    }
+
+    /// Best-effort persistence of the latest bounded, in-memory cache. Called
+    /// on mutations and the existing P2P heartbeat so a single failed write
+    /// recovers even without another connection change.
+    pub(crate) fn retry_pending(&mut self) {
+        self.retry_pending_at(Instant::now());
+    }
+
+    fn retry_pending_at(&mut self, now: Instant) {
+        if !self.dirty || self.retry_after.is_some_and(|deadline| now < deadline) {
+            return;
+        }
+        match self.persist() {
+            Ok(()) => {
+                self.dirty = false;
+                self.retry_after = None;
+            }
+            Err(err) => {
+                // Preserve the authenticated contacts, ordering and limits in
+                // memory. Retry the latest snapshot instead of queueing writes.
+                self.retry_after = Some(now + PERSIST_RETRY_INTERVAL);
+                tracing::warn!(path = %self.config.path.display(), error = %err,
+                    "could not persist peer cache; continuing P2P and retrying");
+            }
+        }
     }
 
     fn persist(&self) -> Result<(), NetworkError> {
@@ -389,6 +440,135 @@ mod tests {
     }
 
     #[test]
+    fn peer_cache_bounds_reads_and_quarantines_oversized_files() {
+        let size = wire::MAX_PEER_STORE_LEN;
+        let mut source = io::Cursor::new(vec![0_u8; size + 128]);
+        assert_eq!(read_peer_cache(&mut source).unwrap().len(), size + 1);
+        assert_eq!(source.position(), (size + 1) as u64);
+
+        let dir = temp_path("peer-cache-oversize");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("peers.bin");
+        let config = PeerStoreConfig::with_path(&path);
+        let mut store = PeerStore::new(config.clone());
+        store.record_connected(addr_for_peer_id(1));
+        let file_len = (size + 128) as u64;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(file_len)
+            .unwrap();
+        store.load();
+        assert!(store.addresses().is_empty());
+        assert_eq!(
+            fs::metadata(path.with_extension("corrupt")).unwrap().len(),
+            file_len
+        );
+        store.record_connected(addr_for_peer_id(2));
+        let mut reopened = PeerStore::new(config);
+        reopened.load();
+        assert_eq!(reopened.addresses(), vec![addr_for_peer_id(2)]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn peer_cache_write_failure_keeps_latest_memory_and_retries_after_cooldown() {
+        let dir = temp_path("peer-cache-retry");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("peers.bin");
+        let config = PeerStoreConfig {
+            path: path.clone(),
+            max_entries: 2,
+            ..Default::default()
+        };
+        let mut store = PeerStore::new(config.clone());
+        let first = addr_for_peer_id(10);
+        let second = addr_for_peer_id(11);
+        let unknown = addr_for_peer_id(12);
+        store.record_connected(first);
+        let original = fs::read(&path).unwrap();
+
+        // A directory at the temporary filename makes writes fail on all
+        // platforms, including when tests are run with elevated privileges.
+        let blocked = path.with_extension("tmp");
+        fs::create_dir(&blocked).unwrap();
+        store.record_connected(second);
+        assert!(store.dirty);
+        let retry_at = store.retry_after.expect("failed write scheduled retry");
+        let last_success = store.entries[&second].last_connected;
+        store.record_disconnected(second);
+        store.record_disconnected(unknown);
+        store.remove_addresses([first]);
+        assert_eq!(store.addresses(), vec![second]);
+        assert_eq!(
+            store.recent_connected_peers(2, &HashSet::new()),
+            vec![second]
+        );
+        assert_eq!(store.entries[&second].last_connected, last_success);
+        assert_eq!(store.retry_after, Some(retry_at));
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        fs::remove_dir(&blocked).unwrap();
+        store.retry_pending_at(retry_at - Duration::from_millis(1));
+        assert!(store.dirty, "retry not allowed before cooldown");
+        assert_eq!(fs::read(&path).unwrap(), original);
+        store.retry_pending_at(retry_at);
+        assert!(!store.dirty);
+        assert!(store.retry_after.is_none());
+        let mut reopened = PeerStore::new(config);
+        reopened.load();
+        assert_eq!(reopened.addresses(), vec![second]);
+        assert_eq!(reopened.entries[&second].last_connected, last_success);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn peer_cache_failed_startup_rewrite_still_filters_old_entries() {
+        let dir = temp_path("peer-cache-startup-rewrite");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("peers.bin");
+        let config = PeerStoreConfig::with_path(&path);
+        let success = addr_for_peer_id(21);
+        let unverified = addr_for_peer_id(22);
+        let now = SystemTime::now();
+        let records = vec![
+            PeerRecord {
+                addr: success,
+                last_updated: now,
+                last_connected: Some(now),
+            },
+            PeerRecord {
+                addr: unverified,
+                last_updated: now,
+                last_connected: None,
+            },
+        ];
+        let original = wire::encode(&records, wire::MAX_PEER_STORE_LEN).unwrap();
+        fs::write(&path, &original).unwrap();
+        let blocked = path.with_extension("tmp");
+        fs::create_dir(&blocked).unwrap();
+
+        let mut store = PeerStore::new(config.clone());
+        store.load();
+        assert_eq!(store.addresses(), vec![success]);
+        assert_eq!(
+            store.recent_connected_peers(10, &HashSet::new()),
+            vec![success]
+        );
+        assert!(store.dirty);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        fs::remove_dir(&blocked).unwrap();
+        store.retry_pending_at(store.retry_after.unwrap());
+        assert!(!store.dirty);
+        let persisted: Vec<PeerRecord> =
+            wire::decode(&fs::read(&path).unwrap(), wire::MAX_PEER_STORE_LEN).unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].addr, success);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn persists_and_prunes_by_ttl() {
         let path = temp_path("peer_store");
         let mut store = PeerStore::new(PeerStoreConfig {
@@ -400,8 +580,8 @@ mod tests {
         let active: SocketAddr = "127.0.0.1:9001".parse().unwrap();
         let stale: SocketAddr = "127.0.0.1:9002".parse().unwrap();
 
-        store.record_connected(active).unwrap();
-        store.record_connected(stale).unwrap();
+        store.record_connected(active);
+        store.record_connected(stale);
 
         // Force the stale entry to age out on reload.
         let now = SystemTime::now();
@@ -420,7 +600,7 @@ mod tests {
             ttl: Duration::from_secs(1),
             max_entries: 16,
         });
-        reloaded.load().unwrap();
+        reloaded.load();
 
         assert!(reloaded.entries.contains_key(&active));
         assert!(!reloaded.entries.contains_key(&stale));
@@ -551,7 +731,7 @@ mod tests {
         }
 
         let exclude: HashSet<_> = [addrs[1]].into_iter().collect();
-        let recent = store.recent_connected_peers(5, &exclude).unwrap();
+        let recent = store.recent_connected_peers(5, &exclude);
 
         // Should skip excluded, take most recent first, and cap at 5 entries.
         assert_eq!(recent.len(), 5);
@@ -583,8 +763,8 @@ mod tests {
             },
         );
 
-        store.record_disconnected(connected).unwrap();
-        store.record_disconnected(failed).unwrap();
+        store.record_disconnected(connected);
+        store.record_disconnected(failed);
 
         assert_eq!(
             store.entries[&connected].last_connected,
@@ -593,7 +773,7 @@ mod tests {
         );
         assert!(!store.entries.contains_key(&failed));
         assert_eq!(
-            store.recent_connected_peers(10, &HashSet::new()).unwrap(),
+            store.recent_connected_peers(10, &HashSet::new()),
             vec![connected],
             "never-connected endpoints stay out of persistent reconnect targets"
         );
@@ -643,13 +823,13 @@ mod tests {
             ttl: Duration::from_secs(60),
             max_entries: 1,
         });
-        store.record_disconnected(addr_for_peer_id(1)).unwrap();
+        store.record_disconnected(addr_for_peer_id(1));
         assert!(!path.exists());
         let verified = addr_for_peer_id(2);
-        store.record_connected(verified).unwrap();
+        store.record_connected(verified);
         let bytes = fs::read(&path).unwrap();
         for id in 3..=40 {
-            store.record_disconnected(addr_for_peer_id(id)).unwrap();
+            store.record_disconnected(addr_for_peer_id(id));
         }
         assert_eq!(store.addresses(), [verified]);
         assert_eq!(fs::read(&path).unwrap(), bytes);
@@ -665,7 +845,7 @@ mod tests {
         });
         for i in 0..5 {
             let addr: SocketAddr = format!("127.0.0.1:94{:02}", i).parse().unwrap();
-            store.record_connected(addr).unwrap();
+            store.record_connected(addr);
         }
         assert_eq!(store.entries.len(), 2);
 
@@ -674,7 +854,7 @@ mod tests {
             ttl: Duration::from_secs(60),
             max_entries: 2,
         });
-        reloaded.load().unwrap();
+        reloaded.load();
         assert_eq!(reloaded.entries.len(), 2);
     }
 
@@ -703,7 +883,7 @@ mod tests {
             ttl: Duration::from_secs(60),
             max_entries: 2,
         });
-        store.load().unwrap();
+        store.load();
         assert_eq!(store.entries.len(), 2);
 
         let persisted = fs::read(path).unwrap();
@@ -754,14 +934,14 @@ mod tests {
         .unwrap();
 
         let mut store = PeerStore::new(config.clone());
-        store.load().unwrap();
+        store.load();
         assert_eq!(store.addresses(), [newer, older]);
         let cleaned: Vec<PeerRecord> =
             wire::decode(&fs::read(&path).unwrap(), wire::MAX_PEER_STORE_LEN).unwrap();
         assert_eq!(cleaned.len(), 2);
         assert!(cleaned.contains(&records[0]) && cleaned.contains(&records[1]));
         let mut restarted = PeerStore::new(config);
-        restarted.load().unwrap();
+        restarted.load();
         assert_eq!(restarted.addresses(), [newer, older]);
     }
 }

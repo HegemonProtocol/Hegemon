@@ -55,18 +55,25 @@ jobs:
           fetch-depth: 0
       - name: Check v0.12 source and replay frozen v0.11.5 proof and source checks
         run: |
-          python3 -I -B scripts/check_v012_release.py source
-          python3 -I -B scripts/check_v012_ntime_source.py
-          python3 -I -B scripts/test_check_v012_ntime_source.py
-          python3 -I -B scripts/test_check_v012_ntime_candidate.py
-          python3 -I -B scripts/check_v012_ntime_inventory.py
-          python3 -I -B scripts/test_check_v012_ntime_inventory.py
+          mode="$(python3 -I -B scripts/branch_ci.py ntime-route)"
+          if [ "$mode" = branch ]; then
+            python3 -I -B scripts/branch_ci.py ntime-source
+          else
+            python3 -I -B scripts/check_v012_release.py source
+            python3 -I -B scripts/check_v012_ntime_source.py
+            python3 -I -B scripts/test_check_v012_ntime_source.py
+            python3 -I -B scripts/test_check_v012_ntime_candidate.py
+            python3 -I -B scripts/check_v012_ntime_inventory.py
+            python3 -I -B scripts/test_check_v012_ntime_inventory.py
+          fi
           python3 -I -B scripts/test_v012_authorization.py
           python3 -I -B scripts/test_v012_crypto_profile.py
           python3 -I -B scripts/test_v012_maintenance.py
           python3 -I -B scripts/test_v012_isolated.py
           python3 -I -B scripts/test_v012_reward.py
-          python3 -I -B scripts/check_v012_release.py maintenance-review-inputs
+          if [ "$mode" != branch ]; then
+            python3 -I -B scripts/check_v012_release.py maintenance-review-inputs
+          fi
           python3 -I -B scripts/check_v012_ntime_history.py \
             scripts/test_check_ntime_rolling_source.py scripts/check_ntime_rolling_source.py \
             scripts/test_check_ntime_rolling_candidate.py
@@ -111,10 +118,15 @@ jobs:
       - name: Check strict source formatting without release-artifact authority
         run: |
           python3 -I -B scripts/test_check_ntime_candidate_formatting.py
-          python3 -I -B scripts/test_check_qualified_formatting.py
-          python3 -I -B scripts/check_ntime_candidate_formatting.py --manifest workspace
-          python3 -I -B scripts/check_ntime_candidate_formatting.py --manifest htlc
-          python3 -I -B scripts/check_ntime_candidate_formatting.py --manifest proof-backend
+          mode="$(python3 -I -B scripts/branch_ci.py ntime-route)"
+          if [ "$mode" = branch ]; then
+            python3 -I -B scripts/branch_ci.py ntime-format
+          else
+            python3 -I -B scripts/test_check_qualified_formatting.py
+            python3 -I -B scripts/check_ntime_candidate_formatting.py --manifest workspace
+            python3 -I -B scripts/check_ntime_candidate_formatting.py --manifest htlc
+            python3 -I -B scripts/check_ntime_candidate_formatting.py --manifest proof-backend
+          fi
       - name: Check historical and new consensus profiles
         run: |
           cargo test --locked -p consensus-light-client

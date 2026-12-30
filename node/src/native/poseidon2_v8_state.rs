@@ -901,14 +901,20 @@ impl Poseidon2V8NativeLeafProfile {
                 };
                 let asset = if asset > admin { asset } else { admin };
                 let legacy = if native > asset { native } else { asset };
-                let recovery_spend = transaction_circuit::asset_recovery_wire_v1::MAX_SPEND_ACTION_BYTES;
-                let recovery_admin = transaction_circuit::asset_recovery_wire_v1::MAX_ADMIN_ACTION_BYTES;
+                let recovery_spend =
+                    transaction_circuit::asset_recovery_wire_v1::MAX_SPEND_ACTION_BYTES;
+                let recovery_admin =
+                    transaction_circuit::asset_recovery_wire_v1::MAX_ADMIN_ACTION_BYTES;
                 let recovery = if recovery_spend > recovery_admin {
                     recovery_spend
                 } else {
                     recovery_admin
                 };
-                if legacy > recovery { legacy } else { recovery }
+                if legacy > recovery {
+                    legacy
+                } else {
+                    recovery
+                }
             }
         }
     }
@@ -1119,6 +1125,31 @@ pub(crate) struct Poseidon2V8CanonicalPlan {
 }
 
 impl Poseidon2V8CanonicalPlan {
+    /// Mirror only the exact typed rows of a verified straight extension.
+    /// Reorganizations deliberately require an independent replay next open.
+    pub(super) fn visit_restart_append(&self, mut row: impl FnMut(&[u8], &[u8])) -> bool {
+        if !self.detached_rows.is_empty() || self.attached_rows.is_empty() {
+            return false;
+        }
+        for entry in &self.attached_rows {
+            if let Some(bytes) = &entry.asset_snapshot {
+                row(&asset_record_key(entry.block_hash), bytes);
+            }
+            row(&entry.record_key, &entry.record);
+            row(&entry.height_key, &entry.block_hash);
+            for nullifier in &entry.nullifiers {
+                row(&nullifier_key(*nullifier), &entry.block_hash);
+            }
+        }
+        if let Some(bytes) = &self.final_asset_bytes {
+            row(ASSET_TIP_KEY, bytes);
+        }
+        row(TIP_KEY, &self.final_tip_bytes);
+        row(NOTE_TIP_KEY, &self.final_note_bytes);
+        row(PROOF_LIFETIME_TIP_KEY, &self.final_proof_lifetime_bytes);
+        true
+    }
+
     pub(crate) const fn attach_parent(&self) -> Poseidon2V8Checkpoint {
         self.attach_parent
     }
@@ -1156,7 +1187,11 @@ struct Poseidon2V8BlockRecord {
 
 impl Poseidon2V8BlockRecord {
     fn encode(&self) -> Result<Vec<u8>, Poseidon2V8StateError> {
-        validate_record_proof_lifetime(self.before_proof_lifetime, self.after_proof_lifetime, self.leaf_count)?;
+        validate_record_proof_lifetime(
+            self.before_proof_lifetime,
+            self.after_proof_lifetime,
+            self.leaf_count,
+        )?;
         let note_state = self.after_note_state.encode()?;
         let note_len = u32::try_from(note_state.len())
             .map_err(|_| Poseidon2V8StateError::CorruptRecordBounds)?;
@@ -1523,38 +1558,54 @@ impl Poseidon2V8StateStore {
     /// Resolve a retained reference only through digest-checked canonical ancestry.
     /// Caller must keep/recheck the selected canonical tip for a coherent RPC view.
     pub(crate) fn asset_reference_snapshot(
-        &self, hash: [u8; 32],
+        &self,
+        hash: [u8; 32],
     ) -> Result<(Poseidon2V8Checkpoint, Poseidon2V8NoteRoot, Vec<u8>), Poseidon2V8StateError> {
         let mut cursor = self.tip()?;
         for _ in 0..=super::launch_reference::LAUNCH_REFERENCE_WINDOW {
             if cursor.block_hash == hash {
-                let assets = self.asset_state_at_checkpoint(cursor)?
-                    .ok_or_else(|| Poseidon2V8StateError::ProofRejected("asset reference snapshot missing".into()))?;
+                let assets = self.asset_state_at_checkpoint(cursor)?.ok_or_else(|| {
+                    Poseidon2V8StateError::ProofRejected("asset reference snapshot missing".into())
+                })?;
                 if cursor.height != 0 {
                     let record = self.load_record(cursor.block_hash)?;
-                    if record.after != cursor || record.after_asset_state.as_deref() != Some(assets.as_slice()) {
+                    if record.after != cursor
+                        || record.after_asset_state.as_deref() != Some(assets.as_slice())
+                    {
                         return Err(Poseidon2V8StateError::CorruptRecordLink);
                     }
                 }
                 let note = self.note_state_at_checkpoint(cursor)?.root();
                 return Ok((cursor, note, assets));
             }
-            if cursor.height == 0 { break; }
+            if cursor.height == 0 {
+                break;
+            }
             let record = self.load_record(cursor.block_hash)?;
-            if record.after != cursor { return Err(Poseidon2V8StateError::CorruptRecordLink); }
+            if record.after != cursor {
+                return Err(Poseidon2V8StateError::CorruptRecordLink);
+            }
             cursor = record.before;
         }
-        Err(Poseidon2V8StateError::ProofRejected("asset reference is orphaned or outside the finite window".into()))
+        Err(Poseidon2V8StateError::ProofRejected(
+            "asset reference is orphaned or outside the finite window".into(),
+        ))
     }
 
     pub(crate) fn canonical_launch_references(
-        &self, context: LaunchReferenceContext,
+        &self,
+        context: LaunchReferenceContext,
     ) -> Result<CanonicalLaunchReferences, Poseidon2V8StateError> {
         let tip = self.tip()?;
         let note = self.note_tip()?;
         let rows = self.collect_launch_checkpoints(context, tip, &note)?;
-        CanonicalLaunchReferences::from_validated_chain(context, tip.block_hash, tip.height, rows.into())
-            .map_err(Poseidon2V8StateError::ProofRejected)
+        CanonicalLaunchReferences::from_validated_chain(
+            context,
+            tip.block_hash,
+            tip.height,
+            rows.into(),
+        )
+        .map_err(Poseidon2V8StateError::ProofRejected)
     }
 
     pub(crate) fn proof_lifetime_count(
@@ -1589,7 +1640,8 @@ impl Poseidon2V8StateStore {
         if detached.contains(&nullifier) {
             return Ok(false);
         }
-        self.is_nullifier_spent(nullifier).map_err(|error| error.to_string())
+        self.is_nullifier_spent(nullifier)
+            .map_err(|error| error.to_string())
     }
 
     /// Compare every canonical V8 row byte-for-byte. Startup uses this only
@@ -2086,17 +2138,25 @@ impl Poseidon2V8StateStore {
                         ));
                     }
                 }
-                let expected = if transaction_circuit::asset_recovery_wire_v1::decode_spend_ref(leaf).is_ok() {
+                let expected = if transaction_circuit::asset_recovery_wire_v1::decode_spend_ref(
+                    leaf,
+                )
+                .is_ok()
+                {
                     transaction_circuit::asset_recovery_wire_v1::PROOF_UNITS
-                } else { 1 };
-                let observed = verifier.exact_leaf_proof_units(leaf)
+                } else {
+                    1
+                };
+                let observed = verifier
+                    .exact_leaf_proof_units(leaf)
                     .map_err(Poseidon2V8StateError::ProofRejected)?;
                 if observed != expected {
                     return Err(Poseidon2V8StateError::ProofRejected(
                         "proof-unit cost differs from exact native leaf grammar".into(),
                     ));
                 }
-                proof_units = proof_units.checked_add(observed)
+                proof_units = proof_units
+                    .checked_add(observed)
                     .ok_or(Poseidon2V8StateError::TooManyLeaves)?;
             }
             validate_block_proof_authority_action_count(
@@ -2121,8 +2181,10 @@ impl Poseidon2V8StateStore {
                 let actions = proof_units
                     .checked_add(usize::from(block.trailing_coinbase_commitment.is_some()))
                     .ok_or(Poseidon2V8StateError::TooManyLeaves)?;
-                if actions > action_limit || verifier.launch_proof_lifetime_limit()
-                    .is_some_and(|limit| next_proof_lifetime.get() > limit)
+                if actions > action_limit
+                    || verifier
+                        .launch_proof_lifetime_limit()
+                        .is_some_and(|limit| next_proof_lifetime.get() > limit)
                 {
                     return Err(Poseidon2V8StateError::ProofRejected(
                         "launch source action/lifetime budget exceeded".into(),
@@ -2233,11 +2295,13 @@ impl Poseidon2V8StateStore {
                                 "asset leaf on a network without asset genesis".into(),
                             )
                         })?;
-                        let next_position = u32::try_from(note_state.leaf_count()).map_err(|_| {
-                            Poseidon2V8StateError::ProofRejected(
-                                "asset append cursor exceeds the depth-32 position domain".into(),
-                            )
-                        })?;
+                        let next_position =
+                            u32::try_from(note_state.leaf_count()).map_err(|_| {
+                                Poseidon2V8StateError::ProofRejected(
+                                    "asset append cursor exceeds the depth-32 position domain"
+                                        .into(),
+                                )
+                            })?;
                         let mut is_spent = |limbs| {
                             self.is_nullifier_spent_for_replay(
                                 limbs,
@@ -2281,26 +2345,42 @@ impl Poseidon2V8StateStore {
                         }
                         if public.before_root != current_root
                             || public.after_root != current_root
-                            || public.stablecoin_effect != Poseidon2V8StablecoinEffect::DisabledNoWrite
+                            || public.stablecoin_effect
+                                != Poseidon2V8StablecoinEffect::DisabledNoWrite
                         {
-                            return Err(Poseidon2V8StateError::ProofRejected("asset transition changes native static state".into()));
+                            return Err(Poseidon2V8StateError::ProofRejected(
+                                "asset transition changes native static state".into(),
+                            ));
                         }
                         if launch_context.is_some() {
-                            let checked = public.checked_launch_reference.ok_or_else(||
-                                Poseidon2V8StateError::ProofRejected("asset proof lacks authenticated reference receipt".into()))?;
-                            let expected_route = if is_spend { LaunchReferenceRoute::AssetSpend } else { LaunchReferenceRoute::AssetAdmin };
+                            let checked = public.checked_launch_reference.ok_or_else(|| {
+                                Poseidon2V8StateError::ProofRejected(
+                                    "asset proof lacks authenticated reference receipt".into(),
+                                )
+                            })?;
+                            let expected_route = if is_spend {
+                                LaunchReferenceRoute::AssetSpend
+                            } else {
+                                LaunchReferenceRoute::AssetAdmin
+                            };
                             if checked.route() != expected_route
-                                || checked.asset_registry_root() != asset_registry_root(Some(current))?
+                                || checked.asset_registry_root()
+                                    != asset_registry_root(Some(current))?
                                 || checked.asset_registry_root().is_none()
                             {
-                                return Err(Poseidon2V8StateError::ProofRejected("asset receipt differs from CURRENT registry or action role".into()));
+                                return Err(Poseidon2V8StateError::ProofRejected(
+                                    "asset receipt differs from CURRENT registry or action role"
+                                        .into(),
+                                ));
                             }
                         } else if public.parent_height != context.parent_height
                             || public.note_anchor != inclusion_parent_note_root
                             || public.checked_launch_reference.is_some()
                             || public.application_parent_hint.is_some()
                         {
-                            return Err(Poseidon2V8StateError::ProofRejected("historical asset fixture context mismatch".into()));
+                            return Err(Poseidon2V8StateError::ProofRejected(
+                                "historical asset fixture context mismatch".into(),
+                            ));
                         }
                         asset_state = Some(next);
                         public
@@ -2339,7 +2419,8 @@ impl Poseidon2V8StateStore {
                         if canonical.hash() != checked.reference_hash()
                             || canonical.note_anchor() != checked.note_anchor()
                             || canonical.static_stable_root() != checked.static_stable_root()
-                            || (is_asset && canonical.asset_registry_root() != checked.asset_registry_root())
+                            || (is_asset
+                                && canonical.asset_registry_root() != checked.asset_registry_root())
                             || (!is_asset && checked.asset_registry_root().is_some())
                             || checked.application_parent_height() != context.parent_height
                             || checked.application_parent_hash() != context.parent_hash
@@ -2507,7 +2588,8 @@ impl Poseidon2V8StateStore {
                     )
                     .map_err(Poseidon2V8StateError::ProofRejected)?
                     .with_asset_registry_root(asset_registry_root(
-                        self.asset_state_at_checkpoint(cursor)?.as_deref())?),
+                        self.asset_state_at_checkpoint(cursor)?.as_deref(),
+                    )?),
                 );
             } else {
                 let record = self.load_record(cursor.block_hash)?;
@@ -2529,8 +2611,7 @@ impl Poseidon2V8StateStore {
                         cursor.root,
                     )
                     .map_err(Poseidon2V8StateError::ProofRejected)?
-                    .with_asset_registry_root(asset_registry_root(
-                        persisted_assets.as_deref())?),
+                    .with_asset_registry_root(asset_registry_root(persisted_assets.as_deref())?),
                 );
                 cursor = record.before;
             }
@@ -2752,34 +2833,37 @@ fn validate_leaf_batch_for_profile(
         // this framing check does not grant proof acceptance. The final min
         // below preserves each ordinary route's cap despite the larger recovery
         // envelope, and the complete batch still shares the 64 MiB budget.
-        let launch_cap =
-            if transaction_circuit::asset_recovery_wire_v1::decode_spend_ref(leaf).is_ok() {
-                Some(transaction_circuit::asset_recovery_wire_v1::MAX_SPEND_ACTION_BYTES)
-            } else if transaction_circuit::asset_recovery_wire_v1::decode_admin_ref(leaf).is_ok() {
-                Some(transaction_circuit::asset_recovery_wire_v1::MAX_ADMIN_ACTION_BYTES)
-            } else if transaction_circuit::asset_spend_v1_wire::decode_native_asset_spend_action_v1(leaf)
-                .is_ok()
-            {
-                Some(transaction_circuit::asset_spend_v1_wire::NATIVE_ASSET_SPEND_MAX_ACTION_BYTES_V1)
-            } else if transaction_circuit::asset_spend_v1_wire::decode_native_asset_admin_action_v1(
-                leaf,
-            )
+        let launch_cap = if transaction_circuit::asset_recovery_wire_v1::decode_spend_ref(leaf)
             .is_ok()
-            {
-                Some(transaction_circuit::asset_spend_v1_wire::NATIVE_ASSET_ADMIN_MAX_ACTION_BYTES_V1)
-            } else if protocol_shielded_pool::rp06_transport::preflight_rp06_native_leaf_exact(leaf)
-                .is_ok()
-            {
-                Some(protocol_shielded_pool::rp06_transport::RP06_CANDIDATE_MAX_NATIVE_LEAF_BYTES)
-            } else if super::native_proof_binding::preflight_private_spend_args(leaf).is_ok() {
-                Some(protocol_shielded_pool::private_spend_transport::MAX_CARRIER_BYTES)
-            } else if transaction_circuit::smallwood_htlc_transport::decode_candidate_exact(leaf)
-                .is_ok()
-            {
-                Some(transaction_circuit::smallwood_htlc_transport::MAX_CANDIDATE_CARRIER_BYTES)
-            } else {
-                None
-            };
+        {
+            Some(transaction_circuit::asset_recovery_wire_v1::MAX_SPEND_ACTION_BYTES)
+        } else if transaction_circuit::asset_recovery_wire_v1::decode_admin_ref(leaf).is_ok() {
+            Some(transaction_circuit::asset_recovery_wire_v1::MAX_ADMIN_ACTION_BYTES)
+        } else if transaction_circuit::asset_spend_v1_wire::decode_native_asset_spend_action_v1(
+            leaf,
+        )
+        .is_ok()
+        {
+            Some(transaction_circuit::asset_spend_v1_wire::NATIVE_ASSET_SPEND_MAX_ACTION_BYTES_V1)
+        } else if transaction_circuit::asset_spend_v1_wire::decode_native_asset_admin_action_v1(
+            leaf,
+        )
+        .is_ok()
+        {
+            Some(transaction_circuit::asset_spend_v1_wire::NATIVE_ASSET_ADMIN_MAX_ACTION_BYTES_V1)
+        } else if protocol_shielded_pool::rp06_transport::preflight_rp06_native_leaf_exact(leaf)
+            .is_ok()
+        {
+            Some(protocol_shielded_pool::rp06_transport::RP06_CANDIDATE_MAX_NATIVE_LEAF_BYTES)
+        } else if super::native_proof_binding::preflight_private_spend_args(leaf).is_ok() {
+            Some(protocol_shielded_pool::private_spend_transport::MAX_CARRIER_BYTES)
+        } else if transaction_circuit::smallwood_htlc_transport::decode_candidate_exact(leaf)
+            .is_ok()
+        {
+            Some(transaction_circuit::smallwood_htlc_transport::MAX_CANDIDATE_CARRIER_BYTES)
+        } else {
+            None
+        };
         let framing_profile = if launch_cap.is_some() {
             Poseidon2V8NativeLeafProfile::LaunchMixed
         } else if preflight_poseidon2_production_smza_native_leaf_exact(leaf).is_ok() {
@@ -2826,7 +2910,9 @@ fn validate_record_proof_lifetime(
     after: SmallwoodV8ProofLifetimeCount,
     leaf_count: u32,
 ) -> Result<(), Poseidon2V8StateError> {
-    let units = after.get().checked_sub(before.get())
+    let units = after
+        .get()
+        .checked_sub(before.get())
         .ok_or(Poseidon2V8StateError::CorruptProofLifetimeLink)?;
     let leaves = u64::from(leaf_count);
     let recovery_extra = (transaction_circuit::asset_recovery_wire_v1::PROOF_UNITS - 1) as u64;
@@ -2835,8 +2921,10 @@ fn validate_record_proof_lifetime(
     }
     // Records preserve exact u64 audit deltas; source-specific lifetime policy
     // belongs to verified planning, which also runs during startup replay.
-    if before.checked_accept_audit_block(usize::try_from(units)
-        .map_err(|_| Poseidon2V8StateError::CorruptRecordBounds)?)? != after {
+    if before.checked_accept_audit_block(
+        usize::try_from(units).map_err(|_| Poseidon2V8StateError::CorruptRecordBounds)?,
+    )? != after
+    {
         return Err(Poseidon2V8StateError::CorruptProofLifetimeLink);
     }
     Ok(())
@@ -3014,13 +3102,19 @@ fn map_transaction(
     }
 }
 
-fn asset_registry_root(bytes: Option<&[u8]>) -> Result<Option<CanonicalAssetRegistryRoot>, Poseidon2V8StateError> {
-    bytes.map(|bytes| {
-        let state = super::asset_state::AssetRegistryStateV1::decode_exact(bytes)
-            .map_err(|error| Poseidon2V8StateError::ProofRejected(error.to_string()))?;
-        CanonicalAssetRegistryRoot::new(state.registry().root().map(|word| word.as_canonical_u64()))
+fn asset_registry_root(
+    bytes: Option<&[u8]>,
+) -> Result<Option<CanonicalAssetRegistryRoot>, Poseidon2V8StateError> {
+    bytes
+        .map(|bytes| {
+            let state = super::asset_state::AssetRegistryStateV1::decode_exact(bytes)
+                .map_err(|error| Poseidon2V8StateError::ProofRejected(error.to_string()))?;
+            CanonicalAssetRegistryRoot::new(
+                state.registry().root().map(|word| word.as_canonical_u64()),
+            )
             .map_err(Poseidon2V8StateError::ProofRejected)
-    }).transpose()
+        })
+        .transpose()
 }
 
 fn validate_asset_snapshot(
@@ -3199,17 +3293,34 @@ mod tests {
         };
         assert!(MAX_SPEND_ACTION_BYTES > MAX_ADMIN_ACTION_BYTES);
         assert!(MAX_SPEND_ACTION_BYTES < MAX_NATIVE_BLOCK_ACTION_BYTES);
-        assert!(Poseidon2V8NativeLeafProfile::LaunchMixed.max_native_leaf_bytes()
-            >= MAX_SPEND_ACTION_BYTES);
-        assert_eq!(Poseidon2V8NativeLeafProfile::Smz9.max_native_leaf_bytes(), 131_072);
-        assert_eq!(Poseidon2V8NativeLeafProfile::Smza.max_native_leaf_bytes(), 169_511);
+        assert!(
+            Poseidon2V8NativeLeafProfile::LaunchMixed.max_native_leaf_bytes()
+                >= MAX_SPEND_ACTION_BYTES
+        );
+        assert_eq!(
+            Poseidon2V8NativeLeafProfile::Smz9.max_native_leaf_bytes(),
+            131_072
+        );
+        assert_eq!(
+            Poseidon2V8NativeLeafProfile::Smza.max_native_leaf_bytes(),
+            169_511
+        );
         let mut malformed = vec![0; MAX_SPEND_ACTION_BYTES];
         malformed[..8].copy_from_slice(&MAGIC);
-        assert!(matches!(validate_leaf_batch(&[&malformed]),
-            Err(Poseidon2V8StateError::LeafTooLarge { maximum: 131_072, .. })));
-        assert!(matches!(validate_leaf_batch_for_profile(
-            &[&malformed], Some(Poseidon2V8NativeLeafProfile::LaunchMixed)),
-            Err(Poseidon2V8StateError::ProofRejected(_))));
+        assert!(matches!(
+            validate_leaf_batch(&[&malformed]),
+            Err(Poseidon2V8StateError::LeafTooLarge {
+                maximum: 131_072,
+                ..
+            })
+        ));
+        assert!(matches!(
+            validate_leaf_batch_for_profile(
+                &[&malformed],
+                Some(Poseidon2V8NativeLeafProfile::LaunchMixed)
+            ),
+            Err(Poseidon2V8StateError::ProofRejected(_))
+        ));
     }
 
     use super::*;
@@ -3278,11 +3389,17 @@ mod tests {
             if leaf != b"fixture-native-before-asset" {
                 return Err("fixture native leaf rejected".into());
             }
-            Ok(Poseidon2V8PublicTransition::new_with_shielded_state_and_stablecoin_effect(
-                block.parent_height(), self.static_root, self.static_root,
-                Poseidon2V8StablecoinEffect::DisabledNoWrite, self.anchor,
-                [Some(nullifier(301)), None], [Some(commitment(311)), None],
-            ))
+            Ok(
+                Poseidon2V8PublicTransition::new_with_shielded_state_and_stablecoin_effect(
+                    block.parent_height(),
+                    self.static_root,
+                    self.static_root,
+                    Poseidon2V8StablecoinEffect::DisabledNoWrite,
+                    self.anchor,
+                    [Some(nullifier(301)), None],
+                    [Some(commitment(311)), None],
+                ),
+            )
         }
         fn verify_exact_asset_leaf(
             &mut self,
@@ -3294,7 +3411,8 @@ mod tests {
             next_position: u32,
             is_spent: &mut dyn FnMut([u64; 7]) -> Result<bool, String>,
         ) -> Result<(Poseidon2V8PublicTransition, Vec<u8>), String> {
-            self.observed_asset_inputs.push((next_position, is_spent(nullifier(301).limbs())?));
+            self.observed_asset_inputs
+                .push((next_position, is_spent(nullifier(301).limbs())?));
             Ok((
                 Poseidon2V8PublicTransition::new_with_asset_shielded_state(
                     block.parent_height(),
@@ -3418,18 +3536,29 @@ mod tests {
         let spent = nullifier(91);
         let unrelated = nullifier(201);
         let empty = BTreeSet::new();
-        assert!(!store.is_nullifier_spent_for_replay(spent.limbs(), &empty, &empty).unwrap());
+        assert!(!store
+            .is_nullifier_spent_for_replay(spent.limbs(), &empty, &empty)
+            .unwrap());
         let leaves: [&[u8]; 1] = [b"fixture-asset"];
         let block = Poseidon2V8UnverifiedBlock::new(context(genesis, 62), &leaves).unwrap();
         let tip = store.apply_verified_block(block, &mut verifier).unwrap();
-        assert!(store.is_nullifier_spent_for_replay(spent.limbs(), &empty, &empty).unwrap());
+        assert!(store
+            .is_nullifier_spent_for_replay(spent.limbs(), &empty, &empty)
+            .unwrap());
         let detached = BTreeSet::from([spent]);
-        assert!(!store.is_nullifier_spent_for_replay(spent.limbs(), &detached, &empty).unwrap());
+        assert!(!store
+            .is_nullifier_spent_for_replay(spent.limbs(), &detached, &empty)
+            .unwrap());
         let staged = BTreeSet::from([spent, unrelated]);
-        assert!(store.is_nullifier_spent_for_replay(spent.limbs(), &detached, &staged).unwrap());
-        assert!(store.is_nullifier_spent_for_replay(unrelated.limbs(), &empty, &staged).unwrap());
-        assert!(store.is_nullifier_spent_for_replay(
-            [POSEIDON2_V8_GOLDILOCKS_MODULUS; 7], &empty, &empty).is_err());
+        assert!(store
+            .is_nullifier_spent_for_replay(spent.limbs(), &detached, &staged)
+            .unwrap());
+        assert!(store
+            .is_nullifier_spent_for_replay(unrelated.limbs(), &empty, &staged)
+            .unwrap());
+        assert!(store
+            .is_nullifier_spent_for_replay([POSEIDON2_V8_GOLDILOCKS_MODULUS; 7], &empty, &empty)
+            .is_err());
         // The callback is read-only; a rejected plan cannot release persisted NFs.
         assert_eq!(store.tip().unwrap(), tip);
         assert!(store.is_nullifier_spent(spent).unwrap());
@@ -3441,29 +3570,75 @@ mod tests {
         let mut checkpoints = vec![genesis];
         for height in 1..=14 {
             let parent = *checkpoints.last().unwrap();
-            let block = Poseidon2V8UnverifiedBlock::new(context(parent, 100 + height), &[]).unwrap();
+            let block =
+                Poseidon2V8UnverifiedBlock::new(context(parent, 100 + height), &[]).unwrap();
             checkpoints.push(store.apply_verified_block(block, &mut verifier).unwrap());
         }
-        let (reference, note, bytes) = store.asset_reference_snapshot(checkpoints[2].block_hash()).unwrap();
+        let (reference, note, bytes) = store
+            .asset_reference_snapshot(checkpoints[2].block_hash())
+            .unwrap();
         assert_eq!(reference, checkpoints[2]);
         assert_eq!(note, empty_note_genesis_root());
-        assert_eq!(super::super::asset_state::AssetRegistryStateV1::decode_exact(&bytes).unwrap().registry().context().parent_height, 2);
-        assert!(store.asset_reference_snapshot(checkpoints[1].block_hash()).is_err());
+        assert_eq!(
+            super::super::asset_state::AssetRegistryStateV1::decode_exact(&bytes)
+                .unwrap()
+                .registry()
+                .context()
+                .parent_height,
+            2
+        );
+        assert!(store
+            .asset_reference_snapshot(checkpoints[1].block_hash())
+            .is_err());
         assert!(store.asset_reference_snapshot(hash(200)).is_err());
         store.disconnect_tip(checkpoints[14].block_hash()).unwrap();
-        assert!(store.asset_reference_snapshot(checkpoints[14].block_hash()).is_err());
-        assert_eq!(store.asset_reference_snapshot(checkpoints[1].block_hash()).unwrap().0, checkpoints[1]);
+        assert!(store
+            .asset_reference_snapshot(checkpoints[14].block_hash())
+            .is_err());
+        assert_eq!(
+            store
+                .asset_reference_snapshot(checkpoints[1].block_hash())
+                .unwrap()
+                .0,
+            checkpoints[1]
+        );
         // A structurally valid row from a different chain is never a
         // reference for this source-owned canonical genesis.
         let selected = checkpoints[2];
-        let original = store.tree.get(asset_record_key(selected.block_hash())).unwrap().unwrap();
-        let forged = super::super::asset_state::AssetRegistryStateV1::from_genesis_rows(hash(201), &[]).unwrap();
+        let original = store
+            .tree
+            .get(asset_record_key(selected.block_hash()))
+            .unwrap()
+            .unwrap();
+        let forged =
+            super::super::asset_state::AssetRegistryStateV1::from_genesis_rows(hash(201), &[])
+                .unwrap();
         let mut forged = forged;
-        for height in 1..=2 { forged = forged.advance_parent(height).unwrap(); }
-        store.tree.insert(asset_record_key(selected.block_hash()), forged.encode_exact().unwrap()).unwrap();
-        assert!(matches!(store.asset_reference_snapshot(selected.block_hash()), Err(Poseidon2V8StateError::CorruptRecordLink)));
-        store.tree.insert(asset_record_key(selected.block_hash()), original).unwrap();
-        assert_eq!(store.asset_reference_snapshot(selected.block_hash()).unwrap().0, selected);
+        for height in 1..=2 {
+            forged = forged.advance_parent(height).unwrap();
+        }
+        store
+            .tree
+            .insert(
+                asset_record_key(selected.block_hash()),
+                forged.encode_exact().unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(
+            store.asset_reference_snapshot(selected.block_hash()),
+            Err(Poseidon2V8StateError::CorruptRecordLink)
+        ));
+        store
+            .tree
+            .insert(asset_record_key(selected.block_hash()), original)
+            .unwrap();
+        assert_eq!(
+            store
+                .asset_reference_snapshot(selected.block_hash())
+                .unwrap()
+                .0,
+            selected
+        );
     }
 
     #[test]
@@ -3537,10 +3712,10 @@ mod tests {
         }
         assert!(validate_record_proof_lifetime(count(2), count(1), 1).is_err());
         let limit = MAX_POSEIDON2_V8_ACTIONS_PER_BLOCK as u64;
-        assert!(validate_record_proof_lifetime(before, count(limit),
-            (limit - 4) as u32).is_ok());
-        assert!(validate_record_proof_lifetime(before, count(limit + 1),
-            (limit - 3) as u32).is_err());
+        assert!(validate_record_proof_lifetime(before, count(limit), (limit - 4) as u32).is_ok());
+        assert!(
+            validate_record_proof_lifetime(before, count(limit + 1), (limit - 3) as u32).is_err()
+        );
     }
 
     #[test]
@@ -4725,11 +4900,16 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let genesis = Poseidon2V8Checkpoint::new(0, hash(1), root(115));
         let (_database, store) = open_store(directory.path(), genesis);
-        store.tree.insert(PROOF_LIFETIME_TIP_KEY, &[0u8; 7]).unwrap();
-        assert!(matches!(store.proof_lifetime_count(),
+        store
+            .tree
+            .insert(PROOF_LIFETIME_TIP_KEY, &[0u8; 7])
+            .unwrap();
+        assert!(matches!(
+            store.proof_lifetime_count(),
             Err(Poseidon2V8StateError::ProofLifetime(
                 SmallwoodV8ProofLifetimeError::CodecLength { .. }
-            ))));
+            ))
+        ));
     }
 
     #[test]

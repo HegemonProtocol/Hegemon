@@ -21,7 +21,9 @@ ROOT = Path(__file__).resolve().parents[1]
 INTEL_MAC = "x86_64-apple-darwin"
 PRODUCTS = (("hegemon-node", "hegemon-node"), ("wallet", "wallet"),
             ("walletd", "walletd"), ("wallet", "private-spend"))
-VERSION = "0.12.3"
+VERSION = "0.12.6"
+# The existing genesis, proof and network inputs retain their original pins.
+NETWORK_VERSION = "0.12.3"
 RUST = "1.91.1"
 
 
@@ -224,7 +226,7 @@ def build(root, mode, pins_path, network_path):
     pins_path, network_path = pins_path.absolute(), network_path.absolute()
     pins_raw, network_raw = read(pins_path), read(network_path)
     pins, network = parse(pins_raw), parse(network_raw)
-    require(pins["mode"] == mode and pins["version"] == VERSION, "wrong release pins")
+    require(pins["mode"] == mode and pins["version"] == NETWORK_VERSION, "wrong release pins")
     require(network["profile"] == "mainnet" and pins["manifest_sha256"] == sha(network_raw),
             "network manifest does not match the supplied pins")
     env = build_env()

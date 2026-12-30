@@ -1356,6 +1356,7 @@ pub(crate) fn clear_staged_ciphertext_markers(state: &mut NativeState, action: &
     }
 }
 
+#[cfg(test)]
 pub(crate) fn plan_canonical_index_rebuild(
     chain: &[NativeBlockMeta],
     da_ciphertext_tree: &sled::Tree,

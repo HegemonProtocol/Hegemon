@@ -114,7 +114,7 @@ class CandidateTests(unittest.TestCase):
             self.assertEqual(Path(env["HOME"]), kw["cwd"])
             self.assertNotIn("HEGEMON_SEEDS", env)
             if cmd[1:] == ["--version"]:
-                raw = (Path(cmd[0]).stem + " 0.12.3\n").encode()
+                raw = (Path(cmd[0]).stem + " 0.12.6\n").encode()
             else:
                 self.assertEqual(Path(cmd[0]).stem, "hegemon-node")
                 self.assertEqual(cmd[1:], ["launch-smzl"] + self.argv + ["--check"])
@@ -130,7 +130,7 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(self.checks, 2)
         result = json.loads(self.receipt.read_bytes())
         self.assertEqual(result["mode"], "release")
-        self.assertEqual(result["version"], "0.12.3")
+        self.assertEqual(result["version"], "0.12.6")
         self.assertFalse(result["publishable"])
         self.assertFalse(result["production_authorized"])
         self.assertEqual(result["node_check"], self.answer)
@@ -239,6 +239,7 @@ class CandidateTests(unittest.TestCase):
 
     def test_bad_pins(self):
         cases = [dict(self.data, mode="provisional"), dict(self.data, version="0.11.8"),
+                 dict(self.data, version="0.12.6"),
                  dict(self.data, manifest_sha256="f" * 64)]
         for item in cases:
             self.pins.write_text(json.dumps(item))
@@ -265,6 +266,11 @@ class CandidateTests(unittest.TestCase):
             self.hook = fail
             self.invoke()
             self.clear_mock_outputs()
+
+    def test_network_label_on_product_refused(self):
+        self.before_return = lambda cmd, raw: raw.replace(b" 0.12.6", b" 0.12.3") if cmd[1] == "--version" else raw
+        self.invoke()
+        self.assertFalse(any("launch-smzl" in cmd for cmd in self.calls))
 
     def test_wrong_product(self):
         self.before_return = lambda cmd, raw: b"wallet 0.11.8" if cmd[1] == "--version" else raw
