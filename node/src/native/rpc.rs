@@ -457,7 +457,7 @@ async fn public_get_response(
         let value = if health {
             json!({"ok": true, "height": worker_node.best_height(), "syncing": false})
         } else {
-            json!({"name": "hegemon-node", "version": protocol_versioning::RELEASE_VERSION, "best": worker_node.consensus_status()})
+            json!({"name": "hegemon-node", "version": crate::NODE_VERSION, "best": worker_node.consensus_status()})
         };
         (value, permit)
     }).await;
@@ -480,7 +480,7 @@ pub(crate) async fn root_handler(State(node): State<Arc<NativeNode>>) -> Respons
         StatusCode::OK,
         json!({
             "name": "hegemon-node",
-            "version": protocol_versioning::RELEASE_VERSION,
+            "version": crate::NODE_VERSION,
             "best": node.consensus_status(),
         }),
     )
@@ -687,7 +687,7 @@ fn dispatch_rpc_method_admitted(
         "system_peers" => Ok(system_peers_snapshot(node)),
         "system_version" => Ok(json!(format!(
             "Hegemon Native Node {}",
-            protocol_versioning::RELEASE_VERSION
+            crate::NODE_VERSION
         ))),
         "system_name" => Ok(json!("Hegemon Native Node")),
         "system_chain" => Ok(json!("Hegemon")),

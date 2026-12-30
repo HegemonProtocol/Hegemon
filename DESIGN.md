@@ -166,6 +166,44 @@ See [release evidence](docs/releases/SMZL_REVIEW.md).
 
 ### 0.3 Native node cutover posture
 
+The v0.12.6 node candidate adds an opt-in local restart policy. The
+[operator procedure](METHODS.md#authenticated-restart-v0126-candidate)
+describes key separation and fallback. With this policy a node may reuse
+its own prior acceptance of the exact current mainnet chain and typed
+ledger. It never imports a peer's receipt. This changes the operator's
+local trust boundary only. There is no new network message, block format,
+consensus rule, proof route or activation. An operator who cannot protect a
+separate local key should keep the full default verification path.
+
+Startup retains headers and framed BLAKE2b-384 record digests in canonical
+order. It reloads complete historical bodies one at a time and checks
+each one against its original digest. A separate SHA-512 digest binds
+this ordered history, every V8 key/value pair, the independently
+loaded semantic checkpoint, supply, exact database location, running
+executable, genesis, rules and network manifest. A private keyed BLAKE2b-512
+tag authenticates that digest. The unkeyed canonical markers remain
+diagnostic. Source binding, pending action checks, local state validation,
+bridge replay checks, header history and canonical index verification still
+run before services open.
+
+Full verification seeds the authenticated image from the independent
+scratch database after exact row equality. The image includes up to 512
+verified ancestor checkpoints for fork handling. Their circular slots and
+tag are replaced in a single batch. A missing or modified parent invalidates
+the receipt. Only a successful open can
+publish it. For a straight extension the node updates its in-memory
+rolling history digest and typed row digests from the verified block and
+write plan. Rows are partitioned by a hash of their key into 1,024 ordered
+buckets. Each block only rehashes buckets whose rows changed. Publication runs
+under the canonical writer guards after the durability barrier, readback
+and in-memory state publication. It never signs a fresh scan of arbitrary
+database rows during live import. A crash between the durable commit and
+tag replacement owes the next start a full replay. A reorganization can
+also require full replay on the next open. An old tag cannot authorize a
+different tip. Restoring an entire previously valid database at the same
+path can restore an older verified prefix. No local receipt proves freshness
+or substitutes for synchronization with the network.
+
 For a single missing winning sibling delivered by sync, the v0.12.3 node
 can reuse the announcement importer and the verified parent checkpoint.
 Request binding and exact stored-record classification precede dispatch.

@@ -1119,6 +1119,31 @@ pub(crate) struct Poseidon2V8CanonicalPlan {
 }
 
 impl Poseidon2V8CanonicalPlan {
+    /// Mirror only the exact typed rows of a verified straight extension.
+    /// Reorganizations deliberately require an independent replay next open.
+    pub(super) fn visit_restart_append(&self, mut row: impl FnMut(&[u8], &[u8])) -> bool {
+        if !self.detached_rows.is_empty() || self.attached_rows.is_empty() {
+            return false;
+        }
+        for entry in &self.attached_rows {
+            if let Some(bytes) = &entry.asset_snapshot {
+                row(&asset_record_key(entry.block_hash), bytes);
+            }
+            row(&entry.record_key, &entry.record);
+            row(&entry.height_key, &entry.block_hash);
+            for nullifier in &entry.nullifiers {
+                row(&nullifier_key(*nullifier), &entry.block_hash);
+            }
+        }
+        if let Some(bytes) = &self.final_asset_bytes {
+            row(ASSET_TIP_KEY, bytes);
+        }
+        row(TIP_KEY, &self.final_tip_bytes);
+        row(NOTE_TIP_KEY, &self.final_note_bytes);
+        row(PROOF_LIFETIME_TIP_KEY, &self.final_proof_lifetime_bytes);
+        true
+    }
+
     pub(crate) const fn attach_parent(&self) -> Poseidon2V8Checkpoint {
         self.attach_parent
     }

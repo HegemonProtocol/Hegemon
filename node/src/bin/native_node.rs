@@ -1,13 +1,13 @@
 use anyhow::{ensure, Context};
 use clap::{Parser, Subcommand};
-use hegemon_node::native::{run, smzl, NativeCli};
+use hegemon_node::native::{run_with_restart, smzl, NativeCli};
 use std::{fs, io::Read, path::Path};
 use transaction_circuit::private_spend::{self, PrivateSpendPublic};
 
 #[derive(Parser)]
 #[command(
     name = "hegemon-node",
-    version = protocol_versioning::RELEASE_VERSION,
+    version = hegemon_node::NODE_VERSION,
     args_conflicts_with_subcommands = true
 )]
 struct Cli {
@@ -15,6 +15,12 @@ struct Cli {
     command: Option<Command>,
     #[command(flatten)]
     node: NativeCli,
+    /// Opt in to authenticated mainnet restarts. Use a private absolute Unix directory outside node storage.
+    #[arg(long, value_name = "PATH")]
+    restart_checkpoint_dir: Option<std::path::PathBuf>,
+    /// Replay from genesis, refreshing any configured restart checkpoint.
+    #[arg(long)]
+    verify_history_from_genesis: bool,
 }
 
 #[derive(Subcommand)]
@@ -228,7 +234,14 @@ fn main() -> anyhow::Result<()> {
                 Some((selection, root, rpc_port, port)) => {
                     selection.launch_isolated(&root, rpc_port, port).await
                 }
-                None => run(cli.node).await,
+                None => {
+                    run_with_restart(
+                        cli.node,
+                        cli.restart_checkpoint_dir,
+                        cli.verify_history_from_genesis,
+                    )
+                    .await
+                }
             }
         })
 }

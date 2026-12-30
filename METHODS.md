@@ -585,6 +585,48 @@ extraction endpoints are the model foundation; historical V4/RP03 statements
 and old SMZ9 diagnostics must retain their own scope. [The security policy](SECURITY.md)
 records the finite implementation trust and remaining cryptographic assumptions.
 
+#### Authenticated restart (v0.12.6 candidate)
+
+By default a native node verifies history from genesis. On a Unix mainnet
+host, add `--restart-checkpoint-dir /absolute/private/key-directory` to the
+normal node command to reuse prior local validation. Choose an unused
+directory outside the node base, with no symlinks, owned by the service
+account and accessible only to that account (0700). The node creates the
+last component and its random 64-byte `validation.key` (0600) if absent.
+Keep the key separate from all database copies. Do not use a wallet or
+peer identity key. Someone who controls both the key and the database
+can fabricate local validation evidence.
+
+The first verification, a changed binary or manifest, a stale or missing
+tag, or an unavailable key requires full verification. The tag is stored
+in the local metadata tree alongside a bounded window of authenticated
+parent states for competing blocks. A successful reuse logs
+`authenticated local restart checkpoint matched`. The node still reads
+history for integrity and indexes. A match saves historical reconstruction
+and scratch proof replay. A mismatch never authorizes a repair that a
+normal full verification would reject. A cache budget of two million
+typed rows limits retention. Beyond that budget the node uses full
+verification.
+
+Add `--verify-history-from-genesis` to ignore the tag and refresh it only
+after successful verification. Omit the directory option to disable reuse.
+Unsupported configurations fall back to full verification. The last
+completed tag survives abrupt termination. Interruption between a canonical
+transaction and publication of its new tag, and branch changes, can cost
+a full replay. A clean shutdown is unnecessary for a previously saved
+matching tag. This mechanism does not bootstrap new nodes from snapshots.
+
+For reproducible comparisons, use two isolated copies of the same verified
+chain at a fixed height. Copy only the database, leaving keys and peers
+behind. Disable mining and seeding, bind both services to loopback on
+unused ports and confirm the same height and block hash using
+`hegemon_latestBlock`. Measure process spawn to the first valid response
+and peak resident memory. Stop the first successful open with SIGTERM,
+time the next open, kill that isolated child with SIGKILL and time the
+third open. Keep the first full verification separate. Test torn
+publication, changed state, forced replay and reorganization using
+`cargo test -p hegemon-node --locked --release --lib restart_tests`.
+
 #### Restart verification (v0.11.1)
 
 Startup reconstructs the ordinary canonical state without invoking V8 fork
@@ -2891,7 +2933,7 @@ A non-tip announced block and a noncanonical sync page first walk stored ancestr
 
 Winning fork adoption never retains a `Vec<NativeBlockMeta>` for the replacement chain. After the unknown rows are durability-flushed, reorganization rebuilds a compact height/hash/parent/PoW ancestry, exact-checks genesis and every durable row under the state write lock, and performs separate one-stored-body-at-a-time passes for action hashes, old-branch orphan recovery, consensus replay, canonical-index planning, and staged-ciphertext removal. Replay releases the winning tip's action/signature payload before later body passes and reloads the exact durable tip just before commit. The persistence admission gate requires connected exact rows, complete suffix validation, the classified missing count to equal the noncanonical batch writes, a crossed durability barrier, a complete durable replacement, and `canonical_transaction_block_record_writes = 0`. The canonical sled transaction then replaces the height/canonical-state/pending indexes and best pointer before publication. This removes chain-depth-proportional block-body ownership from active announced/sync reorganization, but it is not a constant-memory claim: replay state, action-hash/orphan/pending/staged collections, the complete canonical output plan (including ciphertext bytes), height rows, and atomic transaction key collections remain proportional to history, state, or output size.
 
-Startup similarly reconstructs the canonical metadata chain once as part of the existing block-index validation gate. Only after that validation succeeds does `NativeNode::open` borrow the non-cloneable snapshot for bridge replay validation, exact header-MMR peak derivation, canonical state replay, and ciphertext index/archive verification; the snapshot is released before open returns. The loaded-state, repair, and publication order is unchanged. Replay and canonical-index planning still make separate streaming passes over action bodies, and the one snapshot remains proportional to chain height for the duration of startup, so this is a repeated-allocation reduction rather than a constant-memory startup claim. A thread-local structural regression counts the lowest-level chain loader and decoded metadata rows across reopen and requires exactly one load and one decoded row per canonical height.
+Startup retains a canonical header and digest per height plus the full genesis and tip. Bridge validation, historical replay and canonical-index planning use checked per-record reads. The durable and scratch sled cache targets are 256 MiB and 64 MiB. These targets do not bound total process memory. Headers, the authenticated row digests, live state, verifier workspaces and index plans also consume memory. The structural regression checks that interior action vectors are released and mutated or missing rows are rejected on reload.
 
 Auto-recursive candidate actions duplicate artifact bytes in both the route `public_args` and the embedded `candidate_artifact`. The bounded same-tip cache remains useful while the canonical parent is unchanged, but every successful mined, announced-tip, sync-tip-batch, or reorg state publication clears it immediately. Already-known, missing-parent, nonwinning, and failed imports do not clear it because they publish no new canonical state.
 

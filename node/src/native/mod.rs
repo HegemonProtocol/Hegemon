@@ -4680,6 +4680,7 @@ pub struct NativeNode {
     da_ciphertext_tree: sled::Tree,
     da_proof_tree: sled::Tree,
     poseidon2_v8_tree: sled::Tree,
+    restart: Option<restart::Cache>,
     state: RwLock<NativeState>,
     start_instant: Instant,
     mining: AtomicBool,
@@ -4843,6 +4844,7 @@ mod mining_telemetry;
 mod native_proof_binding;
 pub mod network_profile;
 mod node_impl;
+mod restart;
 pub(crate) use node_impl::{
     NativeAsertResolutionDeferred, MAX_NATIVE_ASERT_ANCESTRY_HOPS_PER_CALL,
 };
@@ -4908,8 +4910,8 @@ pub(crate) use node_impl::{
 pub(crate) use nullifier_accumulator::*;
 pub(crate) use pow::*;
 pub(crate) use rpc::*;
-pub use service::run;
 pub(crate) use service::*;
+pub use service::{run, run_with_restart};
 pub(crate) use storage::*;
 pub(crate) use sync_chunks::*;
 pub(crate) use timestamp_admission::*;
