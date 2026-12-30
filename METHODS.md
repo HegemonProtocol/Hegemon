@@ -536,9 +536,9 @@ duplicate/cache and mempool limits still apply. Reads share public request
 capacity and retain their existing row/page/decoded-byte bounds.
 
 The pending private-spend proof cache is a bounded in-memory optimization of
-the cryptographic call inside the launch verifier. Only the pending-batch
-connector opts in; ordinary connectors keep full proof verification for
-canonical import and replay. Scope and complete carrier equality must match,
+the cryptographic call inside the launch verifier. The pending-batch
+connector also handles persisted pending actions on startup. Its cache
+starts empty. Ordinary connectors verify canonical import and replay in full. Scope and complete carrier equality must match,
 and only successful cryptographic results are retained. An insertion after a
 parent change cannot enter the new scope. The lock covers lookup and bounded
 FIFO eviction, never proof verification. A poisoned cache is ignored and
@@ -644,14 +644,14 @@ third open. Keep the first full verification separate. Test torn
 publication, changed state, forced replay and reorganization using
 `cargo test -p hegemon-node --locked --release --lib restart_tests`.
 
-#### Restart verification (v0.11.1)
+#### Full restart verification (introduced in v0.11.1)
 
-Startup reconstructs the ordinary canonical state without invoking V8 fork
+The full path reconstructs the ordinary canonical state without invoking V8 fork
 rollback planning for each historical block. It then verifies every canonical
 V8 block sequentially from genesis in an independent scratch store, and requires
 exact durable row equality before state validation, index repair or opening
 RPC/P2P. Standalone replay, live import and reorganization retain full verifier
-behavior. Persisted checkpoints and verified markers never authorize skipping
+behavior. Unkeyed checkpoints and database markers cannot authorize skipping
 historical proofs. Progress logs identify reconstruction and V8 verification
 separately. The startup regressions require zero historical branch-verifier calls,
 one forward V8 application per canonical block, and rejection of an invalid
@@ -3024,7 +3024,9 @@ Winning fork adoption never retains a `Vec<NativeBlockMeta>` for the replacement
 
 Startup retains a canonical header and digest per height plus the full genesis and tip. Bridge validation, historical replay and canonical-index planning use checked per-record reads. The durable and scratch sled cache targets are 256 MiB and 64 MiB. These targets do not bound total process memory. Headers, the authenticated row digests, live state, verifier workspaces and index plans also consume memory. The structural regression checks that interior action vectors are released and mutated or missing rows are rejected on reload.
 
-The V8 startup scratch store now uses a unique directory under the configured base path, named `.v8-startup-replay-` followed by a random identifier. On Linux a pathless `sled::Config::temporary(true)` instead selects `/dev/shm`; moving the scratch store avoids that implicit shared-memory space limit when the base path is disk-backed. Test with `cargo test --locked --release -p hegemon-node --lib startup_replay_scratch`, `startup_reward_replay_verifies_v8_once_without_historical_branch_plans`, and `startup_forward_v8_replay_rejects_invalid_proof_with_matching_persisted_marker` (the latter two are separate filters). The first tests explicit file placement, private Unix permissions, isolated fresh rows, open errors and cleanup; actual restart tests check exact history and note state, cleanup after success or rejection, and non-adoption of prior abandoned scratch data. The ignored disposable real funded-spend lifecycle (`cargo test --locked --release -p hegemon-node --features solo-payout-rehearsal --lib restored_wallet_spends_mature_solo_rewards -- --ignored`) additionally reopens after the genuine proof was mined, checks the replay block count and typed state, and confirms scratch cleanup. Allow enough free space on the base-path filesystem for the temporary replay database in addition to the durable chain. After a crash, with the node stopped, inspect and remove only its abandoned `.v8-startup-replay-*` directories if needed; never remove the canonical `native-chain.sled` directory. Failed replay or scratch creation propagates the error without a fallback or proof bypass. No change to consensus or existing formal claims is asserted by these tests.
+Full V8 replay uses a new `.v8-startup-replay-<random>` directory under the configured base path. On Linux, this avoids the default shared memory volume used by pathless temporary sled stores. Budget for both the temporary database and the chain on a private disk. No other scratch attempt is opened or removed. If a crash leaves directories behind, stop the service before inspecting them. Never remove the canonical `native-chain.sled` database. Scratch creation or replay failure stops startup. Test with `cargo test --locked --release -p hegemon-node --lib startup_replay_scratch` and the startup reward and invalid-proof regressions.
+
+After an uncertain wallet file replacement close the affected handle and open the wallet from disk before continuing. A stale scan must restart after any concurrent write. Public peer-cache errors are separate from these wallet errors. HTTP health can report a failed network task, and a supervisor should restart the exited service. Sync caps the transfer size but allows the ancestor search to expand. Check the full-page recovery tests in `node/src/native/transport_tests.rs`.
 
 Auto-recursive candidate actions duplicate artifact bytes in both the route `public_args` and the embedded `candidate_artifact`. The bounded same-tip cache remains useful while the canonical parent is unchanged, but every successful mined, announced-tip, sync-tip-batch, or reorg state publication clears it immediately. Already-known, missing-parent, nonwinning, and failed imports do not clear it because they publish no new canonical state.
 

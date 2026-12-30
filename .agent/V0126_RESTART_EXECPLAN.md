@@ -13,7 +13,12 @@ A verified laptop or operator node should be able to restart without proving the
 - [x] 2026-12-30 17:14 UTC. Implement startup, durable publication, forced replay and authenticated fork parents.
 - [x] 2026-12-30 17:30 UTC. Exercise full replay, invalidation, reorganization and memory tests. Twelve restart tests pass alongside the storage and startup checks. The broader run passed 1,095 tests with 19 ignored.
 - [x] 2026-12-30 17:28 UTC. Document the external host memory evidence procedure in runbooks/p2p_node_vps.md.
-- [ ] Measure both copies after clean and forced stops and compare height, hash, time and peak memory.
+- [x] 2026-12-30 19:38 UTC. Clean recovery took 4,437.058 seconds on the released node and 89.121 seconds on the standalone candidate. The standalone candidate recovered after a kill in 83.943 seconds.
+- [ ] Complete the released crash test and compare the integrated build on another copy of the identical snapshot.
+- [x] 2026-12-30 19:41 UTC. Create a new local integration branch from main bc5864c, retaining the heads of #3, #4, #7, #5, #6, #8 and standalone 6365cc9.
+- [x] 2026-12-30 19:50 UTC. Reconcile disk-backed scratch storage, health responses, wallet publication failures, historical sync behavior and source evidence.
+- [x] 2026-12-30 20:14 UTC. Verify combined node, wallet, service and source checks. The 122-block disposable real-spend lifecycle passed, including a pending payment over forced replay and authenticated restarts. The full node suite passed 1,119 with 19 ignored, network passed 153, wallet and CLI passed 422 with eight ignored, and walletd passed 19.
+- [x] Reconfirm that the integrated executable being measured is byte-identical to the final locked node build. Keep the previous release authority untouched.
 - [x] 2026-12-30 17:10 UTC. Submit HegemonProtocol/hegemon-light-client PR 6 at 21a229a. Service tests pass on offline captures.
 
 ## Surprises & Discoveries
@@ -61,3 +66,11 @@ Initial plan recorded during baseline qualification on 2026-12-30 to separate re
 Updated 2026-12-30 after review to record fork-parent preservation and bounded incremental digest work.
 
 Updated 2026-12-30 to record the corrected build, operator evidence procedure and test outcomes. Startup measurements are being run outside the repository on private chain copies. The external host's failure remains unconfirmed without its event logs.
+
+## Combined qualification
+
+The new request on 2026-12-30 includes William’s changes. Use .agent/DISK_BACKED_STARTUP_REPLAY_EXECPLAN.md, .agent/P2P_CACHE_FAILURE_EXECPLAN.md, .agent/PENDING_PRIVATE_SPEND_PROOF_CACHE_EXECPLAN.md and .agent/wallet-recovery-checkpoints/SHARED.md. Preserve his commits locally. Adapt the older #224 transfer window to the current recovery path. #225 was ported as #3. Keep explicit expiry handling because #219 would silently free potentially submitted payments. Avoid changes to consensus or release approval.
+
+Test unconfirmed payment checks, automatic reopen refusal for ambiguous wallet writes, RPC health and full transfer pages on a verified recovery target. Run cargo build --release --locked -p hegemon-node --bin hegemon-node --no-default-features, then the node library, wallet and peer-cache suites and the source checks. Use the disk-backed scratch store under the data volume, then a clean restart and crash recovery after validating the same fixed tip. Preserve the first candidate for comparison.
+
+Adaptation notes for the 2026-12-30 combined build. HegemonProtocol/Hegemon #3 includes Pauli-Group/Hegemon #225. The 64-block transfer-page scheduling and regression are adapted from William Doyle’s Pauli-Group/Hegemon #224 at 25d550659eaf521df19ae3d03d1a1fa1a8bb0549. The trusted on-disk wallet generation is never inferred from a failed final sync. The measured executable uses the same manifest, identity and proof fixture as the prior node. Old exact source inventories cannot authorize a modified binary. Retain the unmodified CI and authorization checks.
