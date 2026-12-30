@@ -51,7 +51,7 @@ use crate::poseidon2_v8_sync::{
     LaunchWalletContext, Poseidon2V8CanonicalBlock, Poseidon2V8SyncDelta,
 };
 use crate::private_spend_rpc::SourcePrivateSpendAuthority;
-use crate::store::WalletStore;
+use crate::store::{SharedReplay, WalletStore};
 use crate::sync::SyncOutcome;
 use crate::viewing::{FullViewingKey, IncomingViewingKey, RecoveredNote};
 
@@ -94,6 +94,7 @@ impl NativeScanRoute {
         }
     }
 
+    #[cfg(test)]
     fn apply(
         &self,
         store: &WalletStore,
@@ -102,7 +103,7 @@ impl NativeScanRoute {
     ) -> Result<Poseidon2V8SyncDelta, WalletError> {
         match self {
             Self::Historical { chain_id } => {
-                store.apply_unpinned_rpc_block(block, genesis, *chain_id)
+                store.apply_unpinned_rpc_block(None, block, genesis, *chain_id)
             }
             Self::Source(token) => store.apply_private_spend_source_block(block, token),
             #[cfg(feature = "private-spend-dev-artifacts")]
@@ -110,17 +111,36 @@ impl NativeScanRoute {
         }
     }
 
-    /// Validate the whole range against this sync's pinned target before any
-    /// wallet mutation. Source pages use one durable commit. Other routes
-    /// retain their existing per-block authority checks and persistence.
+    #[cfg(test)]
     fn apply_page(
         &self,
         store: &WalletStore,
         genesis: [u8; 32],
         blocks: &[Poseidon2V8CanonicalBlock],
-        mut height: u64,
+        height: u64,
         target_height: u64,
         target_hash: [u8; 32],
+    ) -> Result<(u64, Vec<Poseidon2V8SyncDelta>), WalletError> {
+        self.process_page(
+            store,
+            None,
+            genesis,
+            blocks,
+            height,
+            (target_height, target_hash),
+        )
+    }
+
+    /// Check the complete range against the pinned target before mutating
+    /// any journal. All routes retain their own authorization checks.
+    fn process_page(
+        &self,
+        store: &WalletStore,
+        mut replay: Option<&mut SharedReplay<'_>>,
+        genesis: [u8; 32],
+        blocks: &[Poseidon2V8CanonicalBlock],
+        mut height: u64,
+        (target_height, target_hash): (u64, [u8; 32]),
     ) -> Result<(u64, Vec<Poseidon2V8SyncDelta>), WalletError> {
         if blocks.is_empty() {
             return Err(WalletError::InvalidState("empty V8 canonical range"));
@@ -139,10 +159,19 @@ impl NativeScanRoute {
                 .ok_or(WalletError::InvalidState("V8 sync height overflow"))?;
         }
         let deltas = match self {
-            Self::Source(token) => store.apply_private_spend_source_page(blocks, token)?,
-            _ => blocks
+            Self::Source(token) => store.apply_source_page_inner(replay, blocks, token)?,
+            Self::Historical { chain_id } => blocks
                 .iter()
-                .map(|block| self.apply(store, genesis, block))
+                .map(|block| {
+                    store.apply_unpinned_rpc_block(replay.as_deref_mut(), block, genesis, *chain_id)
+                })
+                .collect::<Result<_, _>>()?,
+            #[cfg(feature = "private-spend-dev-artifacts")]
+            Self::Development(token) => blocks
+                .iter()
+                .map(|block| {
+                    store.apply_development_block_inner(replay.as_deref_mut(), block, token)
+                })
                 .collect::<Result<_, _>>()?,
         };
         Ok((height, deltas))
@@ -570,19 +599,19 @@ impl AsyncWalletSyncEngine {
             let nullifier_set = self.client.nullifiers().await?;
             outcome.spent += self.store.mark_nullifiers(&nullifier_set)?;
 
-            // Update pending transactions
+            // Protect target selection, ancestor lookup and replay as one scan.
+            let start = self.store.prepare_shared_replay()?;
             let latest = self.client.latest_block().await?;
-            self.store.refresh_pending(latest.height, &nullifier_set)?;
             let latest_hash = parse_hash_32(&latest.hash)?;
+            let replay = start.pin_target(latest.height, &nullifier_set)?;
             self.sync_poseidon2_v8(
                 &route,
                 metadata.genesis_hash,
-                latest.height,
+                replay,
                 latest_hash,
                 &mut outcome,
             )
             .await?;
-            self.store.set_last_synced_tip(latest.height, latest_hash)?;
             if let NativeScanRoute::Source(token) = &route {
                 self.store
                     .checkpoint_private_spend_sync(token, latest.height, latest_hash);
@@ -601,13 +630,14 @@ impl AsyncWalletSyncEngine {
         &self,
         route: &NativeScanRoute,
         genesis_hash: [u8; 32],
-        target_height: u64,
+        mut replay: SharedReplay<'_>,
         target_hash: [u8; 32],
         outcome: &mut SyncOutcome,
     ) -> Result<(), WalletError> {
-        let initial_tip = self.store.poseidon2_v8_tip()?;
-        let mut ancestor_height = initial_tip.height.min(target_height);
-        loop {
+        let target_height = replay.target();
+        let initial_height = replay.durable_height();
+        let mut ancestor_height = initial_height.min(target_height);
+        let ancestor_hash = loop {
             let wallet_hash = self
                 .store
                 .poseidon2_v8_canonical_hash(ancestor_height)?
@@ -615,7 +645,7 @@ impl AsyncWalletSyncEngine {
                     "V8 wallet journal height missing",
                 ))?;
             if self.client.block_hash(ancestor_height).await? == Some(wallet_hash) {
-                break;
+                break wallet_hash;
             }
             if ancestor_height == 0 {
                 return Err(WalletError::InvalidState(
@@ -623,19 +653,12 @@ impl AsyncWalletSyncEngine {
                 ));
             }
             ancestor_height -= 1;
-        }
-        if ancestor_height < initial_tip.height {
-            let ancestor_hash = self
-                .store
-                .poseidon2_v8_canonical_hash(ancestor_height)?
-                .ok_or(WalletError::InvalidState(
-                    "V8 rollback ancestor disappeared",
-                ))?;
-            self.store
-                .rollback_poseidon2_v8_to(ancestor_height, ancestor_hash)?;
+        };
+        if ancestor_height < initial_height {
+            replay.detach_to(ancestor_height, ancestor_hash)?;
             outcome.poseidon2_v8_detached_blocks =
                 outcome.poseidon2_v8_detached_blocks.saturating_add(
-                    usize::try_from(initial_tip.height - ancestor_height).unwrap_or(usize::MAX),
+                    usize::try_from(initial_height - ancestor_height).unwrap_or(usize::MAX),
                 );
         }
 
@@ -647,13 +670,13 @@ impl AsyncWalletSyncEngine {
                 .client
                 .canonical_block_range(height, target_height)
                 .await?;
-            let (next_height, deltas) = route.apply_page(
+            let (next_height, deltas) = route.process_page(
                 &self.store,
+                Some(&mut replay),
                 genesis_hash,
                 &blocks,
                 height,
-                target_height,
-                target_hash,
+                (target_height, target_hash),
             )?;
             height = next_height;
             for delta in deltas {
@@ -670,16 +693,12 @@ impl AsyncWalletSyncEngine {
                 outcome.poseidon2_v8_spent = outcome.poseidon2_v8_spent.saturating_add(delta.spent);
             }
         }
-        let tip = self.store.poseidon2_v8_tip()?;
-        if tip.height != target_height
-            || tip.block_hash != target_hash
-            || self.client.block_hash(target_height).await? != Some(target_hash)
-        {
+        if self.client.block_hash(target_height).await? != Some(target_hash) {
             return Err(WalletError::InvalidState(
                 "V8 wallet sync target changed before commit",
             ));
         }
-        Ok(())
+        replay.finish(target_hash)
     }
 
     /// Run continuous synchronization with block subscriptions
@@ -939,6 +958,24 @@ pub(crate) mod tests {
     };
     use rand::{rngs::StdRng, SeedableRng};
     use serde::Deserialize;
+
+    // Exercise the engine's complete network loop from the scripted RPC tests.
+    pub(crate) async fn sync_source_pages(
+        client: NodeRpcClient,
+        store: Arc<WalletStore>,
+        target: u64,
+        hash: [u8; 32],
+    ) -> Result<SyncOutcome, WalletError> {
+        let (config, params, genesis, _) = release_rpc_fixture();
+        let route = NativeScanRoute::source(&config, &params, genesis, target)?;
+        route.initialize(&store, genesis)?;
+        let mut outcome = SyncOutcome::default();
+        let replay = store.start_shared_replay(target)?;
+        AsyncWalletSyncEngine::new(Arc::new(client), store.clone())
+            .sync_poseidon2_v8(&route, genesis, replay, hash, &mut outcome)
+            .await?;
+        Ok(outcome)
+    }
 
     pub(crate) fn release_rpc_fixture() -> (serde_json::Value, serde_json::Value, [u8; 32], [u8; 32])
     {
@@ -1226,7 +1263,10 @@ pub(crate) mod tests {
         let tip = store.poseidon2_v8_tip().unwrap();
         let balance = store.private_spend_balance().unwrap();
         assert_eq!(balance.immature_coinbase.atoms, 37);
-        store.set_last_synced_tip(block.height, block.hash).unwrap();
+        store
+            .start_shared_replay(block.height)
+            .and_then(|replay| replay.finish(block.hash))
+            .unwrap();
         drop(store);
 
         let snapshot = fs::read(&path).unwrap();
@@ -1244,7 +1284,8 @@ pub(crate) mod tests {
         assert_eq!(reopened.mark_nullifiers(&empty).unwrap(), 0);
         reopened.refresh_pending(block.height, &empty).unwrap();
         reopened
-            .set_last_synced_tip(block.height, block.hash)
+            .start_shared_replay(block.height)
+            .and_then(|replay| replay.finish(block.hash))
             .unwrap();
         assert_eq!(reopened.poseidon2_v8_tip().unwrap(), tip);
         assert_eq!(reopened.private_spend_balance().unwrap(), balance);
@@ -1258,7 +1299,8 @@ pub(crate) mod tests {
         assert!(reader.mark_nullifiers(&empty).is_err());
         assert!(reader.refresh_pending(block.height, &empty).is_err());
         assert!(reader
-            .set_last_synced_tip(block.height, block.hash)
+            .start_shared_replay(block.height)
+            .and_then(|replay| replay.finish(block.hash))
             .is_err());
         assert!(fs::read(&path).unwrap() == snapshot);
     }
