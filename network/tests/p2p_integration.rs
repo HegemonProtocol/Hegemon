@@ -81,6 +81,71 @@ async fn retry_broadcast_until<F>(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_cache_startup_write_failure_does_not_stop_authenticated_gossip() {
+    let mut dir = std::env::temp_dir();
+    dir.push(format!("p2p-cache-failure-{}", random::<u64>()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("peers.bin");
+    let router_a = GossipRouter::new(32);
+    let router_b = GossipRouter::new(32);
+    let addr_a = local_addr();
+    let addr_b = local_addr();
+    // Seed the cache with a non-dialable old endpoint. Startup must remove it;
+    // the rewrite fails because the temporary path is occupied by a directory.
+    let mut initial = peer_store_at(path.clone());
+    initial.record_connected("127.0.0.1:29999".parse().unwrap());
+    assert!(path.is_file());
+    let original = std::fs::read(&path).unwrap();
+    std::fs::create_dir(path.with_extension("tmp")).unwrap();
+
+    let service_a = P2PService::new(
+        PeerIdentity::generate(b"cache-failure-a"),
+        addr_a,
+        vec![],
+        vec![],
+        router_a.handle(),
+        8,
+        peer_store_at(path.clone()),
+        RelayConfig::default(),
+        NatTraversalConfig::disabled(addr_a),
+    );
+    let service_b = P2PService::new(
+        PeerIdentity::generate(b"cache-failure-b"),
+        addr_b,
+        vec![addr_a.to_string()],
+        vec![],
+        router_b.handle(),
+        8,
+        peer_store("cache-failure-b"),
+        RelayConfig::default(),
+        NatTraversalConfig::disabled(addr_b),
+    );
+    let task_a = tokio::spawn(service_a.run());
+    let task_b = tokio::spawn(service_b.run());
+    let payload = b"cache-failure-gossip".to_vec();
+    let tx_handle = router_a.handle();
+    let mut rx = router_b.handle().subscribe();
+    retry_broadcast_until(
+        || tx_handle.broadcast_transaction(payload.clone()).is_ok(),
+        &mut rx,
+        |message| matches!(message, GossipMessage::Transaction(bytes) if bytes == &payload),
+        "authenticated gossip after peer cache write failure",
+    )
+    .await;
+    assert!(
+        !task_a.is_finished(),
+        "advisory cache failure must not stop P2P"
+    );
+    assert!(!task_b.is_finished());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    task_a.abort();
+    task_b.abort();
+    let _ = task_a.await;
+    let _ = task_b.await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gossip_crosses_tcp_boundary() {
     let router_a = GossipRouter::new(32);
     let router_b = GossipRouter::new(32);

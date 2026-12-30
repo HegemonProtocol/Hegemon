@@ -132,8 +132,8 @@ mod tests {
             .outbound_since
             .insert(seed, now - Duration::from_secs(2));
         service.resolved_seed_ips.insert(seed.ip());
-        service.peer_store.record_connected(cached).unwrap();
-        service.peer_store.record_connected(newer).unwrap();
+        service.peer_store.record_connected(cached);
+        service.peer_store.record_connected(newer);
         service.admit_learned_addresses([cached, newer, learned]);
         assert_eq!(
             service.verified_referrals(requester, 32),
@@ -182,7 +182,7 @@ mod tests {
         }
         service.admit_learned_addresses([failed, alternate, good]);
         for address in [failed, alternate, good] {
-            service.peer_store.record_connected(address).unwrap();
+            service.peer_store.record_connected(address);
         }
         service.record_dial_failure(failed);
         assert_eq!(service.verified_referrals(requester, 32), [good]);
@@ -209,14 +209,14 @@ mod tests {
         let requester = addr("9.9.9.9");
         let learned = addr("1.1.1.1");
         service.admit_learned_addresses([learned]);
-        service.peer_store.record_disconnected(learned).unwrap();
+        service.peer_store.record_disconnected(learned);
         assert!(
             service
                 .referral_addresses(requester, 32, &HashSet::new())
                 .is_empty()
         );
         assert!(service.verified_referrals(requester, 32).is_empty());
-        service.peer_store.record_connected(learned).unwrap();
+        service.peer_store.record_connected(learned);
         assert_eq!(
             service.referral_addresses(requester, 32, &HashSet::new()),
             [learned]

@@ -60,6 +60,26 @@ impl Drop for ObservedRpcWorkers {
     }
 }
 
+#[tokio::test]
+async fn http_health_reports_critical_network_failure_in_safe_and_public_modes() {
+    for policy in ["safe", "public-submit"] {
+        let rpc = HttpRpc::open(policy, Default::default(), None).await;
+        let health = format!("{}health", rpc.url());
+        let before = rpc.client.get(&health).send().await.unwrap();
+        assert_eq!(before.status(), reqwest::StatusCode::OK);
+        let before_body: Value = before.json().await.unwrap();
+        assert_eq!(before_body["ok"], json!(true));
+        rpc.node
+            .network_service_failed
+            .store(true, Ordering::SeqCst);
+        let after = rpc.client.get(&health).send().await.unwrap();
+        assert_eq!(after.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        let after_body: Value = after.json().await.unwrap();
+        assert_eq!(after_body["ok"], json!(false));
+        assert_eq!(after_body["height"], before_body["height"]);
+    }
+}
+
 struct HttpRpc {
     _temp: tempfile::TempDir,
     node: Arc<NativeNode>,
