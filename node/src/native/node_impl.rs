@@ -18,6 +18,156 @@ enum NativeChainReplayMode {
     StartupReconstruction,
 }
 
+/// A fresh startup replay database belongs to the configured node data volume,
+/// not sled's pathless temporary store (which uses /dev/shm on Linux).
+/// The directory is reserved exclusively and never reused, even after a crash.
+struct NativeV8ReplayScratchDirectory(PathBuf);
+
+impl NativeV8ReplayScratchDirectory {
+    const PREFIX: &'static str = ".v8-startup-replay-";
+
+    fn create(base_path: &Path) -> Result<Self> {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        // An existing directory or symlink is never adopted. Limit retries in
+        // case a broken randomness provider or local interference prevents
+        // reserving a unique name.
+        for _ in 0..16 {
+            let mut nonce = [0u8; 16];
+            OsRng.try_fill_bytes(&mut nonce).map_err(|error| {
+                anyhow!("generate native V8 startup replay directory name: {error}")
+            })?;
+            let path = base_path.join(format!("{}{}", Self::PREFIX, hex::encode(nonce)));
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "create native V8 startup replay directory {}",
+                            path.display()
+                        )
+                    });
+                }
+            }
+        }
+        Err(anyhow!(
+            "could not reserve a fresh native V8 startup replay directory in {}",
+            base_path.display()
+        ))
+    }
+
+    fn open(&self) -> Result<sled::Db> {
+        // Use an explicit pathname even for short-lived development nodes.
+        // This guard owns cleanup, rather than sled's default temporary path.
+        sled::Config::new()
+            .path(&self.0)
+            .create_new(true)
+            .open()
+            .with_context(|| {
+                format!(
+                    "open native V8 startup verification store {}",
+                    self.0.display()
+                )
+            })
+    }
+}
+
+impl Drop for NativeV8ReplayScratchDirectory {
+    fn drop(&mut self) {
+        // The caller declares the guard before any database or tree handles,
+        // so all of them have been dropped before removing the directory.
+        // Never enumerate or remove other (possibly interrupted) attempts.
+        if let Err(error) = fs::remove_dir_all(&self.0) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                warn!(path = %self.0.display(), %error, "could not remove native V8 startup replay directory");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod startup_replay_scratch_tests {
+    use super::*;
+
+    #[test]
+    fn startup_replay_scratch_is_explicit_private_fresh_and_isolated() {
+        let base = tempfile::tempdir().unwrap();
+        let first = NativeV8ReplayScratchDirectory::create(base.path()).unwrap();
+        let first_path = first.0.clone();
+        assert_eq!(first_path.parent(), Some(base.path()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&first_path).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "scratch must not expose group/other access"
+            );
+        }
+        let first_db = first.open().unwrap();
+        first_db.insert(b"old", b"not replay authority").unwrap();
+        first_db.flush().unwrap();
+        assert!(
+            first_path.join("db").is_file(),
+            "sled must use the explicit path"
+        );
+
+        let second = NativeV8ReplayScratchDirectory::create(base.path()).unwrap();
+        let second_path = second.0.clone();
+        assert_ne!(first_path, second_path);
+        assert_eq!(second_path.parent(), Some(base.path()));
+        let second_db = second.open().unwrap();
+        assert!(second_db.get(b"old").unwrap().is_none());
+        second_db.insert(b"new", b"only this attempt").unwrap();
+        second_db.flush().unwrap();
+        assert!(second_path.join("db").is_file());
+        drop(second_db);
+        drop(second);
+        assert!(!second_path.exists());
+        assert_eq!(
+            first_db.get(b"old").unwrap().unwrap().as_ref(),
+            b"not replay authority"
+        );
+        drop(first_db);
+        assert!(
+            first.open().is_err(),
+            "an already-created database is never reopened"
+        );
+        drop(first);
+        assert!(!first_path.exists());
+        assert_eq!(fs::read_dir(base.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn startup_replay_scratch_creation_and_open_fail_closed_and_cleanup() {
+        let base = tempfile::tempdir().unwrap();
+        let blocked = base.path().join("not-a-directory");
+        fs::write(&blocked, b"keep intact").unwrap();
+        let error = NativeV8ReplayScratchDirectory::create(&blocked)
+            .err()
+            .expect("no fallback when the configured storage is unavailable");
+        assert!(format!("{error:#}").contains("create native V8 startup replay directory"));
+        assert_eq!(fs::read(&blocked).unwrap(), b"keep intact");
+
+        let scratch = NativeV8ReplayScratchDirectory::create(base.path()).unwrap();
+        let scratch_path = scratch.0.clone();
+        // Sled requires a file named db. Force a local open error without
+        // touching the production node database or changing filesystem limits.
+        fs::create_dir(scratch_path.join("db")).unwrap();
+        let error = scratch.open().err().expect("scratch open must fail");
+        assert!(format!("{error:#}").contains("open native V8 startup verification store"));
+        drop(scratch);
+        assert!(!scratch_path.exists());
+        assert_eq!(fs::read_dir(base.path()).unwrap().count(), 1);
+    }
+}
+
 const META_CANONICAL_UNDO_PREFIX: &[u8] = b"canonical_undo_v1/";
 const META_NONCANONICAL_FORK_PREFIX: &[u8] = b"noncanonical_fork_v1/";
 const NATIVE_CANONICAL_UNDO_SCHEMA_V1: u16 = 1;
@@ -5861,12 +6011,12 @@ impl NativeNode {
                 "native V8 startup capability names a different genesis block"
             ));
         }
-        let scratch_db = sled::Config::new()
-            .temporary(true)
-            .open()
-            .map_err(|error| {
-                anyhow!("open native V8 startup verification store failed: {error}")
-            })?;
+        // Keep the replay store on the configured data volume; pathless
+        // temporary sled stores default to RAM-backed /dev/shm on Linux.
+        // Drop order is scratch tree, database, then its directory guard.
+        let scratch_directory = NativeV8ReplayScratchDirectory::create(&self.config.base_path)?;
+        info!(path = %scratch_directory.0.display(), "opening native V8 startup verification store");
+        let scratch_db = scratch_directory.open()?;
         let asset_genesis = self.poseidon2_v8_asset_genesis_bytes()?;
         let scratch = poseidon2_v8_state::Poseidon2V8StateStore::open_with_assets(
             &scratch_db,
