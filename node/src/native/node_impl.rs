@@ -2015,6 +2015,10 @@ impl NativeCanonicalPublication<'_> {
     ) -> Result<()> {
         if revalidation_error.is_some() || readback_error.is_some() {
             self.node.poison_native_storage();
+        } else if let Some(cache) = &self.node.restart {
+            // Only publish after durable readback and state publication
+            // while the canonical writer guards are still held.
+            cache.publish(self.node);
         }
         drop(self);
         #[cfg(test)]
@@ -2581,8 +2585,26 @@ fn inspect_native_pow_metadata_bincode_exact(
     Ok((projection, exact_match))
 }
 
+// Sled otherwise targets 1 GiB per database, in addition to node state.
+// Bound the durable cache independently of the temporary replay store.
+fn open_native_database(config: &NativeConfig) -> Result<sled::Db> {
+    sled::Config::new()
+        .path(&config.db_path)
+        .cache_capacity(256 * 1024 * 1024)
+        .open()
+        .with_context(|| format!("open native sled db {}", config.db_path.display()))
+}
+
 impl NativeNode {
     pub fn open(config: NativeConfig) -> Result<Arc<Self>> {
+        Self::open_with_restart(config, None, false)
+    }
+
+    pub(super) fn open_with_restart(
+        config: NativeConfig,
+        directory: Option<PathBuf>,
+        force_full: bool,
+    ) -> Result<Arc<Self>> {
         let chain = config.chain_id();
         if chain == consensus_light_client::PREMAINNET_CHAIN_ID
             || consensus_light_client::is_provisional_smzl(&chain)
@@ -2612,8 +2634,7 @@ impl NativeNode {
         fs::create_dir_all(&config.base_path)
             .with_context(|| format!("create native base path {}", config.base_path.display()))?;
         let db_open_started = Instant::now();
-        let db = sled::open(&config.db_path)
-            .with_context(|| format!("open native sled db {}", config.db_path.display()))?;
+        let db = open_native_database(&config)?;
         info!(
             db_open_elapsed_ms = db_open_started.elapsed().as_millis(),
             "native sled database opened"
@@ -2712,6 +2733,7 @@ impl NativeNode {
             asert_genesis: (native_asert_activation_height(&selected_chain_id, 1) == Some(1))
                 .then(|| genesis_meta_for_network(config.pow_bits, &config.network))
                 .transpose()?,
+            restart: restart::Cache::configure(&config, directory, force_full),
             config,
             solo_payout,
             public_rpc_admission,
@@ -2864,10 +2886,13 @@ impl NativeNode {
             &node.config.network,
         )?;
         node.ensure_current_canonical_checkpoint()?;
-        // Nothing from the reconstruction is usable until forward proof replay,
-        // state comparison, pending validation and index checks have all passed.
+        // Restore fork parents only after verified replay or an authenticated
+        // resume, pending validation and canonical index checks have passed.
         for checkpoint in startup_checkpoints {
             node.remember_canonical_checkpoint_in_process(checkpoint);
+        }
+        if let Some(cache) = &node.restart {
+            cache.publish(&node);
         }
         drop(canonical_chain);
         info!(
@@ -5975,7 +6000,12 @@ impl NativeNode {
         Ok(())
     }
 
-    fn reconcile_poseidon2_v8_canonical_history(&self, chain: &[NativeBlockMeta]) -> Result<()> {
+    fn reconcile_poseidon2_v8_canonical_history(
+        &self,
+        snapshot: &ValidatedCanonicalChainSnapshot,
+        recent: &[NativeCanonicalStateCheckpointV1],
+    ) -> Result<()> {
+        let chain = snapshot.blocks();
         let reconciliation_started = Instant::now();
         let replay_blocks = chain.len().saturating_sub(1);
         info!(
@@ -5989,8 +6019,8 @@ impl NativeNode {
             .native_proof_binding_for_replay()
             .map_err(|error| anyhow!("native V8 startup authority rejected: {error}"))?
         else {
-            for meta in chain.iter().skip(1) {
-                if decode_block_actions(meta)?
+            for index in 1..chain.len() {
+                if decode_block_actions(&snapshot.load(index)?)?
                     .iter()
                     .any(action_uses_poseidon2_v8_state)
                 {
@@ -6012,12 +6042,13 @@ impl NativeNode {
                 "native V8 startup capability names a different genesis block"
             ));
         }
-        // Keep the replay store on the configured data volume; pathless
-        // temporary sled stores default to RAM-backed /dev/shm on Linux.
-        // Drop order is scratch tree, database, then its directory guard.
-        let scratch_directory = NativeV8ReplayScratchDirectory::create(&self.config.base_path)?;
-        info!(path = %scratch_directory.0.display(), "opening native V8 startup verification store");
-        let scratch_db = scratch_directory.open()?;
+        let scratch_db = sled::Config::new()
+            .temporary(true)
+            .cache_capacity(64 * 1024 * 1024)
+            .open()
+            .map_err(|error| {
+                anyhow!("open native V8 startup verification store failed: {error}")
+            })?;
         let asset_genesis = self.poseidon2_v8_asset_genesis_bytes()?;
         let scratch = poseidon2_v8_state::Poseidon2V8StateStore::open_with_assets(
             &scratch_db,
@@ -6036,7 +6067,11 @@ impl NativeNode {
             #[cfg(test)]
             self.startup_v8_scratch_block_replay_invocations
                 .fetch_add(1, Ordering::Relaxed);
-            self.apply_poseidon2_v8_canonical_block_to_store(production, &scratch, meta)?;
+            self.apply_poseidon2_v8_canonical_block_to_store(
+                production,
+                &scratch,
+                &snapshot.load(index)?,
+            )?;
             if index % 100 == 0 || index == replay_blocks {
                 info!(
                     height = meta.height,
@@ -6083,11 +6118,15 @@ impl NativeNode {
         let missing_blocks = chain.len().saturating_sub(durable_height.saturating_add(1));
         for (index, meta) in chain
             .iter()
-            .skip(durable_height.saturating_add(1))
             .enumerate()
+            .skip(durable_height.saturating_add(1))
         {
-            self.apply_poseidon2_v8_canonical_block_to_store(production, &durable, meta)?;
-            let applied = index + 1;
+            self.apply_poseidon2_v8_canonical_block_to_store(
+                production,
+                &durable,
+                &snapshot.load(index)?,
+            )?;
+            let applied = index - durable_height;
             if applied % 100 == 0 || applied == missing_blocks {
                 info!(
                     height = meta.height,
@@ -6105,6 +6144,9 @@ impl NativeNode {
             return Err(anyhow!(
                 "durable native V8 rows differ from exact source-verified canonical replay"
             ));
+        }
+        if let Some(cache) = &self.restart {
+            cache.remember(self, snapshot, &scratch_db, recent);
         }
         info!(
             blocks_verified = replay_blocks,
@@ -10314,14 +10356,17 @@ impl NativeNode {
 
     #[cfg(test)]
     pub(crate) fn replay_chain_state(&self, chain: &[NativeBlockMeta]) -> Result<NativeState> {
-        self.replay_chain_state_with_mode(chain, NativeChainReplayMode::FullVerification)
-            .map(|(state, _)| state)
+        self.replay_chain_state_with_mode(chain, NativeChainReplayMode::FullVerification, |index| {
+            Ok(chain[index].clone())
+        })
+        .map(|(state, _)| state)
     }
 
     fn replay_chain_state_with_mode(
         &self,
         chain: &[NativeBlockMeta],
         mode: NativeChainReplayMode,
+        mut load: impl FnMut(usize) -> Result<NativeBlockMeta>,
     ) -> Result<(NativeState, Vec<NativeCanonicalStateCheckpointV1>)> {
         let reconstruction_started = Instant::now();
         let replay_blocks = chain.len().saturating_sub(1);
@@ -10336,7 +10381,8 @@ impl NativeNode {
             .cloned()
             .ok_or_else(|| anyhow!("empty native chain replay"))?;
         let stage_recent = mode == NativeChainReplayMode::StartupReconstruction
-            && consensus_light_client::is_fresh_mainnet_launch(&genesis.chain_id);
+            && (self.restart.is_some()
+                || consensus_light_client::is_fresh_mainnet_launch(&genesis.chain_id));
         let mut recent = Vec::new();
         let mut state = Self::replay_state_from_genesis(genesis);
         for (index, meta) in chain.iter().enumerate().skip(1) {
@@ -10345,7 +10391,7 @@ impl NativeNode {
                 index - 1,
                 self.config.pow_bits,
             )?;
-            self.replay_block_into_state(&mut state, meta.clone(), expected_pow_bits, mode)?;
+            self.replay_block_into_state(&mut state, load(index)?, expected_pow_bits, mode)?;
             // Use reconstructed state and the exact canonical body, never a
             // persisted checkpoint. Retain only the live cache's bounded tail.
             if stage_recent && chain.len() - index <= MAX_NATIVE_IN_PROCESS_CANONICAL_CHECKPOINTS {
@@ -12372,6 +12418,13 @@ impl NativeNode {
                     self.poison_native_storage();
                     anyhow!("native V8 reorg commit readback failed: {error}")
                 })?;
+            if let Some(cache) = &self.restart {
+                cache.stage(
+                    &v8_plan,
+                    plan.new_blocks.iter().map(|delta| &delta.meta),
+                    &plan.checkpoint_rows,
+                );
+            }
         }
         #[cfg(test)]
         {
@@ -13055,6 +13108,13 @@ impl NativeNode {
                     self.poison_native_storage();
                     anyhow!("native V8 mined commit readback failed: {error}")
                 })?;
+            if let Some(cache) = &self.restart {
+                cache.stage(
+                    plan,
+                    std::iter::once(meta),
+                    std::slice::from_ref(checkpoint_rows),
+                );
+            }
         }
         Ok(())
     }
@@ -13102,23 +13162,35 @@ impl NativeNode {
         &self,
         canonical_chain: &ValidatedCanonicalChainSnapshot,
     ) -> Result<Vec<NativeCanonicalStateCheckpointV1>> {
-        // A checkpoint and its body digest live in the same local sled DB and
-        // are therefore diagnostic, not an authenticated proof-validity
-        // certificate. Every restart and every reorg replay re-verifies
-        // historical SmallWood proofs; process-local entries populated by an
-        // audit/import remain diagnostic only.
         let chain = canonical_chain.blocks();
         let validation_started = Instant::now();
-        // The startup-only reconstruction omits branch-local V8 replay, which
-        // would repeatedly reconstruct every earlier parent. The mandatory
-        // forward scratch pass below still verifies every canonical V8 block.
-        let (replayed_state, recent) =
-            self.replay_chain_state_with_mode(chain, NativeChainReplayMode::StartupReconstruction)?;
-        self.reconcile_poseidon2_v8_canonical_history(chain)?;
-        self.validate_loaded_state_matches_replay(&replayed_state)?;
+        // Sled's unkeyed diagnostic markers are never sufficient. The MAC
+        // covers the independently loaded state and exact canonical records.
+        // Pending actions, source admission and index checks always run.
+        let recent = if let Some(saved) = self
+            .restart
+            .as_ref()
+            .and_then(|cache| cache.resume(self, canonical_chain))
+        {
+            info!(
+                height = chain.len() - 1,
+                "authenticated local restart checkpoint matched"
+            );
+            saved
+        } else {
+            let (replayed_state, recent) = self.replay_chain_state_with_mode(
+                chain,
+                NativeChainReplayMode::StartupReconstruction,
+                |index| canonical_chain.load(index),
+            )?;
+            self.reconcile_poseidon2_v8_canonical_history(canonical_chain, &recent)?;
+            self.validate_loaded_state_matches_replay(&replayed_state)?;
+            recent
+        };
         info!("native canonical history verified; validating canonical indexes");
-        let canonical_index_plan = plan_canonical_index_rebuild(
-            chain,
+        let canonical_index_plan = plan_canonical_index_rebuild_from_loader(
+            chain.len().saturating_sub(1),
+            |index| canonical_chain.load(index + 1),
             &self.da_ciphertext_tree,
             Some(&self.ciphertext_archive_tree),
         )?;

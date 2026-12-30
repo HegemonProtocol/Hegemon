@@ -3,6 +3,8 @@ use super::node_impl::validate_poseidon2_v8_replay_window;
 use super::*;
 #[path = "fork_recovery_qualification_tests.rs"]
 mod fork_recovery_qualification_tests;
+#[path = "memory_tests.rs"]
+mod memory_tests;
 #[path = "mining_recovery_qualification_tests.rs"]
 mod mining_recovery_qualification_tests;
 #[path = "sync_liveness_tests.rs"]
@@ -41905,3 +41907,6 @@ fn wallet_rpc_mainnet_keeps_the_p2p_listener_separate_from_rpc() {
     assert_eq!(config.rpc_methods, "public-submit");
     assert!(!config.rpc_external && config.rpc_cors.is_none());
 }
+
+#[path = "restart_tests.rs"]
+mod restart_tests;

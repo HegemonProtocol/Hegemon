@@ -147,6 +147,48 @@ sudo systemctl start hegemon-node.service
 
 Periodically prune old logs and keep at least 20% free disk space to avoid database corruption.
 
+### Distinguish an interrupted restart from a slow replay
+
+For an unresponsive service, capture the following locally before changing
+limits or restarting it. Replace the example unit with the affected service.
+On a shared host check the node and each indexer separately. Narrow the
+time range to the incident and record the boot if the host rebooted.
+
+```bash
+unit=hegemon-node.service
+since='2 hours ago'
+date -u
+systemctl show "$unit" -p MainPID -p NRestarts -p Result -p ExecMainStatus \
+  -p MemoryCurrent -p MemoryPeak -p MemoryHigh -p MemoryMax -p ControlGroup
+cg=$(systemctl show "$unit" -p ControlGroup --value)
+if [ -n "$cg" ] && [ "$cg" != / ]; then
+  for metric in memory.current memory.peak memory.max memory.events memory.events.local; do
+    file="/sys/fs/cgroup${cg}/${metric}"
+    if [ -r "$file" ]; then printf '%s\n' "$metric"; cat "$file"; fi
+  done
+fi
+journalctl --utc --since "$since" -u "$unit" --no-pager \
+  --grep='restart checkpoint|reconstruction progress|scratch proof replay|oom-kill|Killed|Failed with result'
+journalctl --utc --since "$since" _TRANSPORT=kernel --no-pager \
+  --grep='Out of memory|Killed process|oom-kill|Memory cgroup out of memory'
+journalctl --utc --since "$since" -u systemd-oomd.service --no-pager
+```
+
+Retain these observations privately. Share just the timestamps, affected
+process, memory totals and restart phases after removing identifying data.
+A stable PID with increasing verified heights means work is progressing
+before RPC opens. Compare cgroup v2 counters across samples. An increase in
+`oom_kill` indicates a kill in the group, which can include child processes.
+Correlate the time, PID and unit with the kernel or systemd-oomd record to
+identify the victim. Exit status 9 on its own cannot establish the cause.
+A new cgroup can reset counters, and older systems may lack peak metrics.
+Check parent limits and concurrent services before sizing the host.
+
+For the v0.12.6 candidate, follow the
+[authenticated restart procedure](../METHODS.md#authenticated-restart-v0126-candidate).
+Budget for a full replay after a binary change or a failed cache check.
+Time sync (NTP or chrony) is still required for PoW timestamp admission.
+
 ## 8. Mining (optional)
 
 To enable mining on a VPS node:

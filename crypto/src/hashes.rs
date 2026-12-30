@@ -183,6 +183,37 @@ fn mod_pow(base: u64, mut exp: u64) -> u64 {
     result as u64
 }
 
+/// Local storage authentication only. This key never signs protocol messages.
+pub type LocalValidationKey = zeroize::Zeroizing<[u8; 64]>;
+
+fn local_validation_mac(key: &LocalValidationKey, digest: &[u8; 64]) -> blake2::Blake2bMac512 {
+    use blake2::digest::Mac;
+    let mut mac =
+        <blake2::Blake2bMac512 as Mac>::new_from_slice(&**key).expect("fixed-length BLAKE2b key");
+    mac.update(b"hegemon.local.node.restart.v1");
+    mac.update(digest);
+    mac
+}
+
+/// Authenticate the digest of a verified local snapshot.
+pub fn local_validation_tag(key: &LocalValidationKey, digest: &[u8; 64]) -> [u8; 64] {
+    use blake2::digest::Mac;
+    local_validation_mac(key, digest)
+        .finalize()
+        .into_bytes()
+        .into()
+}
+
+/// Verify an entire local tag with the library's constant-time check.
+pub fn verify_local_validation_tag(
+    key: &LocalValidationKey,
+    digest: &[u8; 64],
+    tag: &[u8],
+) -> bool {
+    use blake2::digest::Mac;
+    local_validation_mac(key, digest).verify_slice(tag).is_ok()
+}
+
 pub fn blake2_256(data: &[u8]) -> [u8; 32] {
     use blake2::{digest::consts::U32, Blake2b, Digest};
     let mut hasher = Blake2b::<U32>::new();

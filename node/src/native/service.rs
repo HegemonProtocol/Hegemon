@@ -18,6 +18,15 @@ mod sync_control_backpressure_tests {
 }
 
 pub async fn run(cli: NativeCli) -> Result<()> {
+    run_with_restart(cli, None, false).await
+}
+
+/// Select an explicit local restart policy independently of network configuration.
+pub async fn run_with_restart(
+    cli: NativeCli,
+    directory: Option<PathBuf>,
+    force_full: bool,
+) -> Result<()> {
     #[cfg(feature = "development-candidate")]
     if cli.print_development_candidate_manifest {
         if cli.print_crypto_profile
@@ -104,13 +113,21 @@ pub async fn run(cli: NativeCli) -> Result<()> {
         return Ok(());
     }
     let config = NativeConfig::from_cli(cli)?;
-    run_with_config(config).await
+    start_with_restart(config, directory, force_full).await
 }
 
 /// Run the same native services from the already resolved configuration. The
 /// retained process harness passes the exact configuration checked by its guard.
 pub(super) async fn run_with_config(config: NativeConfig) -> Result<()> {
-    let node = NativeNode::open(config.clone())?;
+    start_with_restart(config, None, false).await
+}
+
+async fn start_with_restart(
+    config: NativeConfig,
+    directory: Option<PathBuf>,
+    force_full: bool,
+) -> Result<()> {
+    let node = NativeNode::open_with_restart(config.clone(), directory, force_full)?;
     #[cfg(all(test, feature = "poseidon2-v8-retained-test-support"))]
     poseidon2_v8_verifier::retained_carrier_node_opened(&node);
     let mut p2p_tasks = start_native_p2p(Arc::clone(&node), &config)?;
