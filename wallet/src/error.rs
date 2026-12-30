@@ -40,6 +40,9 @@ pub enum WalletError {
     #[error("wallet store already exists")]
     StoreAlreadyExists,
 
+    #[error("wallet file installed but durability is uncertain ({0}). Close and reopen the wallet before continuing")]
+    StoreReopenRequired(String),
+
     #[error("invalid wallet state: {0}")]
     InvalidState(&'static str),
 

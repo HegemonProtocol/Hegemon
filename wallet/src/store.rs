@@ -3,7 +3,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use argon2::Argon2;
@@ -136,6 +136,44 @@ struct PrivateSpendNoteDelta {
     spent: usize,
 }
 
+// If a replacement becomes visible but finalization fails, memory may
+// roll back to the previous image. Reject even a reader or writer that was
+// already waiting for the lock. Only opening a fresh handle clears this.
+#[derive(Debug)]
+struct WalletStateLock {
+    inner: Mutex<WalletState>,
+    publication_error: OnceLock<String>,
+    #[cfg(test)]
+    fail_after_install: AtomicBool,
+}
+
+impl WalletStateLock {
+    fn new(state: WalletState) -> Self {
+        Self {
+            inner: Mutex::new(state),
+            publication_error: OnceLock::new(),
+            #[cfg(test)]
+            fail_after_install: AtomicBool::new(false),
+        }
+    }
+
+    fn ensure_open(&self) -> Result<(), WalletError> {
+        if let Some(reason) = self.publication_error.get() {
+            return Err(WalletError::StoreReopenRequired(reason.clone()));
+        }
+        Ok(())
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, WalletState>, WalletError> {
+        let state = self
+            .inner
+            .lock()
+            .map_err(|_| WalletError::InvalidState("wallet poisoned"))?;
+        self.ensure_open()?;
+        Ok(state)
+    }
+}
+
 /// Wallet store - manages encrypted wallet state on disk.
 /// The encryption key is zeroized on drop to prevent key material from persisting in memory.
 #[derive(Debug)]
@@ -149,7 +187,7 @@ pub struct WalletStore {
     snapshot_digest: Option<[u8; 32]>,
     key: [u8; KEY_LEN],
     salt: [u8; SALT_LEN],
-    state: Mutex<WalletState>,
+    state: WalletStateLock,
     // Handle-local only. All accesses occur under the state mutex. This is
     // never loaded from disk or inferred from a matching node tip.
     mirror_validated: AtomicBool,
@@ -259,11 +297,7 @@ impl WalletStore {
             &mut Vec<crate::rp06_transfer_store::StoredRp06TransferCandidate>,
         ) -> Result<T, WalletError>,
     ) -> Result<T, WalletError> {
-        self.ensure_writable()?;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| WalletError::InvalidState("wallet poisoned"))?;
+        let mut state = self.writable_state()?;
         state
             .native_launch_context
             .as_ref()
@@ -306,11 +340,7 @@ impl WalletStore {
             &HashSet<[u64; 7]>,
         ) -> Result<T, WalletError>,
     ) -> Result<T, WalletError> {
-        self.ensure_writable()?;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| WalletError::InvalidState("wallet poisoned"))?;
+        let mut state = self.writable_state()?;
         if state.mode != WalletMode::Full {
             return Err(WalletError::WatchOnly);
         }
@@ -483,7 +513,7 @@ impl WalletStore {
             snapshot_digest: None,
             key,
             salt,
-            state: Mutex::new(state),
+            state: WalletStateLock::new(state),
             mirror_validated: AtomicBool::new(false),
             checkpoint: Checkpoint::new(validation_checkpoint::configured_directory()),
             unpublished_changes: AtomicBool::new(false),
@@ -626,7 +656,7 @@ impl WalletStore {
             checkpoint,
             unpublished_changes: AtomicBool::new(false),
             generation: AtomicU64::new(0),
-            state: Mutex::new(state),
+            state: WalletStateLock::new(state),
             commitment_tree_cache: Mutex::new(None),
             initial_birth_scan: false.into(),
             staging_birth: false,
@@ -899,11 +929,7 @@ impl WalletStore {
         &self,
         requested: Option<u32>,
     ) -> Result<ShieldedAddress, WalletError> {
-        self.ensure_writable()?;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| WalletError::InvalidState("wallet poisoned"))?;
+        let mut state = self.writable_state()?;
         let index = requested.unwrap_or(state.next_address_index);
         let next = index
             .checked_add(1)
@@ -1898,6 +1924,7 @@ impl WalletStore {
     }
 
     pub fn commitment_tree(&self) -> Result<CommitmentTree, WalletError> {
+        self.state.ensure_open()?;
         if let Some(tree) = self.cached_commitment_tree()? {
             return Ok(tree);
         }
@@ -2462,18 +2489,13 @@ impl WalletStore {
     where
         F: FnOnce(&WalletState) -> Result<T, WalletError>,
     {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| WalletError::InvalidState("wallet poisoned"))?;
+        let state = self.state.lock()?;
         func(&state)
     }
 
     fn writable_state(&self) -> Result<std::sync::MutexGuard<'_, WalletState>, WalletError> {
         self.ensure_writable()?;
-        self.state
-            .lock()
-            .map_err(|_| WalletError::InvalidState("wallet poisoned"))
+        self.state.lock()
     }
 
     fn with_mut<F, T>(&self, func: F) -> Result<T, WalletError>
@@ -2791,10 +2813,7 @@ impl WalletStore {
     }
 
     fn write_locked(&self) -> Result<(), WalletError> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| WalletError::InvalidState("wallet poisoned"))?;
+        let state = self.writable_state()?;
         self.write_state(&state)
     }
 
@@ -2850,13 +2869,19 @@ impl WalletStore {
             ciphertext,
         };
         let bytes = bincode::serialize(&file)?;
-        publish_private_file(&self.path, &bytes, replace)?;
+        install_private_file(&self.path, &bytes, replace, Some(&self.state))?;
         self.checkpoint
             .remember(&bytes, self.mirror_validated.load(Ordering::Relaxed));
         Ok(())
     }
 
-    fn ensure_writable(&self) -> Result<(), WalletError> {
+    #[cfg(test)]
+    pub(crate) fn fail_next_wallet_finalization(&self) {
+        self.state.fail_after_install.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn ensure_writable(&self) -> Result<(), WalletError> {
+        self.state.ensure_open()?;
         if self.read_only {
             return Err(WalletError::InvalidState("wallet snapshot is read-only"));
         }
@@ -3046,6 +3071,17 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), WalletError> 
 }
 
 fn publish_private_file(path: &Path, bytes: &[u8], replace: bool) -> Result<(), WalletError> {
+    install_private_file(path, bytes, replace, None)
+}
+
+// Only the encrypted wallet image owns a live state lock. An error writing
+// a disposable validation tag or a separate export must not disable it.
+fn install_private_file(
+    path: &Path,
+    bytes: &[u8],
+    replace: bool,
+    wallet: Option<&WalletStateLock>,
+) -> Result<(), WalletError> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -3057,19 +3093,42 @@ fn publish_private_file(path: &Path, bytes: &[u8], replace: bool) -> Result<(), 
     let tmp_id = u64::from_le_bytes(tmp_suffix);
     let tmp = path.with_extension(format!("tmp-{tmp_id:x}"));
     write_private_new_file(&tmp, bytes)?;
-    if replace {
+    let cleanup = if replace {
         if let Err(err) = fs::rename(&tmp, path) {
             let _ = fs::remove_file(&tmp);
             return Err(err.into());
         }
+        Ok(())
     } else {
         // Publish the completed inode without clobbering a concurrently created file.
         let installed = fs::hard_link(&tmp, path);
         let cleaned = fs::remove_file(&tmp);
         installed?;
-        cleaned?;
+        cleaned
+    };
+    // The destination has changed. Neither permission nor directory sync
+    // errors can be treated as failure to install the new image.
+    let result = cleanup
+        .map_err(WalletError::from)
+        .and_then(|()| finalize_private_file(path, wallet));
+    match wallet {
+        Some(state) => result.map_err(|error| {
+            let reason = state.publication_error.get_or_init(|| error.to_string());
+            WalletError::StoreReopenRequired(reason.clone())
+        }),
+        None => result,
     }
+}
+
+fn finalize_private_file(
+    path: &Path,
+    _wallet: Option<&WalletStateLock>,
+) -> Result<(), WalletError> {
     set_private_file_permissions(path)?;
+    #[cfg(test)]
+    if _wallet.is_some_and(|state| state.fail_after_install.swap(false, Ordering::Relaxed)) {
+        return Err(std::io::Error::other("injected directory sync failure").into());
+    }
     // The reservation must survive a process/OS restart before RPC can run:
     // sync the rename's directory entry, not only the staged file contents.
     #[cfg(unix)]
@@ -6829,6 +6888,51 @@ mod tests {
         let reopened = WalletStore::open(&path, "test").unwrap();
         assert_eq!(reopened.recent_transactions().unwrap().len(), 1);
         assert_eq!(reopened.last_synced_block_hash().unwrap(), Some(genesis));
+    }
+
+    #[test]
+    fn uncertain_wallet_install_requires_reopen_before_more_addresses() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("issuance.wallet");
+        let store = WalletStore::create_full(&path, "test").unwrap();
+        let first = store
+            .next_private_spend_address()
+            .unwrap()
+            .diversifier_index;
+        // Populate the read cache before the real replacement. Even a cache
+        // hit must not serve state from a handle with uncertain publication.
+        store.commitment_tree().unwrap();
+        let previous = fs::read(&path).unwrap();
+        store.fail_next_wallet_finalization();
+        assert!(matches!(
+            store.next_private_spend_address(),
+            Err(WalletError::StoreReopenRequired(_))
+        ));
+        let installed = fs::read(&path).unwrap();
+        assert_ne!(installed, previous);
+        assert!(matches!(
+            store.commitment_tree(),
+            Err(WalletError::StoreReopenRequired(_))
+        ));
+        assert!(matches!(
+            store.signing_seed(),
+            Err(WalletError::StoreReopenRequired(_))
+        ));
+        assert!(matches!(
+            store.next_private_spend_address(),
+            Err(WalletError::StoreReopenRequired(_))
+        ));
+        assert!(fs::read(&path).unwrap() == installed);
+        drop(store);
+
+        let reopened = WalletStore::open(&path, "test").unwrap();
+        assert_eq!(
+            reopened
+                .next_private_spend_address()
+                .unwrap()
+                .diversifier_index,
+            first + 2
+        );
     }
 
     #[test]

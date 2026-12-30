@@ -1378,6 +1378,7 @@ fn cmd_node_daemon(args: NodeDaemonArgs) -> Result<()> {
             loop {
                 match engine.sync_once().await {
                     Ok(outcome) => print_sync_outcome(&outcome),
+                    Err(e @ WalletError::StoreReopenRequired(_)) => return Err(e.into()),
                     Err(e) => eprintln!("Sync error: {}", e),
                 }
                 tokio::time::sleep(Duration::from_secs(10)).await;

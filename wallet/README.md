@@ -109,9 +109,13 @@ ancestor, or during V8 replay, sync discards its unsaved work. Retry sync
 to include the new state. Do not resubmit a payment solely because sync
 stopped.
 
-If storage reports an error, close and reopen the wallet before retrying.
-A directory sync error after atomic rename can leave the completed page
-visible on disk while the open wallet has rolled back its in-memory tip.
+If the wallet reports uncertain durability, the new encrypted file was
+installed but a later step such as directory sync failed. The handle then
+refuses reads and writes. Subscription and polling sync stop. Close all
+users of that handle, resolve the storage error and reopen the wallet to
+check its saved tip and payment status before continuing. Failures before
+replacement leave the previous file in place and allow a sync retry.
+
 The maximum page is 32 blocks and 1 MiB, with larger single blocks
 fetched separately. A newly created connected wallet still publishes
 its initial scan only when it reaches the exact observed creation block.

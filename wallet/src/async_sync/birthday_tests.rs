@@ -534,4 +534,112 @@ fn shared_replay_rolls_back_a_bad_page_cancellation_and_failed_save() {
     assert_eq!(store.last_synced_height().unwrap(), 0);
     assert_eq!(store.last_synced_block_hash().unwrap(), None);
     assert!(fs::read(&previous).unwrap() == saved);
+
+    // Rename never installed the candidate. Restore the test path and
+    // verify the same open writer can retry the failed save.
+    fs::rename(&path, dir.path().join("blocked")).unwrap();
+    fs::rename(&previous, &path).unwrap();
+    start(1).finish([1; 32]).unwrap();
+    assert_eq!(store.last_synced_block_hash().unwrap(), Some([1; 32]));
+}
+
+#[tokio::test]
+async fn shared_replay_requires_reopen_after_uncertain_publication() {
+    use crate::async_sync::AsyncWalletSyncEngine;
+    use crate::node_rpc::NodeRpcClient;
+    use crate::WalletError::StoreReopenRequired;
+    use std::sync::Arc;
+
+    let (config, params, genesis, chain) = release_rpc_fixture();
+    let route = NativeScanRoute::source(&config, &params, genesis, 33).unwrap();
+    for target in [32u64, 33] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wallet");
+        let store = Arc::new(WalletStore::create_full(&path, "test").unwrap());
+        route.initialize(&store, genesis).unwrap();
+        let mut blocks: Vec<_> = (1..=32u8)
+            .map(|h| block(h.into(), if h == 1 { genesis } else { [h - 1; 32] }, h))
+            .collect();
+        blocks[0].action_bytes.push(reward(&store, chain, 1));
+        let original = fs::read(&path).unwrap();
+        let concurrent = store.start_shared_replay(0).unwrap();
+        let mut replay = store.start_shared_replay(target).unwrap();
+        store.fail_next_wallet_finalization();
+        let page = route.process_page(
+            &store,
+            Some(&mut replay),
+            genesis,
+            &blocks,
+            1,
+            (target, [target as u8; 32]),
+        );
+        if target == 32 {
+            // The last page waits for the hash check even at the interval.
+            page.unwrap();
+            assert!(fs::read(&path).unwrap() == original);
+            assert!(matches!(
+                replay.finish([32; 32]),
+                Err(StoreReopenRequired(_))
+            ));
+        } else {
+            // The same page is an intermediate checkpoint for target 33.
+            assert!(matches!(page, Err(StoreReopenRequired(_))));
+            drop(replay);
+        }
+        let installed = fs::read(&path).unwrap();
+        assert_ne!(installed, original);
+        assert!(matches!(
+            concurrent.finish(genesis),
+            Err(StoreReopenRequired(_))
+        ));
+        assert!(matches!(
+            store.private_spend_balance(),
+            Err(StoreReopenRequired(_))
+        ));
+        assert!(matches!(
+            store.next_private_spend_address(),
+            Err(StoreReopenRequired(_))
+        ));
+
+        // HTTP construction is lazy. All sync modes must reject this
+        // handle before trying to reach a node or waiting for a new head.
+        let client = NodeRpcClient::connect("http://127.0.0.1:1").await.unwrap();
+        let engine = AsyncWalletSyncEngine::new(Arc::new(client), store.clone());
+        assert!(matches!(
+            engine.sync_once().await,
+            Err(StoreReopenRequired(_))
+        ));
+        assert!(matches!(
+            engine.run_continuous(|_| unreachable!()).await,
+            Err(StoreReopenRequired(_))
+        ));
+        assert!(matches!(
+            engine.run_continuous_finalized(|_| unreachable!()).await,
+            Err(StoreReopenRequired(_))
+        ));
+        assert!(fs::read(&path).unwrap() == installed);
+        drop(engine);
+        drop(store);
+
+        let reopened = WalletStore::open(&path, "test").unwrap();
+        assert_eq!(reopened.poseidon2_v8_tip().unwrap().height, 32);
+        assert_eq!(
+            reopened
+                .private_spend_balance()
+                .unwrap()
+                .immature_coinbase
+                .atoms,
+            37
+        );
+        assert_eq!(
+            reopened.last_synced_block_hash().unwrap(),
+            (target == 32).then_some([32; 32])
+        );
+        reopened
+            .start_shared_replay(32)
+            .unwrap()
+            .finish([32; 32])
+            .unwrap();
+        assert_eq!(reopened.last_synced_height().unwrap(), 32);
+    }
 }

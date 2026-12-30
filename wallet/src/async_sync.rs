@@ -315,6 +315,7 @@ impl AsyncWalletSyncEngine {
     /// operator full node. RPC-data consistency checks are not independent
     /// chain validation.
     pub async fn sync_once(&self) -> Result<SyncOutcome, WalletError> {
+        self.store.ensure_writable()?;
         for attempt in 0..=1 {
             let mut outcome = SyncOutcome::default();
 
@@ -728,6 +729,7 @@ impl AsyncWalletSyncEngine {
                 Ok(_header) => {
                     match self.sync_once().await {
                         Ok(outcome) => on_sync(outcome),
+                        Err(e @ WalletError::StoreReopenRequired(_)) => return Err(e),
                         Err(e) => {
                             // Log error but continue
                             eprintln!("Sync error: {}", e);
@@ -763,6 +765,7 @@ impl AsyncWalletSyncEngine {
             match result {
                 Ok(_header) => match self.sync_once().await {
                     Ok(outcome) => on_sync(outcome),
+                    Err(e @ WalletError::StoreReopenRequired(_)) => return Err(e),
                     Err(e) => {
                         eprintln!("Sync error: {}", e);
                     }
