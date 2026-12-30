@@ -249,6 +249,23 @@ impl Cache {
         );
         let manifest = match config.network.manifest_digest() {
             Some(value) if config.network.profile() == NativeNetworkProfile::Mainnet => value,
+            // The disposable solo-payout lifecycle exercises genuine spends
+            // with a development manifest. Never enable this in a node binary.
+            #[cfg(all(test, unix, feature = "solo-payout-rehearsal"))]
+            Some(value)
+                if config.dev
+                    && config.network.profile() == NativeNetworkProfile::Development
+                    && config
+                        .network
+                        .development_candidate()
+                        .is_some_and(|candidate| {
+                            candidate.private_spend_only
+                                && candidate.assets.is_none()
+                                && candidate.recovery.is_none()
+                        }) =>
+            {
+                value
+            }
             #[cfg(test)]
             None => [0; 64],
             _ => anyhow::bail!("authenticated restart requires a mainnet manifest"),

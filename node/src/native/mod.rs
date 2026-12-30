@@ -4792,6 +4792,8 @@ pub struct NativeNode {
     #[cfg(test)]
     startup_v8_scratch_block_replay_invocations: AtomicU64,
     #[cfg(test)]
+    startup_v8_scratch_path: Mutex<Option<PathBuf>>,
+    #[cfg(test)]
     fail_next_canonical_readback: AtomicBool,
     #[cfg(test)]
     reorg_suffix_blocks_examined: AtomicU64,

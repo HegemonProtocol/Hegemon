@@ -8,8 +8,8 @@ use rayon::prelude::*;
 // user-defined trait that can skip or defer the closure.
 extern crate sled as __hegemon_pinned_sled;
 
-// Startup reconstructs the legacy state first, then unconditionally verifies
-// the canonical V8 history forward from genesis before publishing any indexes.
+// Unless an authenticated restart matches, reconstruct the legacy state and
+// verify V8 history forward from genesis before publishing any indexes.
 // Standalone replay retains the full branch-aware artifact verifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NativeChainReplayMode {
@@ -66,6 +66,7 @@ impl NativeV8ReplayScratchDirectory {
         // This guard owns cleanup, rather than sled's default temporary path.
         sled::Config::new()
             .path(&self.0)
+            .cache_capacity(64 * 1024 * 1024)
             .create_new(true)
             .open()
             .with_context(|| {
@@ -2846,6 +2847,8 @@ impl NativeNode {
             full_v8_block_replay_invocations: AtomicU64::new(0),
             #[cfg(test)]
             startup_v8_scratch_block_replay_invocations: AtomicU64::new(0),
+            #[cfg(test)]
+            startup_v8_scratch_path: Mutex::new(None),
             #[cfg(test)]
             fail_next_canonical_readback: AtomicBool::new(false),
             #[cfg(test)]
@@ -6042,13 +6045,16 @@ impl NativeNode {
                 "native V8 startup capability names a different genesis block"
             ));
         }
-        let scratch_db = sled::Config::new()
-            .temporary(true)
-            .cache_capacity(64 * 1024 * 1024)
-            .open()
-            .map_err(|error| {
-                anyhow!("open native V8 startup verification store failed: {error}")
-            })?;
+        // Capture the verified image before dropping the scratch tree,
+        // database and finally the guard for this attempt on the data volume.
+        let scratch_directory = NativeV8ReplayScratchDirectory::create(&self.config.base_path)?;
+        info!(path = %scratch_directory.0.display(), "opening native V8 startup verification store");
+        let scratch_db = scratch_directory.open()?;
+        #[cfg(test)]
+        {
+            assert!(scratch_directory.0.join("db").is_file());
+            *self.startup_v8_scratch_path.lock() = Some(scratch_directory.0.clone());
+        }
         let asset_genesis = self.poseidon2_v8_asset_genesis_bytes()?;
         let scratch = poseidon2_v8_state::Poseidon2V8StateStore::open_with_assets(
             &scratch_db,

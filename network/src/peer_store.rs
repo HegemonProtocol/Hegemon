@@ -3,11 +3,23 @@ use serde::{Deserialize, Serialize};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 const PERSIST_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+// The decoder checks the frame length only after reading. Bound the read
+// itself and keep one extra byte so an oversized file cannot be truncated
+// to a valid-looking prefix, even if it grows while being read.
+fn read_peer_cache(reader: impl Read) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(wire::MAX_PEER_STORE_LEN as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct PeerRecord {
@@ -95,7 +107,7 @@ impl PeerStore {
     /// Load this advisory reconnect cache. Unreadable or corrupt cache data
     /// must not prevent discovery from configured seeds.
     pub fn load(&mut self) {
-        let bytes = match fs::read(&self.config.path) {
+        let bytes = match fs::File::open(&self.config.path).and_then(read_peer_cache) {
             Ok(bytes) => bytes,
             Err(err) => {
                 if err.kind() != std::io::ErrorKind::NotFound {
@@ -425,6 +437,39 @@ mod tests {
         }
 
         store
+    }
+
+    #[test]
+    fn peer_cache_bounds_reads_and_quarantines_oversized_files() {
+        let size = wire::MAX_PEER_STORE_LEN;
+        let mut source = io::Cursor::new(vec![0_u8; size + 128]);
+        assert_eq!(read_peer_cache(&mut source).unwrap().len(), size + 1);
+        assert_eq!(source.position(), (size + 1) as u64);
+
+        let dir = temp_path("peer-cache-oversize");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("peers.bin");
+        let config = PeerStoreConfig::with_path(&path);
+        let mut store = PeerStore::new(config.clone());
+        store.record_connected(addr_for_peer_id(1));
+        let file_len = (size + 128) as u64;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(file_len)
+            .unwrap();
+        store.load();
+        assert!(store.addresses().is_empty());
+        assert_eq!(
+            fs::metadata(path.with_extension("corrupt")).unwrap().len(),
+            file_len
+        );
+        store.record_connected(addr_for_peer_id(2));
+        let mut reopened = PeerStore::new(config);
+        reopened.load();
+        assert_eq!(reopened.addresses(), vec![addr_for_peer_id(2)]);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

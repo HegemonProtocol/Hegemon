@@ -457,10 +457,18 @@ async fn public_get_response(
         let (status, value) = if health {
             native_health_payload(&worker_node)
         } else {
-            json!({"name": "hegemon-node", "version": crate::NODE_VERSION, "best": worker_node.consensus_status()})
+            (
+                StatusCode::OK,
+                json!({
+                    "name": "hegemon-node",
+                    "version": crate::NODE_VERSION,
+                    "best": worker_node.consensus_status(),
+                }),
+            )
         };
         (status, value, permit)
-    }).await;
+    })
+    .await;
     match result {
         Ok((status, value, permit)) => public_admission::hold_public_response_permit(
             json_response(&node, status, value),
@@ -2736,6 +2744,29 @@ mod hgn_only_release_boundary_tests {
 #[cfg(test)]
 mod public_transport_contract_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn safe_and_public_root_report_the_node_version() {
+        for policy in ["safe", "public-submit"] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = crate::native::tests::test_config(dir.path(), 0x207f_ffff, policy, false);
+            let node = NativeNode::open(config).unwrap();
+            let request = axum::http::Request::builder()
+                .uri("/")
+                .extension(axum::extract::ConnectInfo(
+                    "127.0.0.1:1234".parse::<SocketAddr>().unwrap(),
+                ))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = root_transport_handler(State(node), request).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), MAX_NATIVE_RPC_BODY_BYTES)
+                .await
+                .unwrap();
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["version"], crate::NODE_VERSION);
+        }
+    }
 
     #[test]
     fn public_response_budget_includes_bounded_errors_and_batch_framing() {
