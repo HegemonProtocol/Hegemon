@@ -12,7 +12,7 @@ import check_release_crypto_profile as profile
 
 MANIFEST = "target/release/hegemon-release-artifacts.json"
 DISTRIBUTION_REFUSAL = (b"v0.12 private launch authorization failed: "
-                        b"SMZL release check failed. release control mismatch DESIGN.md\n")
+                        b"SMZL release check failed. release control mismatch .github/workflows/ntime-rolling.yml\n")
 
 
 def check_context(args, env):

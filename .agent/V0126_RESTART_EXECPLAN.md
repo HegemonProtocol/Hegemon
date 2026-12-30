@@ -82,3 +82,22 @@ On 2026-12-30, the integrated 0.12.6-rc.2 source at 9d4d482 and the released v0.
 Both integrated restarts matched authenticated evidence and skipped scratch replay. The first pass used a new directory on the node data volume and removed it. Independent release review is outstanding. The clean full-history source check correctly rejects the changed verifier and historical controls. No publication or deployment is part of this run.
 
 Updated after all test children exited to preserve the actual paired measurements and release limits.
+
+## v0.12.6 integration and native qualification
+
+On 2026-12-30 the operator authorized merging #3 through #8 with the
+combined corrections and building all four native targets. Preserve
+their original ancestry in one integration merge. Change the four
+product labels together and keep the pinned 0.12.3 network identity.
+Apply rustfmt 1.91.1 to the touched state module and refresh the three
+formal inventories. Validate the exact delta against main at bc5864c.
+Retain the frozen source and independent authorization checks.
+
+Run the branch checks with full history and verify the launcher, package
+and version tests. Bind the read-only build workflow to a clean commit
+and tree. Require locked native builds for Linux x86-64, Windows x86-64,
+Apple silicon and Intel Mac, packaged isolated genesis, the retained
+positive and negative proof corpus, recovery and networking tests and
+disposable development payments with fresh replay. Preserve platform
+receipts separately. Reject any mismatch or incomplete run. This stage
+does not grant source or platform approval, tag, publish or deploy.

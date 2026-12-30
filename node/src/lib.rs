@@ -16,7 +16,7 @@
 //! ```
 
 /// Candidate package label, independent of network and proof identity.
-pub const NODE_VERSION: &str = "0.12.6-rc.2";
+pub const NODE_VERSION: &str = "0.12.6";
 
 pub mod chain_spec;
 pub mod config;
