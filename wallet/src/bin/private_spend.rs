@@ -63,15 +63,15 @@ impl SpendAuthority {
     }
     fn apply_page(
         &self,
-        store: &WalletStore,
+        replay: &mut wallet::store::PrivateSpendReplay,
         blocks: &[wallet::poseidon2_v8_sync::Poseidon2V8CanonicalBlock],
     ) -> Result<Vec<wallet::poseidon2_v8_sync::Poseidon2V8SyncDelta>> {
         match self {
-            Self::Source(t) => Ok(store.apply_private_spend_source_page(blocks, t)?),
+            Self::Source(t) => Ok(replay.apply_source_page(blocks, t)?),
             #[cfg(feature = "private-spend-dev-artifacts")]
             Self::Development(t) => blocks
                 .iter()
-                .map(|block| Ok(store.apply_private_spend_development_block(block, t)?))
+                .map(|block| Ok(replay.apply_development(block, t)?))
                 .collect(),
         }
     }
@@ -670,11 +670,11 @@ async fn authority(a: &Args, node: &wallet::node_rpc::NodeRpcClient) -> Result<S
     ))
 }
 async fn sync(
-    s: &WalletStore,
+    s: WalletStore,
     node: &wallet::node_rpc::NodeRpcClient,
     token: &SpendAuthority,
-) -> Result<()> {
-    token.initialize(s)?;
+) -> Result<WalletStore> {
+    token.initialize(&s)?;
     // Locate the common ancestor before detaching. Rollback rebuilds and
     // validates the retained history, so only do it once per fork.
     let tip = s.poseidon2_v8_tip()?;
@@ -693,6 +693,7 @@ async fn sync(
     let end = target.height;
     let end_hash = unhex::<32>(&target.hash)?;
     let start = s.poseidon2_v8_tip()?.height;
+    let mut replay = s.start_private_spend_replay(end)?;
     let started = std::time::Instant::now();
     print_wallet_progress("sync", start, end, 0, 0);
     let mut reported = started;
@@ -709,7 +710,7 @@ async fn sync(
                 "unexpected canonical block range"
             );
         }
-        for delta in token.apply_page(s, &batch)? {
+        for delta in token.apply_page(&mut replay, &batch)? {
             height += 1;
             recovered = recovered.saturating_add(delta.recovered);
             if height == end
@@ -727,13 +728,14 @@ async fn sync(
             }
         }
     }
-    let synced = s.poseidon2_v8_tip()?;
+    let synced = replay.tip()?;
     ensure!(
         synced.height == end
             && synced.block_hash == end_hash
             && node.block_hash(end).await? == Some(end_hash),
         "wallet sync target changed"
     );
+    let s = replay.finish(end_hash)?;
     match token {
         SpendAuthority::Source(source) => s.checkpoint_private_spend_sync(source, end, end_hash),
         #[cfg(feature = "private-spend-dev-artifacts")]
@@ -746,7 +748,7 @@ async fn sync(
         recovered,
         started.elapsed().as_millis(),
     );
-    Ok(())
+    Ok(s)
 }
 
 fn print_wallet_progress(stage: &str, current: u64, target: u64, notes: usize, elapsed_ms: u128) {
@@ -1592,7 +1594,7 @@ async fn run(args: Args, failure: &mut app::Failure) -> Result<Value> {
             "retiring an attempt requires a full wallet"
         );
     }
-    sync(&store, &node, &token).await?;
+    let store = sync(store, &node, &token).await?;
     let r = reference(&store, &token)?;
     failure.code = "snapshot_failed";
     if args.json

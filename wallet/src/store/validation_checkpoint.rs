@@ -257,6 +257,38 @@ mod tests {
     }
 
     #[test]
+    fn private_spend_replay_tags_only_the_finished_image_and_skips_noop_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = authority();
+        let store = create(dir.path(), &source);
+        save(&store, &source);
+        assert!(matches(&store));
+        let path = store.path.clone();
+        let original = fs::read(&path).unwrap();
+        let mut replay = store.start_private_spend_replay(1).unwrap();
+        let block = Poseidon2V8CanonicalBlock {
+            height: 1,
+            parent_hash: replay.tip().unwrap().block_hash,
+            hash: [11; 32],
+            action_bytes: vec![],
+        };
+        replay.apply_source_page(&[block], &source).unwrap();
+        assert!(fs::read(&path).unwrap() == original);
+        let store = replay.finish([11; 32]).unwrap();
+        assert!(!matches(&store));
+        save(&store, &source);
+        assert!(matches(&store));
+        let saved = fs::read(&path).unwrap();
+        let store = store
+            .start_private_spend_replay(1)
+            .unwrap()
+            .finish([11; 32])
+            .unwrap();
+        assert!(matches(&store));
+        assert!(fs::read(path).unwrap() == saved);
+    }
+
+    #[test]
     fn checkpoint_binds_exact_wallet_path_key_tip_and_published_image() {
         let dir = tempfile::tempdir().unwrap();
         let source = authority();
