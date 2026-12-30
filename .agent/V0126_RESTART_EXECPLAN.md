@@ -14,7 +14,7 @@ A verified laptop or operator node should be able to restart without proving the
 - [x] 2026-12-30 17:30 UTC. Exercise full replay, invalidation, reorganization and memory tests. Twelve restart tests pass alongside the storage and startup checks. The broader run passed 1,095 tests with 19 ignored.
 - [x] 2026-12-30 17:28 UTC. Document the external host memory evidence procedure in runbooks/p2p_node_vps.md.
 - [x] 2026-12-30 19:38 UTC. Clean recovery took 4,437.058 seconds on the released node and 89.121 seconds on the standalone candidate. The standalone candidate recovered after a kill in 83.943 seconds.
-- [ ] Complete the released crash test and compare the integrated build on another copy of the identical snapshot.
+- [x] 2026-12-30 21:23 UTC. Complete the released crash test and compare the integrated build on a fresh copy of the same snapshot. All processes returned the same tip.
 - [x] 2026-12-30 19:41 UTC. Create a new local integration branch from main bc5864c, retaining the heads of #3, #4, #7, #5, #6, #8 and standalone 6365cc9.
 - [x] 2026-12-30 19:50 UTC. Reconcile disk-backed scratch storage, health responses, wallet publication failures, historical sync behavior and source evidence.
 - [x] 2026-12-30 20:14 UTC. Verify combined node, wallet, service and source checks. The 122-block disposable real-spend lifecycle passed, including a pending payment over forced replay and authenticated restarts. The full node suite passed 1,119 with 19 ignored, network passed 153, wallet and CLI passed 422 with eight ignored, and walletd passed 19.
@@ -74,3 +74,11 @@ The new request on 2026-12-30 includes William’s changes. Use .agent/DISK_BACK
 Test unconfirmed payment checks, automatic reopen refusal for ambiguous wallet writes, RPC health and full transfer pages on a verified recovery target. Run cargo build --release --locked -p hegemon-node --bin hegemon-node --no-default-features, then the node library, wallet and peer-cache suites and the source checks. Use the disk-backed scratch store under the data volume, then a clean restart and crash recovery after validating the same fixed tip. Preserve the first candidate for comparison.
 
 Adaptation notes for the 2026-12-30 combined build. HegemonProtocol/Hegemon #3 includes Pauli-Group/Hegemon #225. The 64-block transfer-page scheduling and regression are adapted from William Doyle’s Pauli-Group/Hegemon #224 at 25d550659eaf521df19ae3d03d1a1fa1a8bb0549. The trusted on-disk wallet generation is never inferred from a failed final sync. The measured executable uses the same manifest, identity and proof fixture as the prior node. Old exact source inventories cannot authorize a modified binary. Retain the unmodified CI and authorization checks.
+
+## Final local results
+
+On 2026-12-30, the integrated 0.12.6-rc.2 source at 9d4d482 and the released v0.12.3 node both served the same 17,515-block history. The control took 4,437.058 seconds after SIGTERM and 5,338.587 after SIGKILL. The integrated candidate took 59.545 and 60.266 seconds respectively. Peak resident memory in MiB was 5,631 and 6,658 on the control versus 4,631 and 4,638 on the candidate. Full verification took 5,383.330 and 5,471.114 seconds respectively. These are single observations with shared workloads on macOS. They do not establish the cause of an external server outage.
+
+Both integrated restarts matched authenticated evidence and skipped scratch replay. The first pass used a new directory on the node data volume and removed it. Independent release review is outstanding. The clean full-history source check correctly rejects the changed verifier and historical controls. No publication or deployment is part of this run.
+
+Updated after all test children exited to preserve the actual paired measurements and release limits.
