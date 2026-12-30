@@ -4765,6 +4765,7 @@ pub struct NativeNode {
     pending_action_group_commit: NativePendingActionGroupCommit,
     pending_proof_admissions_in_flight: Arc<Mutex<BTreeSet<ActionSemanticId48>>>,
     rejected_pending_actions: Mutex<RejectedPendingActionCache>,
+    pending_private_spend_proofs: Arc<launch_v8_verifier::PendingPrivateSpendProofCache>,
     block_body_send_cache: Mutex<NativeBlockBodySendCache>,
     da_encoding_cache: Mutex<NativeDaEncodingCache>,
     da_encoding_build_lock: Mutex<()>,

@@ -449,7 +449,8 @@ pub(crate) fn apply_poseidon2_v8_plan_and_admit_atomic_manifest_in_transaction(
 
 /// Records only transitions returned by the exact source verifier. The typed
 /// pending/order planner therefore never consumes a host-parsed statement as
-/// proof of validity, and the expensive SMZ9 verifier still runs exactly once.
+/// proof of validity. Each verdict comes from the exact source verifier;
+/// only the opt-in pending private-spend connector can reuse a prior success.
 struct RecordingPoseidon2V8Verifier<V> {
     inner: V,
     transitions: Vec<poseidon2_v8_state::Poseidon2V8PublicTransition>,
@@ -2644,6 +2645,9 @@ impl NativeNode {
             pending_action_group_commit: NativePendingActionGroupCommit::default(),
             pending_proof_admissions_in_flight: Arc::new(Mutex::new(BTreeSet::new())),
             rejected_pending_actions: Mutex::new(RejectedPendingActionCache::default()),
+            pending_private_spend_proofs: Arc::new(
+                launch_v8_verifier::PendingPrivateSpendProofCache::default(),
+            ),
             block_body_send_cache: Mutex::new(NativeBlockBodySendCache::for_chain(
                 selected_chain_id,
             )),
@@ -5681,7 +5685,9 @@ impl NativeNode {
             .collect::<Vec<_>>();
         let block = poseidon2_v8_state::Poseidon2V8UnverifiedBlock::new(context, &leaves)
             .map_err(|error| anyhow!("native V8 pending leaf rejected: {error}"))?;
-        let mut verifier = RecordingPoseidon2V8Verifier::new(production.connector());
+        let mut verifier = RecordingPoseidon2V8Verifier::new(
+            production.pending_batch_connector(Arc::clone(&self.pending_private_spend_proofs)),
+        );
         let verified_tip = store
             .verify_uncommitted_block(block, &mut verifier)
             .map_err(|error| {

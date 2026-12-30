@@ -21,6 +21,10 @@ use protocol_shielded_pool::private_spend_transport;
 use protocol_shielded_pool::rp06_transport::{self, Rp06ExpectedContext};
 use protocol_versioning::launch_candidate::{self, LaunchProofKind, LaunchProofRequest};
 use protocol_versioning::{ProofAuthorityClass, TxProofBackend};
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::{Arc, Mutex},
+};
 use transaction_circuit::{
     private_spend, smallwood_htlc, smallwood_htlc_transport,
     smallwood_poseidon2_v8_rp06::{
@@ -390,6 +394,7 @@ impl LaunchStartup {
         NativeLaunchVerifier {
             startup: self,
             references: None,
+            pending_private_spend_proofs: None,
         }
     }
     fn rp06_context(self) -> Result<Rp06ExpectedContext, String> {
@@ -1255,10 +1260,165 @@ pub(crate) fn asset_genesis_bytes(
     state.encode_exact().map(Some).map_err(|e| e.to_string())
 }
 
+/// Scope reuse to one source identity and one candidate parent. Candidate
+/// block hashes change as pending actions arrive; the proof verifier consumes
+/// the exact public statement and proof bytes, not that candidate hash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingPrivateSpendProofScope {
+    chain_id: [u8; 32],
+    manifest_digest: [u8; 64],
+    genesis_hash: [u8; 32],
+    relation_digest: [u8; 64],
+    parent_height: u64,
+    parent_hash: [u8; 32],
+}
+
+impl PendingPrivateSpendProofScope {
+    fn new(startup: LaunchStartup, block: Poseidon2V8BlockContext) -> Self {
+        Self {
+            chain_id: startup.chain_id,
+            manifest_digest: startup.manifest_digest,
+            genesis_hash: startup.genesis_hash,
+            relation_digest: startup.private_spend_relation,
+            parent_height: block.parent_height(),
+            parent_hash: block.parent_hash(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct PendingPrivateSpendProofEntries {
+    scope: Option<PendingPrivateSpendProofScope>,
+    // HashSet lookup also compares the entire byte string. A hash collision
+    // cannot substitute an unverified statement/proof. Share the allocation
+    // between lookup and FIFO eviction.
+    exact: HashSet<Arc<[u8]>>,
+    fifo: VecDeque<Arc<[u8]>>,
+    bytes: usize,
+}
+
+/// Volatile, bounded local verification-result cache for *uncommitted*
+/// private-spend preflight only. No transition, reference receipt, failed
+/// proof, or durable acceptance record is retained.
+pub(crate) struct PendingPrivateSpendProofCache {
+    entries: Mutex<PendingPrivateSpendProofEntries>,
+    max_entries: usize,
+    max_bytes: usize,
+    #[cfg(test)]
+    verifier_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl Default for PendingPrivateSpendProofCache {
+    fn default() -> Self {
+        Self::new(
+            super::MAX_POSEIDON2_V8_ACTIONS_PER_BLOCK,
+            super::MAX_NATIVE_BLOCK_ACTION_BYTES,
+        )
+    }
+}
+
+impl std::fmt::Debug for PendingPrivateSpendProofCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingPrivateSpendProofCache")
+            .field("max_entries", &self.max_entries)
+            .field("max_bytes", &self.max_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingPrivateSpendProofCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: Mutex::new(PendingPrivateSpendProofEntries::default()),
+            max_entries,
+            max_bytes,
+            #[cfg(test)]
+            verifier_calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn verify_or_record(
+        &self,
+        scope: PendingPrivateSpendProofScope,
+        exact: &[u8],
+        verify: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        // If a worker panicked while holding this lock, ignore the poisoned
+        // cache and use the original verification path. Do not recover or
+        // trust partially modified cache state.
+        let cache_available = match self.entries.lock() {
+            Ok(mut entries) => {
+                if entries.scope != Some(scope) {
+                    *entries = PendingPrivateSpendProofEntries {
+                        scope: Some(scope),
+                        ..Default::default()
+                    };
+                }
+                if entries.exact.contains(exact) {
+                    return Ok(());
+                }
+                true
+            }
+            Err(_) => false,
+        };
+
+        // Never hold the cache lock across cryptography, including when
+        // several leaves are verified in parallel. Concurrent duplicate
+        // misses may perform redundant verification, but cannot authorize
+        // a proof before a successful result.
+        #[cfg(test)]
+        self.verifier_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        verify()?;
+
+        if !cache_available || self.max_entries == 0 || exact.len() > self.max_bytes {
+            return Ok(());
+        }
+        let Ok(mut entries) = self.entries.lock() else {
+            return Ok(());
+        };
+        // A completed stale work item must not populate a different parent.
+        if entries.scope != Some(scope) || entries.exact.contains(exact) {
+            return Ok(());
+        }
+        while entries.exact.len() >= self.max_entries
+            || entries.bytes > self.max_bytes - exact.len()
+        {
+            let oldest = entries.fifo.pop_front().expect("nonempty cache");
+            assert!(entries.exact.remove(oldest.as_ref()));
+            entries.bytes -= oldest.len();
+        }
+        let exact: Arc<[u8]> = Arc::from(exact);
+        entries.bytes += exact.len();
+        entries.exact.insert(Arc::clone(&exact));
+        entries.fifo.push_back(exact);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verifier_calls(&self) -> usize {
+        self.verifier_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct NativeLaunchVerifier {
     startup: LaunchStartup,
     references: Option<CanonicalLaunchReferences>,
+    pending_private_spend_proofs: Option<Arc<PendingPrivateSpendProofCache>>,
+}
+
+impl NativeLaunchVerifier {
+    /// Opt-in only for the pending-batch verifier. Default connectors used by
+    /// canonical block import and startup replay remain entirely uncached.
+    pub(crate) fn with_pending_private_spend_proofs(
+        mut self,
+        cache: Arc<PendingPrivateSpendProofCache>,
+    ) -> Self {
+        self.pending_private_spend_proofs = Some(cache);
+        self
+    }
 }
 impl Poseidon2V8ExactLeafVerifier for NativeLaunchVerifier {
     fn exact_leaf_proof_units(&self, exact: &[u8]) -> Result<usize, String> {
@@ -1491,10 +1651,23 @@ impl NativeLaunchVerifier {
             for bytes in carrier.ciphertexts {
                 canonical_private_ciphertext(bytes)?;
             }
-            // Proof acceptance precedes construction of the checked effects.
-            // The verifier consumes the unchanged complete SMZD proof.
-            private_spend::verify_candidate(&statement, carrier.proof)
-                .map_err(|e| e.to_string())?;
+            // All authority, exact transport, canonical reference and
+            // ciphertext checks above run on every call. Reuse only the
+            // successful cryptographic verdict for the same exact bytes;
+            // effects and the checked reference below are constructed anew.
+            let verify = || {
+                private_spend::verify_candidate(&statement, carrier.proof)
+                    .map_err(|e| e.to_string())
+            };
+            if let Some(cache) = &self.pending_private_spend_proofs {
+                cache.verify_or_record(
+                    PendingPrivateSpendProofScope::new(self.startup, block),
+                    exact,
+                    verify,
+                )?;
+            } else {
+                verify()?;
+            }
             attach_checked_reference(
                 private_spend_transition(self.startup, &statement)?,
                 checked,
@@ -2373,6 +2546,140 @@ mod tests {
             .verify_exact_v8_leaf(stale, 0, view.exact_native_leaf())
             .unwrap_err();
         assert!(error.contains("stale for the selected application parent"));
+    }
+
+    fn cache_scope(parent_height: u64, parent_hash: [u8; 32]) -> PendingPrivateSpendProofScope {
+        let (startup, _) = fixture();
+        PendingPrivateSpendProofScope::new(
+            startup,
+            Poseidon2V8BlockContext::new(parent_height, parent_hash, parent_height + 1, [0x91; 32])
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn pending_private_spend_cache_linear_sequential_batches_and_changed_bytes() {
+        let cache = PendingPrivateSpendProofCache::new(32, 4096);
+        let scope = cache_scope(17, [1; 32]);
+        let carriers = (0..20).map(|i| vec![i; 32]).collect::<Vec<_>>();
+        for end in 1..=carriers.len() {
+            for exact in &carriers[..end] {
+                cache.verify_or_record(scope, exact, || Ok(())).unwrap();
+            }
+        }
+        assert_eq!(cache.verifier_calls(), 20, "not 1+2+...+20");
+        let mut changed = carriers[0].clone();
+        changed[31] ^= 1;
+        for _ in 0..2 {
+            assert_eq!(
+                cache.verify_or_record(scope, &changed, || Err("invalid proof".into())),
+                Err("invalid proof".into()),
+            );
+        }
+        assert_eq!(cache.verifier_calls(), 22, "failures are never retained");
+        cache
+            .verify_or_record(scope, &carriers[0], || panic!("unchanged proof was cached"))
+            .unwrap();
+        assert_eq!(cache.verifier_calls(), 22);
+    }
+
+    #[test]
+    fn pending_private_spend_cache_parent_source_and_stale_completion() {
+        let cache = PendingPrivateSpendProofCache::new(8, 128);
+        let a = cache_scope(17, [1; 32]);
+        let b = cache_scope(17, [2; 32]);
+        let c = cache_scope(18, [3; 32]);
+        let mut different_source = c;
+        different_source.manifest_digest[0] ^= 1;
+        let exact = b"exact carrier";
+        cache.verify_or_record(a, exact, || Ok(())).unwrap();
+        // A same-height reorg and a subsequent new tip both miss.
+        for scope in [b, c, different_source, a] {
+            cache.verify_or_record(scope, exact, || Ok(())).unwrap();
+        }
+        assert_eq!(cache.verifier_calls(), 5);
+
+        // Simulate a parent change while A's verification is in progress.
+        // Verification must not hold a cache lock or put A's proof into B.
+        cache
+            .verify_or_record(a, b"in flight", || {
+                cache.verify_or_record(b, b"other", || Ok(()))?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(cache.entries.lock().unwrap().scope, Some(b));
+        assert!(!cache
+            .entries
+            .lock()
+            .unwrap()
+            .exact
+            .contains(b"in flight".as_slice()));
+        assert_eq!(cache.verifier_calls(), 7);
+        cache
+            .verify_or_record(b, b"in flight", || Err("not valid".into()))
+            .unwrap_err();
+        assert_eq!(cache.verifier_calls(), 8);
+    }
+
+    #[test]
+    fn pending_private_spend_cache_bounded_fifo_and_oversize_fallback() {
+        let cache = PendingPrivateSpendProofCache::new(2, 6);
+        let scope = cache_scope(17, [1; 32]);
+        for exact in [b"aaa".as_slice(), b"bbb", b"cccc"] {
+            cache.verify_or_record(scope, exact, || Ok(())).unwrap();
+        }
+        {
+            let entries = cache.entries.lock().unwrap();
+            assert_eq!(entries.exact.len(), 1);
+            assert_eq!(entries.bytes, 4);
+            assert!(!entries.exact.contains(b"aaa".as_slice()));
+            assert!(!entries.exact.contains(b"bbb".as_slice()));
+        }
+        for _ in 0..2 {
+            cache
+                .verify_or_record(scope, b"oversized", || Ok(()))
+                .unwrap();
+        }
+        assert_eq!(cache.verifier_calls(), 5);
+        assert_eq!(cache.entries.lock().unwrap().bytes, 4);
+
+        // With spare bytes, entry count still bounds retained allocations.
+        let cache = PendingPrivateSpendProofCache::new(2, 100);
+        for exact in [b"a".as_slice(), b"b", b"c"] {
+            cache.verify_or_record(scope, exact, || Ok(())).unwrap();
+        }
+        assert_eq!(cache.entries.lock().unwrap().exact.len(), 2);
+        assert!(!cache
+            .entries
+            .lock()
+            .unwrap()
+            .exact
+            .contains(b"a".as_slice()));
+        let disabled = PendingPrivateSpendProofCache::new(0, 100);
+        for _ in 0..2 {
+            disabled.verify_or_record(scope, b"a", || Ok(())).unwrap();
+        }
+        assert_eq!(disabled.verifier_calls(), 2);
+        assert!(disabled.entries.lock().unwrap().exact.is_empty());
+    }
+
+    #[test]
+    fn pending_private_spend_cache_poisoned_lock_forces_fresh_verification() {
+        let cache = PendingPrivateSpendProofCache::new(2, 100);
+        let scope = cache_scope(17, [1; 32]);
+        let exact = b"previously verified";
+        cache.verify_or_record(scope, exact, || Ok(())).unwrap();
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = cache.entries.lock().unwrap();
+            panic!("test cache poison");
+        });
+        assert!(cache.entries.is_poisoned());
+        for _ in 0..2 {
+            assert!(cache
+                .verify_or_record(scope, exact, || Err("fresh verification failure".into()))
+                .is_err());
+        }
+        assert_eq!(cache.verifier_calls(), 3);
     }
 
     #[test]
