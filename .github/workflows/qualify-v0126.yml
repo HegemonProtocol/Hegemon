@@ -1,0 +1,310 @@
+name: v0.12.6 native qualification
+
+on:
+  push:
+    branches: ['codex/qualify-v0126']
+    paths:
+      - '.github/workflows/qualify-v0126.yml'
+      - 'scripts/v0126.json'
+      - 'scripts/qualify_v0126.py'
+      - 'scripts/paid.py'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'HegemonProtocol/Hegemon' && github.ref == 'refs/heads/codex/qualify-v0126'
+    name: Build and test ${{ matrix.label }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+            products: target/release
+          - label: macos-arm64
+            runner: macos-15
+            triple: aarch64-apple-darwin
+            products: target/release
+          - label: macos-x86_64
+            runner: macos-15-intel
+            triple: x86_64-apple-darwin
+            products: target/x86_64-apple-darwin/release
+          - label: windows-x86_64
+            runner: windows-2025
+            triple: x86_64-pc-windows-msvc
+            products: target/release
+    defaults:
+      run:
+        shell: bash
+        working-directory: src
+    env:
+      SOURCE_SHA: '926bb983aca966fb8704523c9e23b520b677c03b'
+      SOURCE_TREE: '6e9f1de5463824c8965aeda7e20881b346ce3450'
+      SOURCE_DIGEST: '5ac327dc9bb2330ef213f7a98a8d89935853f7df1698a3cc31b6c5c45b3ebf86'
+      RUST_TEST_THREADS: '1'
+      PLATFORM: ${{ matrix.label }}
+      NATIVE_TRIPLE: ${{ matrix.triple }}
+      PRODUCTS: ${{ matrix.products }}
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+      RUSTUP_TOOLCHAIN: '1.91.1'
+      RUSTUP_AUTO_INSTALL: '0'
+      PYTHONDONTWRITEBYTECODE: '1'
+      HEGEMON_SEEDS: ''
+      HEGEMON_MINE: '0'
+      HEGEMON_BOOTSTRAP_AUTHORING: '0'
+    steps:
+      - name: Check out maintenance policy separately
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          path: controller
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/v0126.json
+            /scripts/qualify_v0126.py
+            /scripts/paid.py
+      - name: Check out only the immutable maintenance source
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        env:
+          GIT_CONFIG_COUNT: '2'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+          GIT_CONFIG_KEY_1: core.longpaths
+          GIT_CONFIG_VALUE_1: 'true'
+        with:
+          path: src
+          # Include the integration parent and all six original PR tips.
+          fetch-depth: 40
+          ref: '926bb983aca966fb8704523c9e23b520b677c03b'
+          persist-credentials: false
+      - name: Verify commit, tree, maintenance scope, network and proof inputs
+        run: |
+          set -euo pipefail
+          test ! -e target
+          python3 -I -B ../controller/scripts/qualify_v0126.py source
+      - name: Verify retirement of the pre-mainnet launcher and its historical fixture
+        if: runner.os == 'Linux'
+        run: python3 -I -B scripts/test_premainnet_launcher.py
+      - name: Verify source, native host and locked dependencies
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test -z "$(git status --porcelain)"
+          mkdir -p target/evidence
+          echo "Driver $GITHUB_SHA, source $SOURCE_SHA, tree $SOURCE_TREE, platform $PLATFORM" | tee target/evidence/host.log
+          python3 -I -B - <<'PY'
+          import hashlib, os, pathlib, platform, sys
+          expected = ('arm64', 'aarch64') if os.environ['PLATFORM'] == 'macos-arm64' else ('x86_64', 'amd64')
+          assert platform.machine().lower() in expected
+          assert sys.version_info >= (3, 10)
+          assert hashlib.sha256(pathlib.Path('Cargo.lock').read_bytes()).hexdigest() == '8f4f4dc1ec04de2f32bf3728f037d2f784880a3b43a7a5027d728d0fb64aaf2d'
+          PY
+          rustup toolchain install 1.91.1 --profile minimal --no-self-update
+          rustc -vV | tee -a target/evidence/host.log
+          test "$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')" = "$NATIVE_TRIPLE"
+          test "$(rustc -vV | sed -n 's/^release: //p' | tr -d '\r')" = 1.91.1
+          cargo fetch --locked --target "$NATIVE_TRIPLE"
+          cargo fetch --locked --target "$NATIVE_TRIPLE" --manifest-path scripts/maintenance/digest/Cargo.toml
+          test -z "$(git status --porcelain)"
+      - name: Build and check the four native release products on Linux or macOS
+        if: runner.os != 'Windows'
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/build_smzl_candidate.py --mode release --pins config/mainnet/0.12/smzl.pins.json --network-manifest config/mainnet/0.12/smzl.json
+          test -z "$(git status --porcelain)"
+      - name: Build and check the four native release products on Windows
+        if: runner.os == 'Windows'
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          set -euo pipefail
+          # Resolve Git's native Bash before Windows' WSL shim. The builder
+          # passes only PATH, INCLUDE, LIB and other approved environment keys.
+          python3 -I -B - <<'PY'
+          import os, pathlib, subprocess, sys
+          path = pathlib.Path
+          root = path.cwd()
+          vswhere = path(os.environ['ProgramFiles(x86)']) / 'Microsoft Visual Studio/Installer/vswhere.exe'
+          vs = subprocess.check_output([str(vswhere), '-latest', '-products', '*', '-requires',
+               'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath'], text=True).strip()
+          assert vs
+          vcvars = path(vs) / 'VC/Auxiliary/Build/vcvars64.bat'
+          assert vcvars.is_file()
+          raw = subprocess.check_output('cmd.exe /d /s /c ""' + str(vcvars) + '" >nul && set"', text=True, errors='replace')
+          env = dict(line.split('=', 1) for line in raw.splitlines() if '=' in line and not line.startswith('='))
+          env = {k.upper(): v for k, v in env.items()}
+          for key in ('INCLUDE', 'LIB', 'PATH'):
+              assert env.get(key)
+              os.environ[key] = env[key]
+          git = path(os.environ['ProgramFiles']) / 'Git'
+          shell = git / 'usr/bin'
+          assert (shell / 'bash.exe').is_file()
+          os.environ['PATH'] += os.pathsep + str(git/'mingw64/bin') + os.pathsep + str(shell)
+          os.chdir(shell)
+          version = subprocess.check_output(['bash', '--version'], cwd=root)
+          assert version.startswith(b'GNU bash')
+          linker = subprocess.check_output(['bash', '-c', 'cygpath -aw "$(command -v link.exe)"'], cwd=root, text=True).strip()
+          print('Native linker', linker, flush=True)
+          assert path(linker).is_relative_to(path(vs)) and path(linker).name.lower()=='link.exe'
+          cmd = [sys.executable, '-I', '-B', str(root/'scripts/build_smzl_candidate.py'), '--mode', 'release',
+                 '--pins', str(root/'config/mainnet/0.12/smzl.pins.json'),
+                 '--network-manifest', str(root/'config/mainnet/0.12/smzl.json')]
+          subprocess.run(cmd, check=True)
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as f:
+              print('CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=' + linker, file=f)
+              for key in ('LIB','INCLUDE'):
+                  print(key+'='+env[key], file=f)
+          PY
+          test -z "$(git status --porcelain)"
+      - name: Verify native identity and package locally for isolated tests
+        id: native
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          set -euo pipefail
+          python3 -I -B - <<'PY'
+          import hashlib, json, os, pathlib, subprocess, sys
+          base = pathlib.Path(os.environ['PRODUCTS'])
+          manifest = base / 'hegemon-release-artifacts.json'
+          m = json.loads(manifest.read_bytes())
+          assert (m['source_head'], m['source_index_tree'], m['target_triple']) == (os.environ['SOURCE_SHA'], os.environ['SOURCE_TREE'], os.environ['NATIVE_TRIPLE'])
+          assert m['source_tree_sha256'] == os.environ['SOURCE_DIGEST']
+          label = os.environ['PLATFORM']
+          suffix = '.exe' if os.name == 'nt' else ''
+          argv = [sys.executable, '-B', 'scripts/release_artifact_manifest.py', 'package', '--manifest', manifest.as_posix(), '--output-dir', 'target/distribution', '--asset-manifest-name', 'hegemon-release-assets-'+label+'.json']
+          for package, name in [('hegemon-node','hegemon-node'), ('wallet','wallet'), ('walletd','walletd'), ('wallet','private-spend')]:
+              path = (base / (name + suffix)).as_posix()
+              argv += ['--expect', f'{package}:{name}:{path}', '--asset', f'{package}:{name}:{name}-{label}{suffix}']
+          subprocess.run(argv, check=True)
+          PY
+          python3 -I -B scripts/package_v012_candidate.py create --output-dir target/v012-package
+      - name: Audit the four Linux binaries and confirm the release guard
+        if: runner.os == 'Linux'
+        run: python3 -I -B scripts/audit_branch_binaries.py
+      - name: Test the packaged launcher, isolated genesis and retained SMZL proofs
+        id: smoke
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          set -euo pipefail
+          python3 -I -B ../controller/scripts/qualify_v0126.py native 2>&1 | tee target/evidence/qualify.log
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git status --porcelain)"
+      - name: Retain only tested release products and evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: unpublished-v0126-${{ matrix.label }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            src/target/evidence/host.log
+            src/target/evidence/qualify.log
+            src/target/distribution/
+            src/target/v012-package/
+            src/target/v012-qualification/backend.log
+            src/target/v012-qualification/launcher.log
+            src/${{ matrix.products }}/hegemon-release-artifacts.json
+            src/${{ matrix.products }}/smzl-candidate.json
+            src/target/v012-qualification/source.json
+            src/target/v012-qualification/package.json
+            src/target/v012-qualification/qualification.json
+            src/target/v012-qualification/ordinary.json
+            src/target/v012-qualification/launcher.json
+            src/target/v012-qualification/ordinary.log
+            src/target/v012-qualification/backend/
+      - name: Exercise the native network tests including seed fallback and authenticated referrals
+        env:
+          CARGO_NET_OFFLINE: 'true'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          RUST_TEST_THREADS: '1'
+        run: |
+          set -euo pipefail
+          cargo test --locked --offline --release -p network --lib --test p2p_integration 2>&1 | tee target/evidence/network.log
+          grep -F 'eight_distinct_stable_outbounds_release_seed_and_three_restore_it ... ok' target/evidence/network.log
+          grep -F 'full_service_answers_once_without_admitting_or_dispatching ... ok' target/evidence/network.log
+          grep -F 'mixed_sessions_cannot_take_the_last_recovery_slot ... ok' target/evidence/network.log
+          grep -F 'small_announcement_before_large_reply_cannot_consume_requested_capacity ... ok' target/evidence/network.log
+          grep -F 'inbound_burst_during_dns_still_allows_seed_recovery ... ok' target/evidence/network.log
+          grep -F 'rate_limit_metadata_is_purged_on_disconnect_and_bounded ... ok' target/evidence/network.log
+          grep -F 'only_a_requested_reply_can_exceed_the_legacy_limit ... ok' target/evidence/network.log
+          grep -F 'peer_cache_startup_write_failure_does_not_stop_authenticated_gossip ... ok' target/evidence/network.log
+          test -z "$(git status --porcelain)"
+      - name: Exercise disposable wallet recovery, RPC, CLI and walletd
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          set -euo pipefail
+          cargo test --locked --offline --release -p wallet --lib --bin wallet --bin private-spend 2>&1 | tee target/evidence/wallet.log
+          cargo test --locked --offline --release -p walletd 2>&1 | tee target/evidence/walletd.log
+          for name in send_requires_one_amount_and_one_unlock \
+              private_spend_recovery_restores_change_from_an_older_encrypted_backup \
+              missing_range_method_is_cached_and_chunk_zero_keeps_its_hash \
+              interrupted_replay_keeps_last_durable_prefix_and_resumes \
+              checkpoint_write_failure_cannot_return_a_spendable_handle \
+              uncertain_wallet_install_requires_reopen_before_more_addresses; do
+            grep -F "$name ... ok" target/evidence/wallet.log
+          done
+          grep -E 'test result: ok. [1-9][0-9]* passed' target/evidence/walletd.log
+      - name: Exercise restart, proof reuse, RPC health, sync and reorg
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          set -euo pipefail
+          cargo test --locked --offline --release -p hegemon-node --lib -- shallow_sync action_range_tests:: \
+            restart_tests:: pending_private_spend_cache_ startup_replay_scratch_ startup_reward_replay_verifies_v8 \
+            startup_forward_v8_replay_rejects_invalid_proof startup_snapshot_streams_historical_bodies \
+            fully_served_recovery_page bind_failure_ http_health_reports_critical_network_failure \
+            same_process_verified_block_cache_cannot_skip_reorg_proof_verification \
+            --skip shallow_sync_h2691_single_replacement 2>&1 | tee target/evidence/restart.log
+          for name in range_rechecks_all_hashes_and_fails_closed_during_publication \
+              shallow_sync_replays_only_the_winner_and_survives_reopen \
+              startup_reward_replay_verifies_v8_once_without_historical_branch_plans \
+              startup_forward_v8_replay_rejects_invalid_proof_with_matching_persisted_marker \
+              startup_snapshot_streams_historical_bodies_and_rejects_changed_rows \
+              fully_served_recovery_page_keeps_the_next_parent_and_target \
+              http_health_reports_critical_network_failure_in_safe_and_public_modes \
+              same_process_verified_block_cache_cannot_skip_reorg_proof_verification; do
+            grep -F "$name ... ok" target/evidence/restart.log
+          done
+          test "$(grep -c 'pending_private_spend_cache_.*ok' target/evidence/restart.log)" -eq 4
+          test "$(grep -c 'startup_replay_scratch_tests::.*ok' target/evidence/restart.log)" -eq 2
+          test "$(grep -c 'bind_failure_.*ok' target/evidence/restart.log)" -eq 2
+          if [ "$PLATFORM" != windows-x86_64 ]; then
+            test "$(grep -c 'restart_tests::.*ok' target/evidence/restart.log)" -eq 12
+          fi
+          test -z "$(git status --porcelain)"
+      - name: Retain native regression output
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tests-v0126-${{ matrix.label }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 30
+          path: src/target/evidence/*.log
+      - name: Capture nine disposable Development payments and replay on a fresh node
+        if: ${{ !cancelled() && steps.smoke.outcome == 'success' }}
+        id: paid
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          set -euo pipefail
+          python3 -I -B ../controller/scripts/paid.py
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git status --porcelain)"
+      - name: Retain verified public test records only
+        if: ${{ !cancelled() && steps.paid.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: disposable-v0126-${{ matrix.label }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 30
+          path: src/target/paid/
