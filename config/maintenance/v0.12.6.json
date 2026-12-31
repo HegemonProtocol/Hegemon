@@ -1,0 +1,69 @@
+{
+  "controller": "3a927f749d95044a9f3f14548d96a02f8a1a9f4b",
+  "drafts": {
+    "HegemonProtocol/Hegemon": 504939475
+  },
+  "files": {
+    "SHA256SUMS": "1fddbc24cb5f5aaec271b9eb58d0907f946b5cc76f124be7a5174203ba9cead5",
+    "SHA256SUMS-v0.12.6": "1fddbc24cb5f5aaec271b9eb58d0907f946b5cc76f124be7a5174203ba9cead5",
+    "hegemon-node-linux-x86_64": "2fb35630ae328ce6a0c1d7b5bbfc8f3bad72a8e41a655f85f43dc557fe80bd82",
+    "hegemon-node-linux-x86_64.sha256": "01430e21b4a03286f63f471255bd6a7c6d8275cda634e1e40d1bf5e1b740c90f",
+    "hegemon-node-macos-arm64": "16756e7d03d011274edb042e34a4e0b73cea69f87b30ef5a633b92eb883331d3",
+    "hegemon-node-macos-arm64.sha256": "d75e7d6dbf347600df8c31cdcc18e901e92eb6a5fc867449c2669fd1079013c5",
+    "hegemon-node-macos-x86_64": "6dfae3585df65177ef238165b6f585d5b33d5f8cfe81b49a2803731eff6c8231",
+    "hegemon-node-macos-x86_64.sha256": "ca4dba845df9021de00dfa8414b50b06a81ed0d4bbd8f8936491f240c659c71c",
+    "hegemon-node-windows-x86_64.exe": "a840b69a86d29e9f60329f9b2a80ed9604d15cca8766852118d07cbfc691700a",
+    "hegemon-node-windows-x86_64.exe.sha256": "060139763901df6bb84d043756e5e0fea05fe2949a3ee8620717353db7187cf9",
+    "hegemon-release-artifacts-linux-x86_64.json": "375185211224b14605c611b60094221ad726d54ac58e413a71f892a3943f0eb5",
+    "hegemon-release-artifacts-macos-arm64.json": "a7d93db04ed9a617c3cdab0bdfe9a8e774ae92db7590c9831a53c433d75b26d1",
+    "hegemon-release-artifacts-macos-x86_64.json": "bd40dfb80fc01ccddb61f3ea77aaae3e4c139575fa8c60c6084f103c756676f0",
+    "hegemon-release-artifacts-windows-x86_64.json": "42c95d4cb9215560b0b19daa5c6ac7a4cab46a33e577278068b460017d44af68",
+    "hegemon-release-assets-linux-x86_64.json": "2d269fe3451f3647301c11bbba615ce1e27ace41bd7ce11ac8e667fa6cca1a18",
+    "hegemon-release-assets-macos-arm64.json": "d402b447b79eb15fbb867d3579d629b282ef37efd06a5eee8dc67360395c7e4f",
+    "hegemon-release-assets-macos-x86_64.json": "4079b2759e639a3b1f99ceeb0ff07206a39490a6b82a2a563010cbb1833e750b",
+    "hegemon-release-assets-windows-x86_64.json": "5d49cffad288b59f55a8d9529edb8c5fef201d58a0dfc718df63d85c70a4f58f",
+    "private-spend-linux-x86_64": "01306e5a7ea14bde40d0afcfe5a02bcfd167569bb896f3d834b8d0a8b0e04f6e",
+    "private-spend-linux-x86_64.sha256": "eb4f571488454a985361d36e125271bac1ecba5b8d93ea0c60dba24160fabbc3",
+    "private-spend-macos-arm64": "4794e91bfb834950454379ca716816cbfb1f4920a2c87a6b3a40bafb826b3b81",
+    "private-spend-macos-arm64.sha256": "cb5339081ce61abb579684f5cb4e8b1e67ef7e570a831d4e8e8077011559a596",
+    "private-spend-macos-x86_64": "99dbcd5135464b1f661f924d7c5485f1be7082d83f9197a01ffd6c099358de0f",
+    "private-spend-macos-x86_64.sha256": "08c24fefa0266868d3ecb278bdf85d7cb30bca6e23dae4c293e89bc420ea2a1f",
+    "private-spend-windows-x86_64.exe": "1a56f07ff26912254a91360f32c60ecc627c459bd579617e0bbf7c5aac94af55",
+    "private-spend-windows-x86_64.exe.sha256": "604f7de7844fa3bae7328bfb573a624a5d7f875eeedcc4b64dbecc4ff7e08d9b",
+    "smzl.json": "e5981d97b0e1cbde0bdf399e68f36b0fc6ea7bcf94ba069ea95d13f5a445e788",
+    "smzl.pins.json": "2f317e1b9a0c0b0b67654868ca395ef9688ce09ab067f94ee96b222f7589c8b5",
+    "wallet-linux-x86_64": "7cc23c72e1315e8e66034cfdd880aa6e450209b1bd49abb769ad4e9231aa875b",
+    "wallet-linux-x86_64.sha256": "e32bffa4949087c4ee6277a004aa389f5c24d5782642cb70af1f47925cfc45ae",
+    "wallet-macos-arm64": "8962dec412464a5e325b34a6b3a4aa0548099d6f3e880d79f34ab865f834399e",
+    "wallet-macos-arm64.sha256": "fb8ebb09b1c1477357d3ded83dabd9667943c6df01e084282ef7644c869c2db8",
+    "wallet-macos-x86_64": "da95eca2f313ff4eda9744f1758622f70189dfb0a4b470b06640f90846cbfa85",
+    "wallet-macos-x86_64.sha256": "6af833dea455b58f1842d2770c7787aa94e801cc0263dc9c2801b6b16bd7c124",
+    "wallet-windows-x86_64.exe": "c89ced36dbfa8690152aae1960d3192fa2164a4064861e01ab8fdc6f8e6f0c98",
+    "wallet-windows-x86_64.exe.sha256": "a1e30db9b6270079e1274434ffbe4662d51f496ab729e9039be976a46b9b13fb",
+    "walletd-linux-x86_64": "6baf78dacc60ab927ae48ae3640036d41765818a97b37d474c6582c01c4bff9c",
+    "walletd-linux-x86_64.sha256": "c473f446b42e2531e5cdbb957eb7654376109fb44d903e8a8db2729fe1f71ca3",
+    "walletd-macos-arm64": "ca6f9a6075a7d8d448e6091eef54f7f324b76b6021c3b56be269aa72cfe0abcf",
+    "walletd-macos-arm64.sha256": "07ac20574cb88c3d5c49cf63a02a821769f2bfff3ec4cffa959822234269586d",
+    "walletd-macos-x86_64": "b9aa36956666e91efc6be4e12bf76a1fad75667ea8904de6e59a5e268684cd8d",
+    "walletd-macos-x86_64.sha256": "b00bd88f6737633371af36890388a5ceb748e9f64394143b025433b83f91b762",
+    "walletd-windows-x86_64.exe": "10cfc375a48f4c23eb2c0f49fc080cd323cde86c4ac360bf1b26d9581263e4a9",
+    "walletd-windows-x86_64.exe.sha256": "b31abb44795f903323fdd39f135fd66873559a3a8e49ba80aaf4907e125b4721"
+  },
+  "isolated_payments_sha256": "3af9e1afe952ca55220197894d0707e7e21d77b10ec0b2eeaf37e8e990ab7bdd",
+  "notes": "6866dd00f2f9845853c25d22999d0efbfa222cd516f85d3ed871b9f54262c444",
+  "origins": {
+    "hosted_attempt_1": [
+      "linux-x86_64",
+      "macos-x86_64",
+      "windows-x86_64"
+    ],
+    "local": [
+      "macos-arm64"
+    ]
+  },
+  "production_authorized": false,
+  "run": 52850164098,
+  "source": "926bb983aca966fb8704523c9e23b520b677c03b",
+  "subject_sha256": "2bcfd41355ea33cd36ef43d056db76bab1b12fcb1e7a82ecdcda818126162500",
+  "tag": "v0.12.6"
+}
