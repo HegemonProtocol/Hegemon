@@ -1,0 +1,45 @@
+name: Publish verified v0.12.6 maintenance release
+
+on:
+  push:
+    branches: ['codex/maintenance-release']
+    paths: ['config/maintenance/v0.12.6.json']
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.repository == 'HegemonProtocol/Hegemon'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Read the release controller and explicit distribution record
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          path: controller
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/check_maintenance_126.py
+            /scripts/publish_maintenance_126.py
+            /docs/releases/V0.12.6.md
+            /config/maintenance/v0.12.6.json
+      - name: Read the reviewed maintenance identity
+        id: pins
+        run: python3 -I -B controller/scripts/check_maintenance_126.py --workflow-pins >> "$GITHUB_OUTPUT"
+      - name: Read the exact proposed tag source
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          path: candidate
+          fetch-depth: 0
+          ref: ${{ steps.pins.outputs.source_sha }}
+          persist-credentials: false
+      - name: Confirm maintenance scope against v0.12.3 and v0.12.5
+        run: python3 -I -B controller/scripts/check_maintenance_126.py --source candidate
+      - name: Match the draft and every digest before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B controller/scripts/publish_maintenance_126.py --publish
