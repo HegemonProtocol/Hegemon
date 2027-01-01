@@ -4680,6 +4680,7 @@ pub struct NativeNode {
     da_ciphertext_tree: sled::Tree,
     da_proof_tree: sled::Tree,
     poseidon2_v8_tree: sled::Tree,
+    chain_stats: Mutex<chain_stats::Cache>,
     restart: Option<restart::Cache>,
     state: RwLock<NativeState>,
     start_instant: Instant,
@@ -4836,6 +4837,7 @@ mod block_flow;
 mod block_store_v3;
 #[cfg(test)]
 mod canonical_membership;
+mod chain_stats;
 #[cfg(test)]
 mod fork_retention;
 mod htlc_candidate;

@@ -837,6 +837,13 @@ fn dispatch_rpc_method_admitted(
         }
         "hegemon_exportBridgeWitness" => export_bridge_witness(node, params),
         "hegemon_telemetry" => Ok(node.telemetry_snapshot()),
+        "hegemon_chainStats" => {
+            if !params.as_array().is_some_and(Vec::is_empty) {
+                return Err(anyhow!("chainStats expects an empty parameter array"));
+            }
+            node.chain_stats()
+                .context("chain statistics unavailable, retry later")
+        }
         "hegemon_storageFootprint" => Ok(node.storage_footprint()),
         "hegemon_nodeConfig" => Ok(node.node_config_snapshot(node.rpc_policy()?)),
         "hegemon_blockTimestamps" => block_timestamps(node, params, false),

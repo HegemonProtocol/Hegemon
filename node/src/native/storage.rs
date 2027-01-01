@@ -1055,6 +1055,7 @@ pub(crate) fn load_best_or_genesis_for_network(
 pub(crate) struct ValidatedCanonicalChainSnapshot {
     blocks: Vec<NativeBlockMeta>,
     record_digests: Vec<[u8; 48]>,
+    pub(super) chain_stats: chain_stats::Cache,
     block_tree: sled::Tree,
     block_index_reload_admission: NativeBlockIndexReloadAdmission,
 }
@@ -1707,8 +1708,10 @@ pub(crate) fn validate_loaded_block_indexes_for_network(
     // Walk from tip to genesis once. Preserve complete endpoints for the exact
     // genesis and best comparisons, but never accumulate historical payloads.
     let mut record_digests = Vec::new();
+    let mut chain_stats = chain_stats::Cache::default();
     let chain = load_chain_to_hash_with(block_tree, best.hash, |meta, bytes| {
         record_digests.push(native_startup_record_digest(bytes));
+        chain_stats.observe_reverse(meta, bytes.len());
         if meta.height != 0 && meta.hash != best.hash {
             meta.action_bytes = Vec::new();
         }
@@ -1864,6 +1867,7 @@ pub(crate) fn validate_loaded_block_indexes_for_network(
     Ok(ValidatedCanonicalChainSnapshot {
         blocks: chain,
         record_digests,
+        chain_stats: chain_stats.finish_reverse(),
         block_tree: block_tree.clone(),
         block_index_reload_admission: admission,
     })

@@ -835,6 +835,16 @@ Native devnet launch difficulty is a bootstrap parameter, not a formal liveness 
 The release native node intentionally does not embed classical TLS stacks. Its HTTP/WebSocket RPC listeners are plaintext interfaces for loopback or an explicitly trusted operator control plane; deployments that need remote administrative access must put that access behind a separate PQ-safe transport or host-level control, not in-process rustls/OpenSSL code. The wallet and walletd release binaries follow the same PQ-only boundary: their native RPC client accepts `http://` and `ws://` endpoints and rejects `https://`/`wss://` so release artifacts do not link rustls, webpki, or ring. The PQ transport handshakes authenticate identity with ML-DSA but use signed per-session ML-KEM public keys for encapsulation, so a later compromise of a node's long-term KEM identity material does not retroactively decapsulate recorded transport handshakes; ML-KEM, ML-DSA, AEAD, KDF, parser/wire, and OS RNG quality remain explicit primitive/system assumptions.
 
 
+#### Mainnet chain statistics
+
+The read-only `hegemon_chainStats` RPC joins the V8 note cursor and canonical
+nullifier count to the verified native block path. The node publishes the
+height and hash alongside the figures so a consumer can detect a fork or a
+stale sample. The shielded payload is the encoded leaves and nullifiers.
+Encoded canonical blocks and the local sled footprint answer separate
+storage questions. These observations have no role in validation, mining
+or fork choice. See [the API reference](docs/API_REFERENCE.md#node-rpc-endpoints).
+
 #### Public-submit RPC access (v0.11.3 candidate)
 
 The product release label advances to `0.11.3`, while internal Cargo package

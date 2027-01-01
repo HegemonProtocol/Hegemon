@@ -2751,6 +2751,7 @@ impl NativeNode {
             da_ciphertext_tree,
             da_proof_tree,
             poseidon2_v8_tree,
+            chain_stats: Mutex::new(canonical_chain.chain_stats.clone()),
             state: RwLock::new(startup_state),
             start_instant: Instant::now(),
             mining: AtomicBool::new(false),

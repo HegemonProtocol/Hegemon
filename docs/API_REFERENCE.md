@@ -129,6 +129,14 @@ body allowance does not grant public-submit access to that action family.
 - `hegemon_isValidAnchor(anchor_hex: String) -> bool`
   - Read-only wallet precheck. Accepts a 48-byte commitment-tree root as hex, with or without `0x`, and returns whether the native commitment tree recognizes it.
 - `hegemon_telemetry() -> TelemetrySnapshot`
+- `hegemon_chainStats() -> ChainStats`
+  - Read-only. Send `{"jsonrpc":"2.0","id":1,"method":"hegemon_chainStats","params":[]}` to a native V8 observer. Safe, public-submit and unsafe policies permit this read.
+  - `height` and `hash` (0x-prefixed hex) identify the canonical tip. Compare both before joining these figures to another observation.
+  - `note_leaves` counts all appended note commitments, including spent notes. `nullifiers` counts distinct canonical V8 nullifiers. Neither count tells you how many funds are spendable or how many people hold notes.
+  - `shielded_set_bytes` counts the encoded commitments and nullifiers, 56 bytes each. It excludes ciphertexts, tree internals, keys and indexes.
+  - `canonical_block_bytes` sums encoded native block records including genesis and inline action data. It excludes fork records, secondary indexes and transport framing.
+  - `database_bytes` is sled's local file size estimate, refreshed at most once a minute. It includes index and other storage overhead and can vary between nodes. A failed measurement yields `null`. The three sizes overlap and should never be summed.
+  - Counts and sizes are nonnegative integers. A missing V8 state, inconsistent read or concurrent stats refresh returns an RPC error. Retry later without substituting zero.
 - `hegemon_storageFootprint() -> StorageFootprint`
 - `hegemon_nodeConfig() -> NodeConfigSnapshot`
   - Safe RPC returns only chain identity and method-policy fields with `redacted=true`.
