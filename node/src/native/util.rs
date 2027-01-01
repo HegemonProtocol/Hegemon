@@ -811,6 +811,7 @@ const NATIVE_REGISTERED_RPC_METHODS: &[&str] = &[
     "hegemon_assetRecoverySnapshot",
     "hegemon_startMining",
     "hegemon_stopMining",
+    "hegemon_chainStats",
     "hegemon_storageFootprint",
     "hegemon_submitAction",
     "hegemon_submitCompactSolution",

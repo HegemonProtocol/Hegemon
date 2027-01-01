@@ -487,6 +487,21 @@ Affected policy tests and genuine wallet/RPC/PQ relay/mempool/mining/block/reorg
 lifecycle evidence remain pending for this approved integration. The production
 registries are empty.
 
+### Measuring the canonical chain and V8 shielded state
+
+During startup, reuse the lengths of the accepted native block records and
+retain cumulative sizes for the last 128 heights. On the first statistics
+read, count the typed canonical nullifier keys. For later reads, match the
+cached suffix by height and hash, discard orphaned totals and add the new
+records and their introduced nullifiers. A fork beyond the retained window
+requires a fresh count. Read the note cursor from the same V8 tip.
+
+Serialize refreshes with a nonblocking lock. Sample the canonical generation,
+height and hash under the publication guard before and after reading. Perform
+all scans outside that guard and discard a raced sample. Measure local
+database bytes separately with sled at most once a minute. Statistics create
+no persistent rows and can be rebuilt after a restart.
+
 ### Public-submit RPC admission (v0.11.3 candidate)
 
 Advance `protocol_versioning::RELEASE_VERSION` to `0.11.3` without changing

@@ -378,3 +378,57 @@ fn missing_or_changed_saved_parent_cannot_be_reused() -> Result<()> {
     fixture.check(&tip, false, 0)?;
     Ok(())
 }
+
+#[test]
+fn chain_stats_matches_native_records_and_preserves_storage_across_restart() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.config = test_mining_config(&fixture.config.base_path, BITS, "safe", false);
+    let node = fixture.open(false)?;
+    let method = "hegemon_chainStats";
+    for policy in [RpcMethodPolicy::Safe, RpcMethodPolicy::PublicSubmit] {
+        assert!(native_rpc_methods(policy).contains(&method));
+    }
+    assert!(!native_rpc_methods(RpcMethodPolicy::Pool).contains(&method));
+    assert!(dispatch_rpc_method(&node, method, json!([1])).is_err());
+    let initial = dispatch_rpc_method(&node, method, json!([]))?;
+    assert_eq!(initial["height"], 0);
+    assert_eq!(initial["note_leaves"], 0);
+    assert_eq!(initial["nullifiers"], 0);
+    assert_eq!(initial["shielded_set_bytes"], 0);
+    let genesis = node.block_tree.get(node.best_meta().hash)?.unwrap().len();
+    assert_eq!(initial["canonical_block_bytes"], genesis);
+    let one = mine_reward(&node, 1)?;
+    let two = mine_reward(&node, 2)?;
+    let rows = snapshot_native_database_trees(&node.db);
+    let current = dispatch_rpc_method(&node, method, json!([]))?;
+    assert_eq!(current["hash"], hex32(&two.hash));
+    assert_eq!(current["height"], 2);
+    assert_eq!(
+        current["canonical_block_bytes"],
+        genesis
+            + node.block_tree.get(one.hash)?.unwrap().len()
+            + node.block_tree.get(two.hash)?.unwrap().len()
+    );
+    assert_eq!(current["database_bytes"], initial["database_bytes"]);
+    assert!(current["database_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(
+        current["shielded_set_bytes"],
+        current["note_leaves"].as_u64().unwrap() * 56
+    );
+    assert_eq!(current, dispatch_rpc_method(&node, method, json!([]))?);
+    assert_eq!(rows, snapshot_native_database_trees(&node.db));
+    drop(node);
+    let reopened = fixture.open(false)?;
+    let again = dispatch_rpc_method(&reopened, method, json!([]))?;
+    for key in [
+        "height",
+        "hash",
+        "note_leaves",
+        "nullifiers",
+        "shielded_set_bytes",
+        "canonical_block_bytes",
+    ] {
+        assert_eq!(again[key], current[key]);
+    }
+    Ok(())
+}

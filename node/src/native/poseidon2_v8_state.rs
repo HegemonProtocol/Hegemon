@@ -1496,6 +1496,31 @@ impl Poseidon2V8StateStore {
         Ok(store)
     }
 
+    // Read the already open tree. Opening a store can initialize missing rows.
+    pub(super) fn stats_reader(tree: &sled::Tree) -> Self {
+        Self { tree: tree.clone() }
+    }
+
+    pub(super) fn canonical_nullifier_count(&self) -> anyhow::Result<u64> {
+        self.tree
+            .scan_prefix(NULLIFIER_KEY_PREFIX)
+            .try_fold(0_u64, |count, row| {
+                let (key, value) = row?;
+                anyhow::ensure!(
+                    key.len() == NULLIFIER_KEY_PREFIX.len() + POSEIDON2_V8_DIGEST_BYTES
+                        && value.len() == 32,
+                    "invalid canonical V8 nullifier row"
+                );
+                count
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("nullifier count overflow"))
+            })
+    }
+
+    pub(super) fn introduced_count(&self, hash: [u8; 32]) -> anyhow::Result<u64> {
+        Ok(self.load_record(hash)?.introduced_nullifiers.len() as u64)
+    }
+
     pub(crate) fn tip(&self) -> Result<Poseidon2V8Checkpoint, Poseidon2V8StateError> {
         let bytes = self
             .tree
@@ -5414,6 +5439,8 @@ mod tests {
             .apply_verified_block(a, &mut ScriptedVerifier::new([transition_a]))
             .unwrap();
         let a_note = first.note_tip().unwrap();
+        assert_eq!(first.canonical_nullifier_count().unwrap(), 1);
+        assert_eq!(first.introduced_count(hash(2)).unwrap(), 1);
 
         let b = Poseidon2V8UnverifiedBlock::new(context(genesis, 3), &leaves).unwrap();
         let transition_b = shielded_transition(
@@ -5428,6 +5455,8 @@ mod tests {
             .reorganize_verified(&[hash(2)], &[b], &mut ScriptedVerifier::new([transition_b]))
             .unwrap();
         let branch_note = first.note_tip().unwrap();
+        assert_eq!(first.canonical_nullifier_count().unwrap(), 2);
+        assert_eq!(first.introduced_count(hash(3)).unwrap(), 2);
         assert_ne!(branch_note, a_note);
         assert!(first.is_nullifier_spent(spend_a).unwrap());
         assert!(first.is_nullifier_spent(spend_b).unwrap());
@@ -5443,6 +5472,7 @@ mod tests {
         assert!(fresh.is_nullifier_spent(spend_b).unwrap());
 
         first.disconnect_tip(hash(3)).unwrap();
+        assert_eq!(first.canonical_nullifier_count().unwrap(), 0);
         assert_eq!(first.note_tip().unwrap(), empty_note);
         assert!(!first.is_nullifier_spent(spend_a).unwrap());
         assert!(!first.is_nullifier_spent(spend_b).unwrap());
